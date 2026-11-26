@@ -17,8 +17,10 @@ package com.landawn.abacus.cache;
 import java.util.Collections;
 import java.util.ConcurrentModificationException;
 import java.util.Objects;
+import java.util.concurrent.Executors;
 import java.util.concurrent.LinkedBlockingQueue;
 import java.util.concurrent.RejectedExecutionException;
+import java.util.concurrent.ThreadFactory;
 import java.util.concurrent.ThreadPoolExecutor;
 import java.util.concurrent.TimeUnit;
 import java.util.function.BiConsumer;
@@ -110,12 +112,18 @@ public abstract class AbstractCache<K, V> implements Cache<K, V> {
     protected static final AsyncExecutor asyncExecutor = createAsyncExecutor();
 
     /**
-     * Creates the shared executor and registers its JVM shutdown hook.
+     * Creates the shared executor and registers its JVM shutdown hook when possible.
+     *
+     * <p>If the hook cannot be registered because JVM shutdown has begun, the executor still uses
+     * daemon threads, just without the delayed-shutdown hook. That fallback only helps when
+     * abacus-common is already initialized: loading this class for the first time from a shutdown
+     * hook in a fresh JVM fails earlier, because abacus-common's own class initialization registers
+     * shutdown hooks too and throws {@link ExceptionInInitializerError}. Nothing in this class can
+     * intercept that.
      *
      * @return the executor used by asynchronous cache operations
-     * @throws IllegalStateException if JVM shutdown has begun before the hook can be registered
      */
-    private static AsyncExecutor createAsyncExecutor() throws IllegalStateException {
+    private static AsyncExecutor createAsyncExecutor() {
         final ThreadPoolExecutor threadPoolExecutor = new ThreadPoolExecutor(//
                 N.max(64, IOUtil.CPU_CORES * 8), // coreThreadPoolSize
                 N.max(128, IOUtil.CPU_CORES * 16), // maxThreadPoolSize
@@ -124,8 +132,25 @@ public abstract class AbstractCache<K, V> implements Cache<K, V> {
         threadPoolExecutor.allowCoreThreadTimeOut(true);
 
         // Daemon threads + delayed-shutdown JVM exit hook: idle pool threads must not
-        // prevent the JVM from exiting after the application finishes.
-        return new AsyncExecutor(MoreExecutors.getExitingExecutorService(threadPoolExecutor));
+        // prevent the JVM from exiting after the application finishes. If AbstractCache is
+        // first loaded during JVM shutdown (with abacus-common already initialized; see the
+        // Javadoc), addShutdownHook throws IllegalStateException: fall back to daemon threads
+        // without a hook so this class's initialization still succeeds.
+        try {
+            return new AsyncExecutor(MoreExecutors.getExitingExecutorService(threadPoolExecutor));
+        } catch (final IllegalStateException e) {
+            // Required, not defensive: abacus-common's MoreExecutors.getExitingExecutorService is
+            // failure-atomic and restores the executor's original (non-daemon) thread factory when
+            // registering the hook fails, so the daemon factory must be installed here.
+            final ThreadFactory backingFactory = threadPoolExecutor.getThreadFactory();
+            threadPoolExecutor.setThreadFactory(runnable -> {
+                final Thread thread = backingFactory.newThread(runnable);
+                thread.setDaemon(true);
+                return thread;
+            });
+
+            return new AsyncExecutor(Executors.unconfigurableExecutorService(threadPoolExecutor));
+        }
     }
 
     /**
@@ -136,8 +161,9 @@ public abstract class AbstractCache<K, V> implements Cache<K, V> {
      * compound {@link java.util.Map} operations such as {@code putIfAbsent}, {@code compute}, and
      * {@code merge} directly to that synchronized map. Copying and string formatting traverse
      * the map under the same lock. Individual operations on the live
-     * collection views are synchronized too, but iterators obtained from those views are not safe
-     * while another thread mutates the properties because the backing map's mutex is internal.
+     * collection views are synchronized too, but iterators, spliterators, and streams obtained from
+     * those views are not safe while another thread mutates the properties because the backing
+     * map's mutex is internal.
      * Use {@link Properties#copy()} to obtain a stable snapshot for traversal.
      */
     protected final Properties<String, Object> properties = new SynchronizedProperties<>();
@@ -561,12 +587,15 @@ public abstract class AbstractCache<K, V> implements Cache<K, V> {
      *
      * <p>This base implementation returns the {@link #properties} instance held by this cache.
      * Individual map operations, including compound operations such as {@code compute} and
-     * {@code merge}, are synchronized. Iteration over {@code keySet()}, {@code values()}, or
-     * {@code entrySet()} is not safe during concurrent mutation because the synchronized backing
-     * map's mutex is not exposed; call {@link Properties#copy()} first when a stable traversal is
-     * required.
+     * {@code merge}, are synchronized. Iterators, spliterators, and streams obtained from
+     * {@code keySet()}, {@code values()}, or {@code entrySet()} are not safe during concurrent
+     * mutation because the synchronized backing map's mutex is not exposed; call
+     * {@link Properties#copy()} first when a stable traversal is required.
      *
-     * <p>The property bag accepts {@code null} names and values. As specified by {@link java.util.Map#merge},
+     * <p>The property bag accepts {@code null} names and values. Passing a {@code null} action or
+     * callback function to {@code forEach}, {@code replaceAll}, {@code computeIfAbsent},
+     * {@code computeIfPresent}, {@code compute}, or {@code merge} throws
+     * {@link IllegalArgumentException}. As specified by {@link java.util.Map#merge},
      * {@code merge} still rejects a {@code null} incoming value with {@link NullPointerException}; a
      * {@code null} result from a remapping function removes the mapping.
      *

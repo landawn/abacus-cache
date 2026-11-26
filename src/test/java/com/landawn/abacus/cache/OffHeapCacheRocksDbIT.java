@@ -30,6 +30,8 @@ class OffHeapCacheRocksDbIT {
                 final Account account = new Account();
                 account.setFirstName("Ada");
                 assertTrue(cache.put("account", account));
+                // The disk-only selector's value is never promoted; make it a default-routed spill.
+                AbstractOffHeapCacheTest.markSpilled(cache, "account");
                 assertEquals(account, cache.getOrNull("account"));
                 assertEquals(1, cache.stats().sizeOnDisk());
                 promote.set(true);

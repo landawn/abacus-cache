@@ -198,7 +198,11 @@ public class JRedis<T> extends AbstractJedisCacheClient<T> {
                 // performs a reverse DNS lookup. Reverse DNS can block startup, fail if no PTR record
                 // exists, or substitute a hostname that Jedis would then resolve again. Shard routing
                 // itself depends only on the cache-key bytes and the configured address order.
-                shardClients.add(RedisClient.builder().hostAndPort(new HostAndPort(addr.getHostString(), addr.getPort())).clientConfig(clientConfig).build());
+                shardClients.add(RedisClient.builder()
+                        .hostAndPort(new HostAndPort(addr.getHostString(), addr.getPort()))
+                        .clientConfig(clientConfig)
+                        .poolConfig(buildPoolConfig())
+                        .build());
             }
         } catch (final RuntimeException | Error e) {
             // If a later shard's construction fails, close the already-built ones: each owns a

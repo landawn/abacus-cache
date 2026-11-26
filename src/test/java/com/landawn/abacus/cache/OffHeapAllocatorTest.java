@@ -9,6 +9,7 @@ import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertInstanceOf;
 import static org.junit.jupiter.api.Assertions.assertNotNull;
+import static org.junit.jupiter.api.Assertions.assertNull;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
@@ -264,6 +265,255 @@ class OffHeapAllocatorTest {
         }
     }
 
+    @Test
+    void dedicationFailureRollsBackAllocatorStateWithoutStrandingSegmentOrBreakingStats() throws Exception {
+        final AbstractOffHeapCache<String, byte[]> cache = newCache(false, 1, SEGMENT_SIZE, null);
+        try {
+            final boolean[] failAdd = { true };
+            segmentQueues(cache)[0] = new ArrayDeque<>() {
+                @Override
+                public void addFirst(final AbstractOffHeapCache.Segment segment) {
+                    if (failAdd[0]) {
+                        throw new OutOfMemoryError("simulated queue growth OOM");
+                    }
+                    super.addFirst(segment);
+                }
+            };
+
+            assertThrows(OutOfMemoryError.class, () -> cache.put("k", new byte[64]));
+            // stats() must remain usable (no NPE from dedicatedSegments pointing at a null Segment)
+            // and the single 1 MB segment must remain un-dedicated for subsequent allocations.
+            assertTrue(cache.stats().occupiedSlots().isEmpty());
+
+            failAdd[0] = false;
+            assertTrue(cache.put("k", new byte[64]));
+            assertEquals(Map.of(64, Map.of(0, 1)), cache.stats().occupiedSlots());
+        } finally {
+            cache.close();
+        }
+    }
+
+    /**
+     * Regression: releasing the first slot of a full segment re-enters it into its vacancy queue,
+     * whose creation/growth can throw OutOfMemoryError. The slot bit used to be cleared before that
+     * insert, so a failure left a cleared slot still counted in {@code used}. The failed release must
+     * now change nothing, and a retried release must then succeed normally.
+     */
+    @Test
+    void releaseQueueInsertFailureLeavesSlotAllocatedAndRetryableWithoutCountDrift() throws Exception {
+        final AbstractOffHeapCache<String, byte[]> cache = newCache(false, 1, SEGMENT_SIZE, null);
+        try {
+            // One full-segment value: a single-slot segment, absent from its queue while full.
+            assertTrue(cache.put("k", new byte[SEGMENT_SIZE]));
+            final long[] slots = slotsOf(cache, "k");
+            final int classIndex = SEGMENT_SIZE / AbstractOffHeapCache.MIN_BLOCK_SIZE - 1;
+
+            final boolean[] failAdd = { true };
+            segmentQueues(cache)[classIndex] = new ArrayDeque<>() {
+                @Override
+                public void addFirst(final AbstractOffHeapCache.Segment segment) {
+                    if (failAdd[0]) {
+                        throw new OutOfMemoryError("simulated queue growth OOM");
+                    }
+                    super.addFirst(segment);
+                }
+            };
+
+            final InvocationTargetException failure = assertThrows(InvocationTargetException.class, () -> releaseSlots(cache, slots));
+            assertInstanceOf(OutOfMemoryError.class, failure.getCause());
+
+            final Field segmentsField = AbstractOffHeapCache.class.getDeclaredField("segments");
+            segmentsField.setAccessible(true);
+            final AbstractOffHeapCache.Segment segment = ((AbstractOffHeapCache.Segment[]) segmentsField.get(cache))[0];
+            assertTrue(segment.slotBits.get(0), "a failed release must leave the slot allocated");
+            assertEquals(1, segment.used, "a failed release must leave the occupied count in step with the slot bits");
+            assertTrue(segmentQueues(cache)[classIndex].isEmpty(), "a full segment stays out of its vacancy queue");
+            assertEquals(Map.of(SEGMENT_SIZE, Map.of(0, 1)), cache.stats().occupiedSlots());
+
+            // The retry succeeds and leaves a consistent, reclaimable empty segment.
+            failAdd[0] = false;
+            releaseSlots(cache, slots);
+            assertFalse(segment.slotBits.get(0));
+            assertEquals(0, segment.used);
+            assertEquals(Map.of(SEGMENT_SIZE, Map.of(0, 0)), cache.stats().occupiedSlots());
+
+            final Field classesField = AbstractOffHeapCache.class.getDeclaredField("classesWithEmptySegments");
+            classesField.setAccessible(true);
+            assertTrue(((java.util.BitSet) classesField.get(cache)).get(classIndex));
+
+            final Method reclaim = AbstractOffHeapCache.class.getDeclaredMethod("reclaimEmptySegments");
+            reclaim.setAccessible(true);
+            reclaim.invoke(cache);
+            assertTrue(cache.stats().occupiedSlots().isEmpty(), "the emptied segment must be reclaimable");
+            // "k" stays mapped to the released slot; close() skips memory slot releases, so no double release.
+        } finally {
+            cache.close();
+        }
+    }
+
+    /**
+     * Regression: allocateSlots rolled back earlier chunks only when a later chunk returned -1. An
+     * exception from a later chunk's allocation (here a simulated OutOfMemoryError while dedicating
+     * its segment) skipped the rollback and left the first chunk's slot occupied by no entry,
+     * permanently losing that capacity.
+     */
+    @Test
+    void multiChunkAllocationExceptionRollsBackEarlierChunks() throws Exception {
+        // 2 MB: the 8192-class first chunk and the 128-class final chunk each need their own segment.
+        final AbstractOffHeapCache<String, byte[]> cache = newCache(false, 2, AbstractOffHeapCache.DEFAULT_MAX_BLOCK_SIZE, null);
+        try {
+            final boolean[] failAdd = { true };
+            segmentQueues(cache)[128 / AbstractOffHeapCache.MIN_BLOCK_SIZE - 1] = new ArrayDeque<>() {
+                @Override
+                public void addFirst(final AbstractOffHeapCache.Segment segment) {
+                    if (failAdd[0]) {
+                        throw new OutOfMemoryError("simulated queue growth OOM");
+                    }
+                    super.addFirst(segment);
+                }
+            };
+
+            final byte[] value = new byte[AbstractOffHeapCache.DEFAULT_MAX_BLOCK_SIZE + 100];
+            assertThrows(OutOfMemoryError.class, () -> cache.put("k", value));
+            assertEquals(0, cache.size());
+            assertTrue(cache.stats().occupiedSlots().isEmpty(), "the first chunk's slot must be released: " + cache.stats().occupiedSlots());
+
+            failAdd[0] = false;
+            assertTrue(cache.put("k", value));
+            assertArrayEquals(value, cache.getOrNull("k"));
+        } finally {
+            cache.close();
+        }
+    }
+
+    /**
+     * Regression: the "-1" rollback ran inside the try that guards allocation, so a release failure
+     * during that rollback made the catch roll back AGAIN from slot zero, re-releasing a slot that
+     * was already free (an assertion failure, or a warning in production) and abandoning the rest.
+     * Now the rollback runs once, best-effort: it continues past the failing slot (which alone stays
+     * allocated) and still reclaims emptied segments.
+     */
+    @Test
+    void rollbackFailureDoesNotReReleaseEarlierSlotsAndStillReclaims() throws Exception {
+        // 3 MB, 1 MB slots: a filler takes segment 0, the value's two 1 MB chunks take segments 1-2,
+        // and its 128-byte final chunk finds no segment, so allocateSlots rolls back (-1 path).
+        final AbstractOffHeapCache<String, byte[]> cache = newCache(false, 3, SEGMENT_SIZE, null);
+        try {
+            assertTrue(cache.put("filler", new byte[64]));
+
+            final int[] addCalls = { 0 };
+            segmentQueues(cache)[SEGMENT_SIZE / AbstractOffHeapCache.MIN_BLOCK_SIZE - 1] = new ArrayDeque<>() {
+                @Override
+                public void addFirst(final AbstractOffHeapCache.Segment segment) {
+                    // Releasing the first chunk re-queues its full segment (call 1); the second fails.
+                    if (++addCalls[0] == 2) {
+                        throw new OutOfMemoryError("simulated queue growth OOM");
+                    }
+                    super.addFirst(segment);
+                }
+            };
+
+            final OutOfMemoryError failure = assertThrows(OutOfMemoryError.class, () -> cache.put("big", new byte[2 * SEGMENT_SIZE + 100]));
+            assertFalse(Arrays.stream(failure.getSuppressed()).anyMatch(AssertionError.class::isInstance),
+                    "the rollback must not run twice and re-release a freed slot: " + Arrays.toString(failure.getSuppressed()));
+            assertEquals(2, addCalls[0], "each reserved chunk is released exactly once");
+
+            // The first chunk's segment was released and reclaimed; only the slot whose release failed is lost.
+            assertEquals(Map.of(64, Map.of(0, 1), SEGMENT_SIZE, Map.of(2, 1)), cache.stats().occupiedSlots());
+            assertEquals(1, cache.size(), "only the filler is stored");
+            assertArrayEquals(new byte[64], cache.getOrNull("filler"));
+        } finally {
+            cache.close();
+        }
+    }
+
+    /**
+     * Regression: free() marks a memory entry freed before releasing its slots, so a release failure
+     * (an OOM re-queueing the segment) left a freed entry that every later free() skipped: size() and
+     * the memory gauges stayed inflated forever, even after a retried remove() and clear(). The
+     * accounting must now complete despite the failure, and a retry must drop the stale mapping.
+     */
+    @Test
+    void removeWhoseSlotReleaseFailsKeepsAccountingCorrectAndIsRetryable() throws Exception {
+        final AbstractOffHeapCache<String, byte[]> cache = newCache(false, 1, SEGMENT_SIZE, null);
+        try {
+            assertTrue(cache.put("k", new byte[SEGMENT_SIZE])); // one full single-slot segment
+
+            final boolean[] failAdd = { true };
+            segmentQueues(cache)[SEGMENT_SIZE / AbstractOffHeapCache.MIN_BLOCK_SIZE - 1] = new ArrayDeque<>() {
+                @Override
+                public void addFirst(final AbstractOffHeapCache.Segment segment) {
+                    if (failAdd[0]) {
+                        throw new OutOfMemoryError("simulated queue growth OOM");
+                    }
+                    super.addFirst(segment);
+                }
+            };
+
+            assertThrows(OutOfMemoryError.class, () -> cache.remove("k"));
+            assertEquals(0, cache.size(), "the removed entry must leave the entry count despite the release failure");
+            assertEquals(0L, cache.stats().dataSize());
+            assertNull(cache.getOrNull("k"));
+            assertTrue(cache.keySet().contains("k"), "the aborted compute leaves the freed mapping until the next removal");
+
+            failAdd[0] = false;
+            cache.remove("k"); // a retry drops the stale mapping without double accounting
+            assertTrue(cache.keySet().isEmpty());
+            assertEquals(0, cache.size());
+
+            cache.clear();
+            assertEquals(0, cache.size());
+            assertEquals(0L, cache.stats().dataSize());
+        } finally {
+            cache.close();
+        }
+    }
+
+    /**
+     * The allocator's BitSets are updated mid-mutation (after counters changed), so they must be
+     * pre-sized: growing on set() could throw OutOfMemoryError and strand an empty segment.
+     */
+    @Test
+    void allocatorBitSetsArePreSizedSoSetNeverGrows() throws Exception {
+        final AbstractOffHeapCache<String, byte[]> cache = newCache(false, 1, SEGMENT_SIZE, null);
+        try {
+            final Field classesField = AbstractOffHeapCache.class.getDeclaredField("classesWithEmptySegments");
+            classesField.setAccessible(true);
+            final Field dedicatedField = AbstractOffHeapCache.class.getDeclaredField("dedicatedSegments");
+            dedicatedField.setAccessible(true);
+            final Field segmentsField = AbstractOffHeapCache.class.getDeclaredField("segments");
+            segmentsField.setAccessible(true);
+
+            assertTrue(((java.util.BitSet) classesField.get(cache)).size() >= segmentQueues(cache).length);
+            assertTrue(((java.util.BitSet) dedicatedField.get(cache)).size() >= ((Object[]) segmentsField.get(cache)).length);
+        } finally {
+            cache.close();
+        }
+    }
+
+    @Test
+    void reclaimEmptySegmentsClearsStaleEmptyClassBitsWhenEmptiedSegmentWasReused() throws Exception {
+        final AbstractOffHeapCache<String, byte[]> cache = newCache(false, 1, SEGMENT_SIZE, null);
+        try {
+            final Field classesField = AbstractOffHeapCache.class.getDeclaredField("classesWithEmptySegments");
+            classesField.setAccessible(true);
+            final java.util.BitSet classesWithEmpty = (java.util.BitSet) classesField.get(cache);
+            final Method reclaim = AbstractOffHeapCache.class.getDeclaredMethod("reclaimEmptySegments");
+            reclaim.setAccessible(true);
+
+            assertTrue(cache.put("a", new byte[64]));
+            cache.remove("a");
+            assertTrue(classesWithEmpty.get(0));
+
+            // Reusing the emptied segment returns emptyDedicatedSegmentCount to 0 without reclaiming.
+            assertTrue(cache.put("b", new byte[64]));
+            reclaim.invoke(cache);
+            assertTrue(classesWithEmpty.isEmpty(), "reclaimEmptySegments must clear stale class bits even when emptyDedicatedSegmentCount == 0");
+        } finally {
+            cache.close();
+        }
+    }
+
     private static void exerciseClasses(final AbstractOffHeapCache<String, byte[]> cache, final String key, final CountDownLatch start) {
         try {
             assertTrue(start.await(5, TimeUnit.SECONDS));
@@ -327,10 +577,8 @@ class OffHeapAllocatorTest {
     private static long[] slotsOf(final AbstractOffHeapCache<String, ?> cache, final String key) throws Exception {
         final Field entriesField = AbstractOffHeapCache.class.getDeclaredField("entries");
         entriesField.setAccessible(true);
-        final Object entry = ((Map<?, ?>) entriesField.get(cache)).get(key);
-        final Field slotsField = entry.getClass().getDeclaredField("slots");
-        slotsField.setAccessible(true);
-        return ((long[]) slotsField.get(entry)).clone();
+        final AbstractOffHeapCache.Entry<?> entry = (AbstractOffHeapCache.Entry<?>) ((Map<?, ?>) entriesField.get(cache)).get(key);
+        return entry.allSlots();
     }
 
     private static void releaseSlots(final AbstractOffHeapCache<?, ?> cache, final long[] slots) throws Exception {

@@ -69,6 +69,9 @@ import com.landawn.abacus.util.TypeAttrParser;
  * }</pre>
  *
  * @see LocalCache
+ * @see OffHeapCache
+ * @see CaffeineCache
+ * @see Ehcache
  * @see DistributedCache
  * @see SpyMemcached
  * @see JRedis
@@ -321,8 +324,8 @@ public final class CacheFactory {
     /**
      * Creates a DistributedCache wrapper for a distributed cache client.
      * The wrapper provides a Cache interface implementation around the distributed cache client,
-     * adding key prefixing (Base64 encoding) and a circuit breaker pattern on read operations
-     * for resilience against cascading failures.
+     * adding Base64 key encoding (with optional verbatim key prefixing via overloaded factory methods)
+     * and a circuit breaker pattern on read operations for resilience against cascading failures.
      *
      * <p>This is the simplest way to create a distributed cache, using default settings:
      * <ul>
@@ -562,7 +565,7 @@ public final class CacheFactory {
      * @return a new Cache instance configured according to the specification
      * @throws IllegalArgumentException if the provider string is null or empty, cannot be parsed, or has an
      *         empty class name; for the built-in providers (Memcached/Redis/RedisCluster), also if it has no
-     *         parameters, has an empty server URL, specifies an unsupported or (for RedisCluster) ambiguous
+     *         parameters, has an empty or blank server URL, specifies an unsupported or (for RedisCluster) ambiguous
      *         parameter layout or an additional RedisCluster seed node that is not a {@code host:port} endpoint,
      *         specifies a timeout that is not an optional sign followed by decimal digits, does not fit in a
      *         {@code long}, or is not positive, if the client constructor rejects the server URL (no valid
@@ -638,8 +641,8 @@ public final class CacheFactory {
 
             final String url = parameters[0];
 
-            if (Strings.isEmpty(url)) {
-                throw new IllegalArgumentException("Invalid provider specification: server URL cannot be empty");
+            if (Strings.isBlank(url)) {
+                throw new IllegalArgumentException("Invalid provider specification: server URL cannot be empty or blank");
             }
 
             if (DistributedCacheClient.MEMCACHED.equalsIgnoreCase(className)) {
@@ -931,14 +934,133 @@ public final class CacheFactory {
                     + " e.g. RedisCluster(host1:7000 host2:7000,myPrefix:,3000)");
         }
 
-        for (int i = 1; i < seedParameterCount; i++) {
-            if (!isRedisClusterSeedNodeParameter(parameters[i])) {
-                throw new IllegalArgumentException(
-                        "Invalid RedisCluster seed node: " + parameters[i] + ". Additional comma-separated seed nodes must use host:port syntax");
+        if (hasExplicitTimeout) {
+            for (int i = 1; i < seedParameterCount; i++) {
+                if (!isRedisClusterSeedNodeParameter(parameters[i])) {
+                    throw new IllegalArgumentException(
+                            "Invalid RedisCluster seed node: " + parameters[i] + ". Additional comma-separated seed nodes must use host:port syntax");
+                }
             }
         }
 
         return new RedisClusterParameters(joinRedisClusterServerUrl(parameters, seedParameterCount), parameters[keyPrefixIndex], timeout);
+    }
+
+    /**
+     * Whether {@code address} is a syntactically complete IPv6 address (RFC 4291 text form): eight
+     * groups of one to four hex digits, or fewer with exactly one {@code ::}, optionally ending in an
+     * embedded dotted-quad IPv4 address that counts as two groups. Pure syntax; no name resolution.
+     */
+    static boolean isIpv6Address(final String address) {
+        final int len = address.length();
+
+        if (len < 2) {
+            return false;
+        }
+
+        int groups = 0;
+        boolean compressed = false;
+        int i = 0;
+
+        if (address.startsWith("::")) {
+            compressed = true;
+            i = 2;
+
+            if (i == len) {
+                return true;
+            }
+        } else if (address.charAt(0) == ':') {
+            return false;
+        }
+
+        while (i < len) {
+            final int groupStart = i;
+
+            while (i < len && Character.digit(address.charAt(i), 16) >= 0 && address.charAt(i) < 128) {
+                i++;
+            }
+
+            if (i < len && address.charAt(i) == '.') {
+                // An embedded IPv4 address must be the final component.
+                if (!isIpv4Address(address.substring(groupStart))) {
+                    return false;
+                }
+
+                groups += 2;
+                break;
+            }
+
+            final int digits = i - groupStart;
+
+            if (digits == 0 || digits > 4) {
+                return false;
+            }
+
+            groups++;
+
+            if (i == len) {
+                break;
+            }
+
+            if (address.charAt(i) != ':') {
+                return false;
+            }
+
+            i++;
+
+            if (i < len && address.charAt(i) == ':') {
+                if (compressed) {
+                    return false; // only one "::" is allowed
+                }
+
+                compressed = true;
+                i++;
+            } else if (i == len) {
+                return false; // a single trailing ':'
+            }
+        }
+
+        return compressed ? groups <= 7 : groups == 8;
+    }
+
+    /**
+     * Whether {@code address} is a dotted-quad IPv4 address in the strict RFC 3986 {@code dec-octet}
+     * form: four octets in [0, 255], each one to three digits with no leading zero (so "0" is valid
+     * but "00", "01", and "000000000000001" are not).
+     */
+    private static boolean isIpv4Address(final String address) {
+        int octets = 0;
+        int value = -1;
+        int digits = 0;
+
+        for (int i = 0, len = address.length(); i <= len; i++) {
+            final char ch = i < len ? address.charAt(i) : '.';
+
+            if (ch == '.') {
+                if (value < 0 || ++octets > 4) {
+                    return false;
+                }
+
+                value = -1;
+                digits = 0;
+            } else if (ch >= '0' && ch <= '9') {
+                // Bug fix: bound the octet's length and reject leading zeros; tracking only its value
+                // accepted arbitrarily long zero-prefixed octets such as 000000000000001.
+                if (++digits > 3 || value == 0) {
+                    return false;
+                }
+
+                value = value < 0 ? ch - '0' : value * 10 + (ch - '0');
+
+                if (value > 255) {
+                    return false;
+                }
+            } else {
+                return false;
+            }
+        }
+
+        return octets == 4;
     }
 
     private static boolean isRedisClusterSeedNodeParameter(final String parameter) {
@@ -982,15 +1104,28 @@ public final class CacheFactory {
                 return false;
             }
 
-            for (int i = 1; i < host.length() - 1; i++) {
-                final char ch = host.charAt(i);
+            // Bug fix: validate the literal properly. Counting colons alone accepted incomplete
+            // addresses such as [a:b:c], silently turning a token meant as the key prefix into a
+            // seed node and dropping the namespace.
+            final String literal = host.substring(1, host.length() - 1);
+            final int zoneIndex = literal.indexOf('%');
 
-                if (Character.isWhitespace(ch) || ch == ',' || ch == '[' || ch == ']') {
+            if (zoneIndex >= 0) {
+                // RFC 6874 zone ID: non-empty, printable ASCII without whitespace, delimiters, or brackets.
+                if (zoneIndex == literal.length() - 1) {
                     return false;
+                }
+
+                for (int i = zoneIndex + 1; i < literal.length(); i++) {
+                    final char ch = literal.charAt(i);
+
+                    if (ch <= ' ' || ch >= 127 || ch == ',' || ch == '[' || ch == ']') {
+                        return false;
+                    }
                 }
             }
 
-            return true;
+            return isIpv6Address(zoneIndex >= 0 ? literal.substring(0, zoneIndex) : literal);
         }
 
         // Unbracketed IPv6 is deliberately rejected because its final colon cannot be
@@ -1002,7 +1137,7 @@ public final class CacheFactory {
         for (int i = 0; i < host.length(); i++) {
             final char ch = host.charAt(i);
 
-            if (!Character.isLetterOrDigit(ch) && ch != '.' && ch != '-' && ch != '_') {
+            if (!((ch >= 'a' && ch <= 'z') || (ch >= 'A' && ch <= 'Z') || (ch >= '0' && ch <= '9') || ch == '.' || ch == '-' || ch == '_')) {
                 return false;
             }
         }
@@ -1053,7 +1188,7 @@ public final class CacheFactory {
 
     /**
      * Parses the optional timeout token from a {@code createCache(String)} provider specification,
-     * shared by the Memcached and Redis branches to keep their parsing identical.
+     * shared by the Memcached, Redis, and RedisCluster branches to keep their parsing identical.
      *
      * @param timeoutValue the raw timeout token (in milliseconds); surrounding whitespace, which only a
      *                     quoted DSL argument can retain, is ignored exactly as by the disambiguation predicate

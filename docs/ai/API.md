@@ -1,7 +1,7 @@
-# abacus-cache API Index (v2.9.2)
-- Build: f6638b6be378c930c232396441f24113951a77fa
+# abacus-cache API Index (v2.9.3)
+- Build: 803baf8111c70bbab6bd0bd76aa7d44579be3e26
 - Java: 25
-- Generated: 2026-11-03
+- Generated: 2026-11-25
 
 ## Packages
 - com.landawn.abacus.cache — The Abacus caching framework: one Cache interface over in-memory, off-heap, third-party, and distributed cache backends.
@@ -230,7 +230,7 @@ Abstract base class for all cache implementations providing common functionality
 - **Summary:** This base implementation returns the `#properties` instance held by this cache.
 - **Documentation:** inherits documentation from the overridden member
 - **Contract:**
-  - Iteration over `keySet()`, `values()`, or `entrySet()` is not safe during concurrent mutation because the synchronized backing map's mutex is not exposed; call `Properties#copy()` first when a stable traversal is required.
+  - Iterators, spliterators, and streams obtained from `keySet()`, `values()`, or `entrySet()` are not safe during concurrent mutation because the synchronized backing map's mutex is not exposed; call `Properties#copy()` first when a stable traversal is required.
 - **Parameters:**
   - (none)
 - **Returns:** the properties container for this cache; never `null`
@@ -253,7 +253,7 @@ Abstract base class for all cache implementations providing common functionality
 - **Documentation:** inherits documentation from the overridden member
 - **Parameters:**
   - `propName` (`String`) — the property name to look up
-- **Returns:** the property value cast to `T`, or `null` if no such property is set
+- **Returns:** the property value cast to `T`, or `null` if no such property is set (or if the property was mapped to `null`)
 - **Examples:**
   ```java
   Cache<String, String> cache = new LocalCache<>(100, 0);
@@ -275,7 +275,7 @@ Abstract base class for all cache implementations providing common functionality
 - **Parameters:**
   - `propName` (`String`) — the property name to set
   - `propValue` (`Object`) — the property value to set (may be `null`)
-- **Returns:** the previous value associated with this property name, or `null` if there was none
+- **Returns:** the previous value associated with this property name, or `null` if there was none (or if the property was previously mapped to `null`)
 - **Throws:**
   - `java.lang.IllegalStateException` — if this cache has been closed
 - **Examples:**
@@ -297,7 +297,7 @@ Abstract base class for all cache implementations providing common functionality
 - **Documentation:** inherits documentation from the overridden member
 - **Parameters:**
   - `propName` (`String`) — the property name to remove
-- **Returns:** the previous value associated with this property name, or `null` if there was none
+- **Returns:** the previous value associated with this property name, or `null` if there was none (or if the property was mapped to `null`)
 - **Throws:**
   - `java.lang.IllegalStateException` — if this cache has been closed
 - **Examples:**
@@ -377,7 +377,7 @@ Abstract base class for distributed cache client implementations.
 - **Contract:**
   - Subclasses should override this method if the underlying cache system supports bulk retrieval operations (such as Memcached's getMulti or Redis's MGET).
   - If the underlying system does not provide native bulk operations, subclasses may choose to implement this by performing multiple individual get operations, though this defeats the performance benefit.
-  - When to Override: The underlying cache system provides native bulk retrieval operations Performance optimization is needed for multi-key retrieval scenarios Your use case frequently requires retrieving multiple related cache entries You need to accept dynamically generated key collections (Lists, Sets, etc.) Implementation Note: If you override this method, you should typically also override `#getBulk(String...)` and potentially implement it by delegating to this method using `Arrays.asList(keys)` for consistency.
+  - When to Override: The underlying cache system provides native bulk retrieval operations Performance optimization is needed for multi-key retrieval scenarios Your use case frequently requires retrieving multiple related cache entries You need to accept dynamically generated key collections (Lists, Sets, etc.) Implementation Note: If you override this method, you should typically also override `#getBulk(String...)` and delegate to this method using `Arrays.asList(keys)` after validating that `keys` is non-null (throwing `IllegalArgumentException`, since `Arrays.asList(null)` throws `NullPointerException`).
   - Thread Safety: Implementations must be thread-safe and handle concurrent access safely across distributed cache clients.
 - **Parameters:**
   - `keys` (`Collection<String>`) — the collection of cache keys to retrieve values for, must not be `null` or contain `null` elements
@@ -878,7 +878,7 @@ The core interface for all cache implementations in the Abacus framework.
 - **Signature:** `Properties<String, Object> getProperties()`
 - **Summary:** Returns the mutable property bag for this cache instance.
 - **Contract:**
-  - Implementations based on `AbstractCache` synchronize individual map operations and provide `Properties#copy()` for stable traversal, but their live-view iterators still must not race with mutation.
+  - Implementations based on `AbstractCache` synchronize individual map operations and provide `Properties#copy()` for stable traversal, but their live-view iterators, spliterators, and streams still must not race with mutation.
 - **Parameters:**
   - (none)
 - **Returns:** the properties container for this cache; never `null`
@@ -898,7 +898,7 @@ The core interface for all cache implementations in the Abacus framework.
 - **Summary:** Retrieves a property value by name.
 - **Parameters:**
   - `propName` (`String`) — the property name to look up
-- **Returns:** the property value cast to `T`, or `null` if no such property is set
+- **Returns:** the property value cast to `T`, or `null` if no such property is set (or if the property was mapped to `null`)
 - **Examples:**
   ```java
   Cache<String, User> cache = CacheFactory.createLocalCache(1000, 60000);
@@ -919,7 +919,7 @@ The core interface for all cache implementations in the Abacus framework.
 - **Parameters:**
   - `propName` (`String`) — the property name to set
   - `propValue` (`Object`) — the property value to set (may be `null`)
-- **Returns:** the previous value associated with this property name, or `null` if there was none
+- **Returns:** the previous value associated with this property name, or `null` if there was none (or if the property was previously mapped to `null`)
 - **Throws:**
   - `java.lang.IllegalStateException` — if the cache has been closed (property reads remain usable; direct mutation through the map returned by `#getProperties()` is not routed through this lifecycle check)
 - **Examples:**
@@ -942,7 +942,7 @@ The core interface for all cache implementations in the Abacus framework.
 - **Summary:** Removes a property by name.
 - **Parameters:**
   - `propName` (`String`) — the property name to remove
-- **Returns:** the previous value associated with this property name, or `null` if there was none
+- **Returns:** the previous value associated with this property name, or `null` if there was none (or if the property was mapped to `null`)
 - **Throws:**
   - `java.lang.IllegalStateException` — if the cache has been closed (property reads remain usable; direct mutation through the map returned by `#getProperties()` is not routed through this lifecycle check)
 - **Examples:**
@@ -1197,7 +1197,7 @@ Factory class for creating various types of cache implementations.
   - `provider` (`String`) — the cache provider specification string in format "ClassName(param1,param2,...)" (must not be null or empty)
 - **Returns:** a new Cache instance configured according to the specification
 - **Throws:**
-  - `java.lang.IllegalArgumentException` — if the provider string is null or empty, cannot be parsed, or has an empty class name; for the built-in providers (Memcached/Redis/RedisCluster), also if it has no parameters, has an empty server URL, specifies an unsupported or (for RedisCluster) ambiguous parameter layout or an additional RedisCluster seed node that is not a `host:port` endpoint, specifies a timeout that is not an optional sign followed by decimal digits, does not fit in a `long`, or is not positive, if the client constructor rejects the server URL (no valid server address or, for Memcached, a hostname that cannot be resolved) or the timeout (a Redis/RedisCluster timeout above `Integer#MAX_VALUE`), or if the key prefix contains a non-printable-ASCII character, a space, or a control character (the already-constructed client is disconnected first); for custom classes, also if the class cannot be found under the given name (checked against this library's classloader, then the thread context classloader; this includes a `NoClassDefFoundError` raised while loading it, e.g. for a name differing only in letter case on a case-insensitive file system, which is kept as the cause or as a suppressed exception; any other `LinkageError` while loading, such as `UnsupportedClassVersionError` or `ClassFormatError`, means the class exists but cannot be used and propagates unchanged), does not implement `Cache`, is an interface or abstract class, or declares no constructor matching the specified parameters. A candidate class is loaded without running its static initializer until after this type check. A custom cache class with a no-arg constructor may be specified without parameters, e.g. `"com.example.MyCache()"`
+  - `java.lang.IllegalArgumentException` — if the provider string is null or empty, cannot be parsed, or has an empty class name; for the built-in providers (Memcached/Redis/RedisCluster), also if it has no parameters, has an empty or blank server URL, specifies an unsupported or (for RedisCluster) ambiguous parameter layout or an additional RedisCluster seed node that is not a `host:port` endpoint, specifies a timeout that is not an optional sign followed by decimal digits, does not fit in a `long`, or is not positive, if the client constructor rejects the server URL (no valid server address or, for Memcached, a hostname that cannot be resolved) or the timeout (a Redis/RedisCluster timeout above `Integer#MAX_VALUE`), or if the key prefix contains a non-printable-ASCII character, a space, or a control character (the already-constructed client is disconnected first); for custom classes, also if the class cannot be found under the given name (checked against this library's classloader, then the thread context classloader; this includes a `NoClassDefFoundError` raised while loading it, e.g. for a name differing only in letter case on a case-insensitive file system, which is kept as the cause or as a suppressed exception; any other `LinkageError` while loading, such as `UnsupportedClassVersionError` or `ClassFormatError`, means the class exists but cannot be used and propagates unchanged), does not implement `Cache`, is an interface or abstract class, or declares no constructor matching the specified parameters. A candidate class is loaded without running its static initializer until after this type check. A custom cache class with a no-arg constructor may be specified without parameters, e.g. `"com.example.MyCache()"`
   - `com.landawn.abacus.exception.UncheckedIOException` — if creating the Memcached client's selector or sockets fails
   - `java.lang.RuntimeException` — if Redis client-pool setup, RedisCluster seed resolution, or initial topology discovery fails, or if reflective construction cannot access the custom cache's matching constructor or that constructor throws. A `RuntimeException` thrown by that constructor propagates as is; a checked exception or an `Error` (including a `LinkageError` raised while the constructor body runs) arrives wrapped in a `RuntimeException` whose cause is the original
   - `java.lang.IllegalStateException` — for the Redis and RedisCluster providers, if the optional Kryo dependency (required by the Jedis cache clients) is not on the classpath or cannot be initialized
@@ -1413,7 +1413,8 @@ A wrapper implementation that adapts a Caffeine cache to the Abacus Cache interf
 - **Contract:**
   - If the key already exists, its value will be replaced atomically.
   - All entries use the cache-wide expiration settings configured when building the Caffeine instance.
-  - If this operation races with `#close()`, it removes its own late write when that mapping is still current and then throws `IllegalStateException`; a newer mapping with a different value instance written directly through the caller-owned Caffeine cache is left completely untouched - the closed-state cleanup probes it quietly, without recording statistics or refreshing its expiration metadata.
+  - If this operation races with `#close()`, it removes its own late write when that mapping is still current and then throws `IllegalStateException`.
+  - If that cleanup itself fails (a synchronous `RemovalListener` or custom `Ticker` throws while probing or removing), the late write can remain visible through the caller-owned Caffeine cache, and the cleanup failure is attached to the `IllegalStateException` as suppressed.
 - **Parameters:**
   - `key` (`K`) — the cache key with which the specified value is to be associated (must not be `null`)
   - `value` (`V`) — the cache value to be associated with the specified key (must not be `null`; this wrapper rejects `null` values with `IllegalArgumentException`)
@@ -1421,7 +1422,7 @@ A wrapper implementation that adapts a Caffeine cache to the Abacus Cache interf
   - `maxIdleTime` (`long`) — the maximum idle time in milliseconds (ignored; configure expiration via the Caffeine builder)
 - **Returns:** `true` whenever the call returns normally. This reports that Caffeine accepted the write, not that the entry is retained: a size- or weight-bounded cache may evict it at once (for example, with `maximumSize(0)` or an entry heavier than `maximumWeight`)
 - **Throws:**
-  - `java.lang.IllegalStateException` — if the cache has been closed, including when `#close()` runs concurrently with this put (a late write that is still current is removed before the exception is thrown)
+  - `java.lang.IllegalStateException` — if the cache has been closed, including when `#close()` runs concurrently with this put (a late write that is still current is removed before the exception is thrown; if that removal fails, the write may remain and the failure is attached as suppressed)
   - `java.lang.IllegalArgumentException` — if `key` or `value` is `null`, or the configured weigher returns a negative weight
   - `java.lang.RuntimeException` — if the configured ticker, weigher, or variable-expiration callback fails while storing the entry
 - **Examples:**
@@ -1730,6 +1731,7 @@ A wrapper cache implementation that provides a standardized Cache interface for 
   - This method implements circuit breaker pattern to protect against cascading failures when the distributed cache becomes unavailable.
   - Callers that require availability diagnostics must monitor the breaker warning and backend health separately.
   - Open (Failing Fast): When at least one failure has been recorded, the recorded failure count is at least `maxFailuresBeforeCircuitOpen`, AND the time since the last failure is less than `retryDelay` milliseconds (so a `retryDelay` of `0` never fails fast), this method returns `null` immediately without attempting cache access.
+  - Such a failure may be newer than the response, so it is never erased: if the circuit was closed when the request started, the success leaves every failure recorded meanwhile untouched; otherwise the most recent such failure is kept, with its timestamp, as a run of one consecutive failure, while the failures counted before the request are discarded Failed operation: Atomically increments the failure count (capped at the threshold) and records the failure time using a monotonic clock (`System.nanoTime()`), so wall-clock adjustments cannot affect the window Local key conversion/validation runs before the circuit check, so an invalid application key is rejected consistently even while the circuit is open.
   - A failure counts as interrupt-caused only while the calling thread's interrupt status is still set and its causes or suppressed exceptions (searched transitively: Jedis reports a failed connect attempt, and a Redis Cluster's random-node fallback reports each node's failed pool wait, only as suppressed exceptions) include an `InterruptedException`, `java.nio.channels.ClosedByInterruptException`, an `java.io.InterruptedIOException` other than `java.net.SocketTimeoutException` (a socket timeout is a backend failure), or the `java.net.SocketException` with the message `"Closed by interrupt"` that `java.net.Socket` throws when an interrupt closes a virtual thread's blocking socket (as it does for a bundled Jedis client's read or connect on a virtual thread); any other failure on an interrupted thread is still counted.
   - The bundled Jedis clients re-assert the interrupt status that Jedis clears when an interrupt ends its connection-pool wait, so such a failure qualifies as well.
   - An `Error` thrown by the client is not caught: it propagates and leaves the breaker state unchanged A read that was already in flight when `#close()` began and then fails (typically because close disconnects the client) is reported as a miss without touching the breaker state The closed-to-open transition is logged once at WARN level Thread Safety: This method is thread-safe.
@@ -1771,7 +1773,7 @@ A wrapper cache implementation that provides a standardized Cache interface for 
   ```
 - **See also:** `#generateKey(Object)`, `DistributedCacheClient#get(String)`
 ##### put(...) -> boolean
-- **Signature:** `public boolean put(final K key, final V value, final long liveTime, final long maxIdleTime) throws IllegalStateException, IllegalArgumentException, RuntimeException, StackOverflowError`
+- **Signature:** `public boolean put(final K key, final V value, final long liveTime, final long maxIdleTime) throws IllegalStateException, IllegalArgumentException, UnsupportedOperationException, RuntimeException, StackOverflowError`
 - **Summary:** Stores a key-value pair in the distributed cache with custom expiration settings.
 - **Contract:**
   - If the key already exists, its value and expiration time will be replaced.
@@ -1785,9 +1787,9 @@ A wrapper cache implementation that provides a standardized Cache interface for 
 - **Throws:**
   - `java.lang.IllegalStateException` — if the cache has been closed
   - `java.lang.IllegalArgumentException` — if the key is null, its string representation is null or contains an unpaired UTF-16 surrogate, if the underlying client rejects the generated cache key (e.g. it exceeds memcached's 250-character key limit after prefixing and Base64 expansion), if the underlying client rejects `value` (the bundled `SpyMemcached` client rejects a `null` value while spymemcached's stock `SerializingTranscoder` is active, and an encoded value larger than the transcoder's maximum item size), or if `liveTime` is too large for the underlying client's expiration encoding (the bundled `SpyMemcached` client rejects a `liveTime` whose absolute expiration would exceed epoch second `2^31-1` / January 2038, as well as any `liveTime` exceeding `Integer#MAX_VALUE` seconds / ~68 years)
+  - `java.lang.UnsupportedOperationException` — if the underlying client implements neither `DistributedCacheClient#put(String, Object, long)` nor its deprecated `set` alias
   - `java.lang.RuntimeException` — if key conversion fails, if a network error or timeout occurs, if the underlying client cannot encode `value`, or if the server rejects `liveTime` (the bundled Redis clients pass the millisecond `liveTime` directly to Redis, which may reject an extreme value that cannot be represented as an absolute expiration); propagated from the underlying cache client
   - `java.lang.StackOverflowError` — if a client using the bundled Kryo transcoder attempts to serialize a cyclic collection, map, or object array in `value`
-  - `java.lang.UnsupportedOperationException` — if the underlying client implements neither `DistributedCacheClient#put(String, Object, long)` nor its deprecated `set` alias
 - **Examples:**
   ```java
   DistributedCacheClient<User> client = new SpyMemcached<>("localhost:11211");
@@ -1819,7 +1821,7 @@ A wrapper cache implementation that provides a standardized Cache interface for 
   ```
 - **See also:** `#generateKey(Object)`, `DistributedCacheClient#put(String, Object, long)`
 ##### remove(...) -> void
-- **Signature:** `public void remove(final K key) throws IllegalStateException, IllegalArgumentException, RuntimeException`
+- **Signature:** `public void remove(final K key) throws IllegalStateException, IllegalArgumentException, UnsupportedOperationException, RuntimeException`
 - **Summary:** Removes a key-value pair from the distributed cache.
 - **Contract:**
   - Behavior: Removes the entry if the key exists Silently succeeds if the key does not exist (no error) Returns void (does not indicate success/failure or key existence) Safe to call multiple times with the same key (idempotent) Network errors or timeouts typically propagate as a `RuntimeException` from the underlying client Does not implement circuit breaker logic Thread Safety: This method is thread-safe and can be called concurrently from multiple threads.
@@ -1828,8 +1830,8 @@ A wrapper cache implementation that provides a standardized Cache interface for 
 - **Throws:**
   - `java.lang.IllegalStateException` — if the cache has been closed
   - `java.lang.IllegalArgumentException` — if the key is null, its string representation is null or contains an unpaired UTF-16 surrogate, or the underlying client rejects the generated key (for example, because it exceeds Memcached's key-length limit)
-  - `java.lang.RuntimeException` — if key conversion fails, or if the underlying client's removal operation fails because of a network error or timeout
   - `java.lang.UnsupportedOperationException` — if the underlying client implements neither `DistributedCacheClient#remove(String)` nor its deprecated `delete` alias
+  - `java.lang.RuntimeException` — if key conversion fails, or if the underlying client's removal operation fails because of a network error or timeout
 - **Examples:**
   ```java
   DistributedCacheClient<User> client = new SpyMemcached<>("localhost:11211");
@@ -1988,7 +1990,7 @@ A wrapper cache implementation that provides a standardized Cache interface for 
   ```
 - **See also:** `DistributedCacheClient#flushAll()`, `#remove(Object)`
 ##### close(...) -> void
-- **Signature:** `public synchronized void close()`
+- **Signature:** `public synchronized void close() throws Error`
 - **Summary:** Permanently shuts down this cache wrapper and disconnects its owned client from all distributed cache servers.
 - **Contract:**
   - Cache wrappers and their pooled clients should normally be retained and shared; do not call this method after each request or cache operation.
@@ -1997,6 +1999,8 @@ A wrapper cache implementation that provides a standardized Cache interface for 
   - ⚠️ Best-effort disconnect: if the underlying client's disconnect throws an exception, this method logs it and still leaves this wrapper permanently closed; client-side connections or threads may therefore require external diagnosis.
 - **Parameters:**
   - (none)
+- **Throws:**
+  - `java.lang.Error` — if the underlying client's `DistributedCacheClient#disconnect()` throws an `Error`
 - **Examples:**
   ```java
   // Optional lifecycle callback for an application-scoped cache
@@ -2496,7 +2500,7 @@ Interface for distributed cache client implementations.
   }
   ```
 ##### disconnect(...) -> void
-- **Signature:** `void disconnect()`
+- **Signature:** `void disconnect() throws RuntimeException, Error`
 - **Summary:** Disconnects from all cache servers and releases resources.
 - **Contract:**
   - Implementations commonly pool connections, so callers should normally retain and share a client and invoke this method only when that owner is permanently shutting down, not after an individual request or cache operation.
@@ -2505,6 +2509,9 @@ Interface for distributed cache client implementations.
   - This method is thread-safe, but once called, no other operations should be attempted on this client instance.
 - **Parameters:**
   - (none)
+- **Throws:**
+  - `java.lang.RuntimeException` — if an implementation surfaces an unexpected shutdown failure
+  - `java.lang.Error` — if closing an underlying resource throws an `Error`
 - **Examples:**
   ```java
   // Optional application shutdown hook for a shared client
@@ -2842,7 +2849,7 @@ A wrapper implementation that adapts Ehcache 3.x to the Abacus Cache interface.
   - This method can be used to verify cache state before performing operations, though most operations will throw `IllegalStateException` if the cache is closed.
 - **Parameters:**
   - (none)
-- **Returns:** `true` if `#close()` has been called on this cache; `false` if the cache is still operational
+- **Returns:** `true` if `#close()` has been called on this wrapper; `false` otherwise (does not reflect whether the underlying Ehcache was closed or removed via its `CacheManager`)
 - **Examples:**
   ```java
   Ehcache<String, User> cache = new Ehcache<>(ehcache);
@@ -2858,7 +2865,7 @@ A wrapper implementation that adapts Ehcache 3.x to the Abacus Cache interface.
 ### Class ForeignMemoryOffHeapCache (com.landawn.abacus.cache.ForeignMemoryOffHeapCache)
 A modern off-heap cache implementation using Java's Foreign Function & Memory API.
 
-**Thread-safety:** unspecified
+**Thread-safety:** thread-safe
 **Nullability:** unspecified
 **Extends:** `AbstractCache<K, V>`
 
@@ -2901,7 +2908,7 @@ A modern off-heap cache implementation using Java's Foreign Function & Memory AP
 - **Signature:** `public V getOrNull(final K key) throws IllegalStateException, IllegalArgumentException, RuntimeException`
 - **Summary:** Retrieves the value associated with the specified key, or `null` if no live mapping exists.
 - **Contract:**
-  - For a disk-backed entry, the serialized bytes are fetched from the `OffHeapStore` and the entry may be promoted back into memory when the configured promotion predicate accepts it.
+  - For a disk-backed entry, the serialized bytes are fetched from the `OffHeapStore` and the entry may be promoted back into memory when the configured promotion predicate accepts it, unless the `storeSelector` routed it disk-only when it was put (such an entry always stays on disk).
   - A read that found live bytes can still return its value if the entry expires while deserialization or promotion is running.
 - **Parameters:**
   - `key` (`K`) — the key whose associated value is to be returned; must not be `null`
@@ -2916,6 +2923,8 @@ A modern off-heap cache implementation using Java's Foreign Function & Memory AP
 - **Contract:**
   - The value is serialized and placed in off-heap memory; when memory is unavailable (or the `storeSelector` directs it), the value is written to the configured `OffHeapStore` instead.
   - Values that could not be placed even in an otherwise empty cache — because the serialized form exceeds the entire off-heap capacity, or because its slot-rounded chunks need more 1 MB segments than the region has — never attempt the in-memory placement (no amount of vacating could make them fit) and go straight to the disk fallback, if any; such a doomed put schedules no vacate pass and leaves the in-memory cache contents untouched.
+  - The other is an `Error` (such as `OutOfMemoryError`) raised after a disk write has overwritten a disk-backed prior entry's bytes: that prior entry is then removed along with those bytes (or, if the store's removal fails too, the bytes are left for the next `#clear()` or `#close()` to remove), so the key reads as a miss instead of returning the value of the failed put.
+  - A `byte[]` value and a heap (array-backed) buffer's backing array are read in place while the put runs, so their contents must not be modified concurrently with it (including by the `storeSelector`); the stored copy is independent of later modifications.
   - Key requirements: keys must implement `hashCode`, `equals`, and, for a `Comparable` key, `compareTo` consistently and without throwing.
   - The internal index also calls them while serving other keys' operations (`compareTo` when a bin of colliding keys is converted to a tree), so such a failure can surface from a put of another key.
   - If that removal fails (the key's lookup fails again, or the store's `remove` throws), the bytes, unreachable through the cache, are removed by a later `#clear()` or by `#close()` (if the store's `remove` fails during `close()`, that failure is logged and the bytes stay).
@@ -3011,7 +3020,7 @@ A modern off-heap cache implementation using Java's Foreign Function & Memory AP
 ### Class Builder (com.landawn.abacus.cache.ForeignMemoryOffHeapCache.Builder)
 Fluent builder for creating `ForeignMemoryOffHeapCache` instances with custom configuration.
 
-**Thread-safety:** thread-safe
+**Thread-safety:** not thread-safe
 **Nullability:** unspecified
 
 #### Public Constructors
@@ -3087,7 +3096,7 @@ Fluent builder for creating `ForeignMemoryOffHeapCache` instances with custom co
 - **Signature:** `public TriFunction<K, V, Integer, Integer> storeSelector()`
 - **Summary:** Function to determine storage location for each put operation.
 - **Contract:**
-  - The function receives the key, value, and size (in bytes), and should return: 0 - default routing (try memory first, fallback to disk if memory unavailable) 1 - memory only (never store to disk, operation fails if memory unavailable) 2 - disk only (always store to disk via `#offHeapStore`, skip memory) The selector is evaluated for every put.
+  - The function receives the key, value, and size (in bytes), and should return: 0 - default routing (try memory first, fallback to disk if memory unavailable) 1 - memory only (never store to disk, operation fails if memory unavailable) 2 - disk only (always store to disk via `#offHeapStore`, skip memory; the value is also never promoted into memory by `#testerForLoadingItemFromDiskToMemory`) The selector is evaluated for every put.
 - **Parameters:**
   - (none)
 - **Returns:** Function to determine storage location for each put operation.
@@ -4003,9 +4012,9 @@ A Memcached `Transcoder` implementation that uses Kryo for serialization.
   - Custom serializers and class registrations must match those used to encode the entry.
 - **Parameters:**
   - `d` (`CachedData`) — the cached data to decode and deserialize; if `null`, `null` is returned
-- **Returns:** the deserialized object of type `T`, or `null` if `d` is `null`, its data is empty, or `null` was originally encoded
+- **Returns:** the deserialized object of type `T`, or `null` if `d` is `null`, its data is empty (with `flags == 0`), or `null` was originally encoded
 - **Throws:**
-  - `java.lang.RuntimeException` — if the payload is corrupt, truncated, uses an unavailable or incompatible class, or was not written with compatible Kryo serializers (for example, a counter's ASCII digits); normally a `KryoException`. A bare `IncompatibleClassChangeError` or an `InstantiationError` raised while decoding is converted to a `KryoException` with that error as its cause: foreign bytes and an incompatibly changed application class can raise the same error, and its type cannot tell them apart. The other `IncompatibleClassChangeError` subclasses (such as `NoSuchMethodError`), which only an application class incompatibility raises, propagate unchanged.
+  - `java.lang.RuntimeException` — if the payload carries non-zero Memcached flags (e.g. an entry written with Java serialization, GZIP compression, or primitive packing by another transcoder, including zero-length packed values), is corrupt or truncated, uses an unavailable or incompatible class, or was not written with compatible Kryo serializers (for example, a counter's ASCII digits); normally a `KryoException`. A bare `IncompatibleClassChangeError` or an `InstantiationError` raised while decoding is converted to a `KryoException` with that error as its cause: foreign bytes and an incompatibly changed application class can raise the same error, and its type cannot tell them apart. The other `IncompatibleClassChangeError` subclasses (such as `NoSuchMethodError`), which only an application class incompatibility raises, propagate unchanged.
   - `java.lang.IllegalArgumentException` — if the parser's Kryo registrations assign one registration ID to two different classes
 - **Examples:**
   ```java
@@ -4262,7 +4271,7 @@ A thread-safe, in-memory cache implementation with automatic eviction and expira
   - (none)
 - **Returns:** a set containing all cache keys (including potentially expired entries that haven't been evicted yet)
 - **Throws:**
-  - `java.lang.IllegalStateException` — if the underlying pool has been closed
+  - `java.lang.IllegalStateException` — if the cache has been closed
 - **Examples:**
   ```java
   LocalCache<String, User> cache = new LocalCache<>(1000, 60000);
@@ -4297,7 +4306,7 @@ A thread-safe, in-memory cache implementation with automatic eviction and expira
   - (none)
 - **Returns:** the number of entries currently in the cache (including potentially expired entries that haven't been evicted yet)
 - **Throws:**
-  - `java.lang.IllegalStateException` — if the underlying pool has been closed
+  - `java.lang.IllegalStateException` — if the cache has been closed
 - **Examples:**
   ```java
   LocalCache<String, User> cache = new LocalCache<>(1000, 60000);
@@ -4320,7 +4329,7 @@ A thread-safe, in-memory cache implementation with automatic eviction and expira
 - **Parameters:**
   - (none)
 - **Throws:**
-  - `java.lang.IllegalStateException` — if the underlying pool has been closed
+  - `java.lang.IllegalStateException` — if the cache has been closed
 - **Examples:**
   ```java
   LocalCache<String, User> cache = new LocalCache<>(1000, 60000);
@@ -4348,7 +4357,7 @@ A thread-safe, in-memory cache implementation with automatic eviction and expira
   - (none)
 - **Returns:** a snapshot of current cache statistics including capacity, size, hit/miss counts, and eviction metrics
 - **Throws:**
-  - `java.lang.IllegalStateException` — if the underlying pool has been closed
+  - `java.lang.IllegalStateException` — if the cache has been closed
   - `java.lang.IllegalArgumentException` — if the underlying pool cannot construct a valid statistics snapshot, for example because an operation counter overflowed or its memory accounting is inconsistent
 - **Examples:**
   ```java
@@ -4402,7 +4411,7 @@ A thread-safe, in-memory cache implementation with automatic eviction and expira
   applicationCache.isClosed();    // returns true
 
   // After close, query methods such as size()/keySet()/stats() throw IllegalStateException.
-  applicationCache.size();        // throws IllegalStateException (pool is closed)
+  applicationCache.size();        // throws IllegalStateException (cache is closed)
 
   applicationCache.close();       // idempotent no-op after the first call
   ```
@@ -4444,7 +4453,7 @@ A thread-safe, in-memory cache implementation with automatic eviction and expira
 ### Class OffHeapCache (com.landawn.abacus.cache.OffHeapCache)
 A high-performance off-heap cache implementation using sun.misc.Unsafe for direct memory management.
 
-**Thread-safety:** unspecified
+**Thread-safety:** thread-safe
 **Nullability:** unspecified
 **Extends:** `AbstractCache<K, V>`
 
@@ -4490,7 +4499,7 @@ A high-performance off-heap cache implementation using sun.misc.Unsafe for direc
 - **Signature:** `public V getOrNull(final K key) throws IllegalStateException, IllegalArgumentException, RuntimeException`
 - **Summary:** Retrieves the value associated with the specified key, or `null` if no live mapping exists.
 - **Contract:**
-  - For a disk-backed entry, the serialized bytes are fetched from the `OffHeapStore` and the entry may be promoted back into memory when the configured promotion predicate accepts it.
+  - For a disk-backed entry, the serialized bytes are fetched from the `OffHeapStore` and the entry may be promoted back into memory when the configured promotion predicate accepts it, unless the `storeSelector` routed it disk-only when it was put (such an entry always stays on disk).
   - A read that found live bytes can still return its value if the entry expires while deserialization or promotion is running.
 - **Parameters:**
   - `key` (`K`) — the key whose associated value is to be returned; must not be `null`
@@ -4505,6 +4514,8 @@ A high-performance off-heap cache implementation using sun.misc.Unsafe for direc
 - **Contract:**
   - The value is serialized and placed in off-heap memory; when memory is unavailable (or the `storeSelector` directs it), the value is written to the configured `OffHeapStore` instead.
   - Values that could not be placed even in an otherwise empty cache — because the serialized form exceeds the entire off-heap capacity, or because its slot-rounded chunks need more 1 MB segments than the region has — never attempt the in-memory placement (no amount of vacating could make them fit) and go straight to the disk fallback, if any; such a doomed put schedules no vacate pass and leaves the in-memory cache contents untouched.
+  - The other is an `Error` (such as `OutOfMemoryError`) raised after a disk write has overwritten a disk-backed prior entry's bytes: that prior entry is then removed along with those bytes (or, if the store's removal fails too, the bytes are left for the next `#clear()` or `#close()` to remove), so the key reads as a miss instead of returning the value of the failed put.
+  - A `byte[]` value and a heap (array-backed) buffer's backing array are read in place while the put runs, so their contents must not be modified concurrently with it (including by the `storeSelector`); the stored copy is independent of later modifications.
   - Key requirements: keys must implement `hashCode`, `equals`, and, for a `Comparable` key, `compareTo` consistently and without throwing.
   - The internal index also calls them while serving other keys' operations (`compareTo` when a bin of colliding keys is converted to a tree), so such a failure can surface from a put of another key.
   - If that removal fails (the key's lookup fails again, or the store's `remove` throws), the bytes, unreachable through the cache, are removed by a later `#clear()` or by `#close()` (if the store's `remove` fails during `close()`, that failure is logged and the bytes stay).
@@ -4600,7 +4611,7 @@ A high-performance off-heap cache implementation using sun.misc.Unsafe for direc
 ### Class Builder (com.landawn.abacus.cache.OffHeapCache.Builder)
 Builder class for creating OffHeapCache instances with custom configuration.
 
-**Thread-safety:** thread-safe
+**Thread-safety:** not thread-safe
 **Nullability:** unspecified
 
 #### Public Constructors
@@ -4680,7 +4691,7 @@ Builder class for creating OffHeapCache instances with custom configuration.
 - **Signature:** `public TriFunction<K, V, Integer, Integer> storeSelector()`
 - **Summary:** Function to determine storage location for each put operation.
 - **Contract:**
-  - The function receives the key, value, and size (in bytes), and should return: 0 - default routing (try memory first, fallback to disk if memory unavailable) 1 - memory only (never store to disk, operation fails if memory unavailable) 2 - disk only (always store to disk via `#offHeapStore`, skip memory) The selector is evaluated for every put.
+  - The function receives the key, value, and size (in bytes), and should return: 0 - default routing (try memory first, fallback to disk if memory unavailable) 1 - memory only (never store to disk, operation fails if memory unavailable) 2 - disk only (always store to disk via `#offHeapStore`, skip memory; the value is also never promoted into memory by `#testerForLoadingItemFromDiskToMemory`) The selector is evaluated for every put.
 - **Parameters:**
   - (none)
 - **Returns:** Function to determine storage location for each put operation.
@@ -5288,7 +5299,7 @@ A Memcached distributed cache client implementation backed by the SpyMemcached l
 - **Summary:** Retrieves an object from the cache by its key.
 - **Parameters:**
   - `key` (`String`) — the cache key whose associated value is to be retrieved; must not be `null`
-- **Returns:** the cached object of type `T`, or `null` if not found, expired, or evicted
+- **Returns:** the cached object of type `T`, or `null` if not found, expired, evicted, or stored as `null` (when the Kryo transcoder is active)
 - **Throws:**
   - `java.lang.IllegalStateException` — if this client has been disconnected or is being disconnected, or if the operation cannot be enqueued because the operation queue remains full beyond the client's maximum block time or the calling thread is interrupted before or while waiting for queue space
   - `java.lang.IllegalArgumentException` — if `key` is `null`, contains an unpaired UTF-16 surrogate, or fails the memcached client's key validation (empty, longer than 250 UTF-8 bytes, or containing a space, CR, LF, or NUL byte)
@@ -5320,7 +5331,7 @@ A Memcached distributed cache client implementation backed by the SpyMemcached l
   - The returned Future can be used to check completion status and retrieve the result when available.
 - **Parameters:**
   - `key` (`String`) — the cache key whose associated value is to be retrieved; must not be `null`
-- **Returns:** a `ContinuableFuture` that will yield the cached object of type `T`, or `null` if not found, expired, or evicted
+- **Returns:** a `ContinuableFuture` that will yield the cached object of type `T`, or `null` if not found, expired, evicted, or stored as `null` (when the Kryo transcoder is active)
 - **Throws:**
   - `java.lang.IllegalStateException` — if this client has been disconnected or is being disconnected, or if the operation cannot be enqueued because the operation queue remains full beyond the client's maximum block time or the calling thread is interrupted before or while waiting for queue space
   - `java.lang.IllegalArgumentException` — if `key` is `null`, contains an unpaired UTF-16 surrogate, or fails the memcached client's key validation (empty, longer than 250 UTF-8 bytes, or containing a space, CR, LF, or NUL byte)
@@ -5345,10 +5356,11 @@ A Memcached distributed cache client implementation backed by the SpyMemcached l
 - **Signature:** `@SuppressWarnings("unchecked") public final Map<String, T> getBulk(final String... keys) throws IllegalStateException, IllegalArgumentException, RuntimeException`
 - **Summary:** Retrieves multiple objects in one batched request.
 - **Contract:**
+  - Keys not found in the cache or that have expired will not be present in the returned map; keys explicitly stored with a `null` value (when the Kryo transcoder is active) are included in the map with a `null` value.
   - ⚠️ A missing key is not always a cache miss: when an operation sits unwritten longer than the operation timeout (server stalled or reconnecting, write-queue backlog), the underlying client completes it as timed out without cancelling or erroring it, and the returned map silently lacks that server's keys instead of this method throwing.
 - **Parameters:**
   - `keys` (`String...`) — the cache keys whose associated values are to be retrieved; must not be `null` and must not contain `null` elements
-- **Returns:** a map containing the found key-value pairs; never `null`, but possibly empty if no keys are found
+- **Returns:** a map containing the found key-value pairs (including entries stored with a `null` value when the Kryo transcoder is active); never `null`, but possibly empty if no keys are found
 - **Throws:**
   - `java.lang.IllegalStateException` — if this client has been disconnected or is being disconnected, or if the operation cannot be enqueued because the operation queue remains full beyond the client's maximum block time or the calling thread is interrupted before or while waiting for queue space
   - `java.lang.IllegalArgumentException` — if `keys` is `null`, contains a `null` element or a key with an unpaired UTF-16 surrogate, or contains a key that fails the memcached client's key validation (empty, longer than 250 UTF-8 bytes, or containing a space, CR, LF, or NUL byte)
@@ -5357,7 +5369,7 @@ A Memcached distributed cache client implementation backed by the SpyMemcached l
   ```java
   // Basic bulk get
   Map<String, User> users = cache.getBulk("user:1", "user:2", "user:3");         // never null; missing keys are simply absent
-  users.forEach((key, user) -> System.out.println(key + ": " + user.getName())); // iterates only the found entries
+  users.forEach((key, user) -> System.out.println(key + ": " + (user == null ? "null" : user.getName()))); // iterates found entries
 
   // Bulk get with missing key handling
   Map<String, User> admins = cache.getBulk("admin:1", "admin:2", "admin:3"); // returns only the keys present in cache
@@ -5375,9 +5387,11 @@ A Memcached distributed cache client implementation backed by the SpyMemcached l
   ```
 - **Signature:** `@SuppressWarnings("unchecked") public final Map<String, T> getBulk(final Collection<String> keys) throws IllegalStateException, IllegalArgumentException, RuntimeException`
 - **Summary:** Retrieves multiple objects from the cache using a batched collection request.
+- **Contract:**
+  - Keys not found in the cache or that have expired will not be present in the returned map; keys explicitly stored with a `null` value (when the Kryo transcoder is active) are included in the map with a `null` value.
 - **Parameters:**
   - `keys` (`Collection<String>`) — the collection of cache keys whose associated values are to be retrieved; must not be `null` and must not contain `null` elements
-- **Returns:** a map containing the found key-value pairs; never `null`, but possibly empty if no keys are found
+- **Returns:** a map containing the found key-value pairs (including entries stored with a `null` value when the Kryo transcoder is active); never `null`, but possibly empty if no keys are found
 - **Throws:**
   - `java.lang.IllegalStateException` — if this client has been disconnected or is being disconnected, or if the operation cannot be enqueued because the operation queue remains full beyond the client's maximum block time or the calling thread is interrupted before or while waiting for queue space
   - `java.lang.IllegalArgumentException` — if `keys` is `null`, contains a `null` element or a key with an unpaired UTF-16 surrogate, or contains a key that fails the memcached client's key validation (empty, longer than 250 UTF-8 bytes, or containing a space, CR, LF, or NUL byte)
@@ -5407,10 +5421,11 @@ A Memcached distributed cache client implementation backed by the SpyMemcached l
 - **Summary:** Asynchronously retrieves multiple objects from the cache.
 - **Contract:**
   - This method returns after validation and enqueueing without waiting for server responses; enqueueing can still block briefly if the operation queue is full.
+  - Keys not found in the cache or that have expired will not be present in the returned map; keys explicitly stored with a `null` value (when the Kryo transcoder is active) are included in the map with a `null` value.
   - A no-argument `Future#get()` is bounded by the configured operation timeout; if that outer wait expires, the delegate is cancelled and `ExecutionException` is thrown with a `TimeoutException` cause.
 - **Parameters:**
   - `keys` (`String...`) — the cache keys whose associated values are to be retrieved; must not be `null` and must not contain `null` elements
-- **Returns:** a `ContinuableFuture` that will yield the map of found key-value pairs; the map is never `null` but may be empty
+- **Returns:** a `ContinuableFuture` that will yield the map of found key-value pairs (including entries stored with a `null` value when the Kryo transcoder is active); the map is never `null` but may be empty
 - **Throws:**
   - `java.lang.IllegalStateException` — if this client has been disconnected or is being disconnected, or if the operation cannot be enqueued because the operation queue remains full beyond the client's maximum block time or the calling thread is interrupted before or while waiting for queue space
   - `java.lang.IllegalArgumentException` — if `keys` is `null`, contains a `null` element or a key with an unpaired UTF-16 surrogate, or contains a key that fails the memcached client's key validation (empty, longer than 250 UTF-8 bytes, or containing a space, CR, LF, or NUL byte)
@@ -5436,9 +5451,10 @@ A Memcached distributed cache client implementation backed by the SpyMemcached l
 - **Summary:** Asynchronously retrieves multiple objects using a collection of keys.
 - **Contract:**
   - This method returns after validation and enqueueing without waiting for server responses; enqueueing can still block briefly if the operation queue is full.
+  - Keys not found in the cache or that have expired will not be present in the returned map; keys explicitly stored with a `null` value (when the Kryo transcoder is active) are included in the map with a `null` value.
 - **Parameters:**
   - `keys` (`Collection<String>`) — the collection of cache keys whose associated values are to be retrieved; must not be `null` and must not contain `null` elements
-- **Returns:** a `ContinuableFuture` that will yield the map of found key-value pairs; the map is never `null` but may be empty
+- **Returns:** a `ContinuableFuture` that will yield the map of found key-value pairs (including entries stored with a `null` value when the Kryo transcoder is active); the map is never `null` but may be empty
 - **Throws:**
   - `java.lang.IllegalStateException` — if this client has been disconnected or is being disconnected, or if the operation cannot be enqueued because the operation queue remains full beyond the client's maximum block time or the calling thread is interrupted before or while waiting for queue space
   - `java.lang.IllegalArgumentException` — if `keys` is `null`, contains a `null` element or a key with an unpaired UTF-16 surrogate, or contains a key that fails the memcached client's key validation (empty, longer than 250 UTF-8 bytes, or containing a space, CR, LF, or NUL byte)
@@ -5466,7 +5482,7 @@ A Memcached distributed cache client implementation backed by the SpyMemcached l
 - **Parameters:**
   - `key` (`String`) — the cache key with which the specified value is to be associated; must not be `null`
   - `value` (`T`) — the value to cache; may be `null` when the Kryo transcoder is active (the default with Kryo on the classpath). With the stock spymemcached `SerializingTranscoder` (Kryo absent), a `null` value throws `IllegalArgumentException`
-  - `liveTime` (`long`) — the time-to-live in milliseconds (`0` or negative means no expiration); a positive value is converted to seconds, rounded up if not exact; values over 30 days are stored as an absolute expiration timestamp. A TTL whose absolute expiration would exceed epoch second 2^31-1 (January 2038) is rejected with `IllegalArgumentException` (memcached expirations are 32-bit).
+  - `liveTime` (`long`) — the time-to-live in milliseconds (`0` or negative means no expiration); a positive value is converted to seconds, rounded up if not exact; values over 30 days are stored as an absolute expiration timestamp. A TTL whose absolute expiration would exceed epoch second 2^31-1 (January 2038) is rejected with `IllegalArgumentException` (spymemcached's signed 32-bit `int` expiration limit).
 - **Returns:** `true` if the operation succeeded; `false` otherwise
 - **Throws:**
   - `java.lang.IllegalStateException` — if this client has been disconnected or is being disconnected, or if the operation cannot be enqueued because the operation queue remains full beyond the client's maximum block time or the calling thread is interrupted before or while waiting for queue space
@@ -5514,7 +5530,7 @@ A Memcached distributed cache client implementation backed by the SpyMemcached l
 - **Parameters:**
   - `key` (`String`) — the cache key with which the specified value is to be associated; must not be `null`
   - `value` (`T`) — the value to cache; may be `null` when the Kryo transcoder is active (the default with Kryo on the classpath). With the stock spymemcached `SerializingTranscoder` (Kryo absent), a `null` value throws `IllegalArgumentException`
-  - `liveTime` (`long`) — the time-to-live in milliseconds (`0` or negative means no expiration); a positive value is converted to seconds, rounded up if not exact; values over 30 days are stored as an absolute expiration timestamp. A TTL whose absolute expiration would exceed epoch second 2^31-1 (January 2038) is rejected with `IllegalArgumentException` (memcached expirations are 32-bit).
+  - `liveTime` (`long`) — the time-to-live in milliseconds (`0` or negative means no expiration); a positive value is converted to seconds, rounded up if not exact; values over 30 days are stored as an absolute expiration timestamp. A TTL whose absolute expiration would exceed epoch second 2^31-1 (January 2038) is rejected with `IllegalArgumentException` (spymemcached's signed 32-bit `int` expiration limit).
 - **Returns:** a `ContinuableFuture` that will yield `true` on success or `false` on failure
 - **Throws:**
   - `java.lang.IllegalStateException` — if this client has been disconnected or is being disconnected, or if the operation cannot be enqueued because the operation queue remains full beyond the client's maximum block time or the calling thread is interrupted before or while waiting for queue space
@@ -5564,7 +5580,7 @@ A Memcached distributed cache client implementation backed by the SpyMemcached l
 - **Parameters:**
   - `key` (`String`) — the cache key with which the specified value is to be associated; must not be `null`
   - `value` (`T`) — the value to cache; may be `null` when the Kryo transcoder is active (the default with Kryo on the classpath). With the stock spymemcached `SerializingTranscoder` (Kryo absent), a `null` value throws `IllegalArgumentException`
-  - `liveTime` (`long`) — the time-to-live in milliseconds (`0` or negative means no expiration); a positive value is converted to seconds, rounded up if not exact; values over 30 days are stored as an absolute expiration timestamp. A TTL whose absolute expiration would exceed epoch second 2^31-1 (January 2038) is rejected with `IllegalArgumentException` (memcached expirations are 32-bit).
+  - `liveTime` (`long`) — the time-to-live in milliseconds (`0` or negative means no expiration); a positive value is converted to seconds, rounded up if not exact; values over 30 days are stored as an absolute expiration timestamp. A TTL whose absolute expiration would exceed epoch second 2^31-1 (January 2038) is rejected with `IllegalArgumentException` (spymemcached's signed 32-bit `int` expiration limit).
 - **Returns:** `true` if the object was added; `false` if the key already exists
 - **Throws:**
   - `java.lang.IllegalStateException` — if this client has been disconnected or is being disconnected, or if the operation cannot be enqueued because the operation queue remains full beyond the client's maximum block time or the calling thread is interrupted before or while waiting for queue space
@@ -5596,7 +5612,7 @@ A Memcached distributed cache client implementation backed by the SpyMemcached l
 - **Parameters:**
   - `key` (`String`) — the cache key with which the specified value is to be associated; must not be `null`
   - `value` (`T`) — the value to cache; may be `null` when the Kryo transcoder is active (the default with Kryo on the classpath). With the stock spymemcached `SerializingTranscoder` (Kryo absent), a `null` value throws `IllegalArgumentException`
-  - `liveTime` (`long`) — the time-to-live in milliseconds (`0` or negative means no expiration); a positive value is converted to seconds, rounded up if not exact; values over 30 days are stored as an absolute expiration timestamp. A TTL whose absolute expiration would exceed epoch second 2^31-1 (January 2038) is rejected with `IllegalArgumentException` (memcached expirations are 32-bit).
+  - `liveTime` (`long`) — the time-to-live in milliseconds (`0` or negative means no expiration); a positive value is converted to seconds, rounded up if not exact; values over 30 days are stored as an absolute expiration timestamp. A TTL whose absolute expiration would exceed epoch second 2^31-1 (January 2038) is rejected with `IllegalArgumentException` (spymemcached's signed 32-bit `int` expiration limit).
 - **Returns:** a `ContinuableFuture` that will yield `true` if the add succeeded, or `false` if the key already exists
 - **Throws:**
   - `java.lang.IllegalStateException` — if this client has been disconnected or is being disconnected, or if the operation cannot be enqueued because the operation queue remains full beyond the client's maximum block time or the calling thread is interrupted before or while waiting for queue space
@@ -5633,7 +5649,7 @@ A Memcached distributed cache client implementation backed by the SpyMemcached l
 - **Parameters:**
   - `key` (`String`) — the cache key with which the specified value is to be associated; must not be `null`
   - `value` (`T`) — the value to cache; may be `null` when the Kryo transcoder is active (the default with Kryo on the classpath). With the stock spymemcached `SerializingTranscoder` (Kryo absent), a `null` value throws `IllegalArgumentException`
-  - `liveTime` (`long`) — the time-to-live in milliseconds (`0` or negative means no expiration); a positive value is converted to seconds, rounded up if not exact; values over 30 days are stored as an absolute expiration timestamp. A TTL whose absolute expiration would exceed epoch second 2^31-1 (January 2038) is rejected with `IllegalArgumentException` (memcached expirations are 32-bit).
+  - `liveTime` (`long`) — the time-to-live in milliseconds (`0` or negative means no expiration); a positive value is converted to seconds, rounded up if not exact; values over 30 days are stored as an absolute expiration timestamp. A TTL whose absolute expiration would exceed epoch second 2^31-1 (January 2038) is rejected with `IllegalArgumentException` (spymemcached's signed 32-bit `int` expiration limit).
 - **Returns:** `true` if the object was replaced; `false` if the key does not exist
 - **Throws:**
   - `java.lang.IllegalStateException` — if this client has been disconnected or is being disconnected, or if the operation cannot be enqueued because the operation queue remains full beyond the client's maximum block time or the calling thread is interrupted before or while waiting for queue space
@@ -5670,7 +5686,7 @@ A Memcached distributed cache client implementation backed by the SpyMemcached l
 - **Parameters:**
   - `key` (`String`) — the cache key with which the specified value is to be associated; must not be `null`
   - `value` (`T`) — the value to cache; may be `null` when the Kryo transcoder is active (the default with Kryo on the classpath). With the stock spymemcached `SerializingTranscoder` (Kryo absent), a `null` value throws `IllegalArgumentException`
-  - `liveTime` (`long`) — the time-to-live in milliseconds (`0` or negative means no expiration); a positive value is converted to seconds, rounded up if not exact; values over 30 days are stored as an absolute expiration timestamp. A TTL whose absolute expiration would exceed epoch second 2^31-1 (January 2038) is rejected with `IllegalArgumentException` (memcached expirations are 32-bit).
+  - `liveTime` (`long`) — the time-to-live in milliseconds (`0` or negative means no expiration); a positive value is converted to seconds, rounded up if not exact; values over 30 days are stored as an absolute expiration timestamp. A TTL whose absolute expiration would exceed epoch second 2^31-1 (January 2038) is rejected with `IllegalArgumentException` (spymemcached's signed 32-bit `int` expiration limit).
 - **Returns:** a `ContinuableFuture` that will yield `true` if the replacement succeeded, or `false` if the key does not exist
 - **Throws:**
   - `java.lang.IllegalStateException` — if this client has been disconnected or is being disconnected, or if the operation cannot be enqueued because the operation queue remains full beyond the client's maximum block time or the calling thread is interrupted before or while waiting for queue space
@@ -5892,7 +5908,7 @@ A Memcached distributed cache client implementation backed by the SpyMemcached l
   - `key` (`String`) — the cache key whose associated value is to be incremented; must not be `null`
   - `delta` (`long`) — the amount by which to increment the value when the key already exists; must be non-negative
   - `defaultValue` (`long`) — the initial value to set if the key does not exist; on first-write this value is stored verbatim (`delta` is NOT added on insert)
-  - `liveTime` (`long`) — the time-to-live in milliseconds for the key (`0` or negative means no expiration); a positive value is converted to seconds, rounded up if not exact; values over 30 days are stored as an absolute expiration timestamp. A TTL whose absolute expiration would exceed epoch second 2^31-1 (January 2038) is rejected with `IllegalArgumentException` (memcached expirations are 32-bit).
+  - `liveTime` (`long`) — the time-to-live in milliseconds for the key (`0` or negative means no expiration); a positive value is converted to seconds, rounded up if not exact; values over 30 days are stored as an absolute expiration timestamp. A TTL whose absolute expiration would exceed epoch second 2^31-1 (January 2038) is rejected with `IllegalArgumentException` (spymemcached's signed 32-bit `int` expiration limit).
 - **Returns:** the value after the operation: `defaultValue` if the key did not exist (no delta applied on insert), otherwise the previously stored value plus `delta`; `-1` if the key could neither be found nor seeded (e.g., deleted concurrently between the seeding attempt and the retry)
 - **Throws:**
   - `java.lang.IllegalStateException` — if this client has been disconnected or is being disconnected, or if the operation cannot be enqueued because the operation queue remains full beyond the client's maximum block time or the calling thread is interrupted before or while waiting for queue space
@@ -6033,7 +6049,7 @@ A Memcached distributed cache client implementation backed by the SpyMemcached l
   - `key` (`String`) — the cache key whose associated value is to be decremented; must not be `null`
   - `delta` (`long`) — the amount by which to decrement the value when the key already exists; must be non-negative
   - `defaultValue` (`long`) — the initial value to set if the key does not exist; on first-write this value is stored verbatim (`delta` is NOT subtracted on insert)
-  - `liveTime` (`long`) — the time-to-live in milliseconds for the key (`0` or negative means no expiration); a positive value is converted to seconds, rounded up if not exact; values over 30 days are stored as an absolute expiration timestamp. A TTL whose absolute expiration would exceed epoch second 2^31-1 (January 2038) is rejected with `IllegalArgumentException` (memcached expirations are 32-bit).
+  - `liveTime` (`long`) — the time-to-live in milliseconds for the key (`0` or negative means no expiration); a positive value is converted to seconds, rounded up if not exact; values over 30 days are stored as an absolute expiration timestamp. A TTL whose absolute expiration would exceed epoch second 2^31-1 (January 2038) is rejected with `IllegalArgumentException` (spymemcached's signed 32-bit `int` expiration limit).
 - **Returns:** the value after the operation: `defaultValue` if the key did not exist (no delta applied on insert), otherwise the previously stored value minus `delta`, clamped at `0`; `-1` if the key could neither be found nor seeded (e.g., deleted concurrently between the seeding attempt and the retry)
 - **Throws:**
   - `java.lang.IllegalStateException` — if this client has been disconnected or is being disconnected, or if the operation cannot be enqueued because the operation queue remains full beyond the client's maximum block time or the calling thread is interrupted before or while waiting for queue space
@@ -6093,14 +6109,14 @@ A Memcached distributed cache client implementation backed by the SpyMemcached l
 - **Signature:** `public boolean flushAll(final long delay) throws IllegalStateException, IllegalArgumentException, RuntimeException`
 - **Summary:** Requests a delayed flush from every connected Memcached server.
 - **Contract:**
-  - The delay is converted from milliseconds to seconds for Memcached (rounded up if not exact).
+  - The delay is converted from milliseconds to seconds for Memcached (rounded up if not exact); delays longer than 30 days are converted to an absolute Unix timestamp computed from this client's clock (subject to client/server clock skew).
 - **Parameters:**
-  - `delay` (`long`) — the delay in milliseconds before the flush operation is executed; a positive value is converted to seconds, rounded up if not exact. A value of `0` or negative flushes immediately.
-- **Returns:** the final server callback's result; in a single-server configuration, `true` means the flush was scheduled successfully and `false` means it was not
+  - `delay` (`long`) — the delay in milliseconds before the flush operation is executed; a positive value is converted to seconds, rounded up if not exact; values over 30 days are converted to an absolute Unix expiration timestamp. A value of `0` or negative flushes immediately.
+- **Returns:** the final server callback's result; in a single-server configuration, `true` means the flush was scheduled successfully and `false` means it was not (including server errors or unsent write-queue timeouts, which spymemcached maps to `false`)
 - **Throws:**
   - `java.lang.IllegalStateException` — if this client has been disconnected or is being disconnected, or if the flush operations cannot be enqueued because an operation queue remains full beyond the client's maximum block time or the calling thread is interrupted before or while waiting for queue space
-  - `java.lang.IllegalArgumentException` — if `delay` is large enough that its absolute expiration timestamp would exceed memcached's 32-bit expiration limit (roughly beyond the year 2038)
-  - `java.lang.RuntimeException` — if the operation fails or is cancelled, the response wait times out or is interrupted
+  - `java.lang.IllegalArgumentException` — if `delay` is large enough that its absolute expiration timestamp would exceed spymemcached's signed 32-bit `int` expiration limit (epoch second `2^31-1`, roughly beyond the year 2038)
+  - `java.lang.RuntimeException` — if the operation is cancelled or the response wait times out or is interrupted
 - **Examples:**
   ```java
   // Schedule a flush to happen in 5 seconds
@@ -6126,6 +6142,7 @@ A Memcached distributed cache client implementation backed by the SpyMemcached l
 - **Contract:**
   - The method returns after enqueueing without waiting for server responses; enqueueing can still block briefly if the operation queue is full.
   - The returned Future can be used to check when the operation completes.
+  - Calling no-argument `Future#get()` is bounded by the configured operation timeout: if that wait expires, the underlying flush operations are cancelled (marking the future cancelled/done) and spymemcached's `RuntimeException` (with a `TimeoutException` cause) is rethrown, whereas a caller-timed `get(timeout, unit)` passes straight through without cancelling.
 - **Parameters:**
   - (none)
 - **Returns:** a `ContinuableFuture` that yields the final server callback's result; for one server, `true` means the flush was accepted and `false` means it was not
@@ -6154,13 +6171,13 @@ A Memcached distributed cache client implementation backed by the SpyMemcached l
 - **Summary:** Asynchronously schedules a flush after a delay.
 - **Contract:**
   - The method returns after enqueueing without waiting for server responses; enqueueing can still block briefly if the operation queue is full.
-  - The delay is converted from milliseconds to seconds for Memcached (rounded up if not exact).
+  - The delay is converted from milliseconds to seconds for Memcached (rounded up if not exact); delays longer than 30 days are converted to an absolute Unix timestamp computed from this client's clock (subject to client/server clock skew).
 - **Parameters:**
-  - `delay` (`long`) — the delay in milliseconds before the flush operation is executed; a positive value is converted to seconds, rounded up if not exact. A value of `0` or negative flushes immediately.
+  - `delay` (`long`) — the delay in milliseconds before the flush operation is executed; a positive value is converted to seconds, rounded up if not exact; values over 30 days are converted to an absolute Unix expiration timestamp. A value of `0` or negative flushes immediately.
 - **Returns:** a `ContinuableFuture` that yields the final server callback's result; for one server, `true` means the flush was scheduled and `false` means it was not
 - **Throws:**
   - `java.lang.IllegalStateException` — if this client has been disconnected or is being disconnected, or if the flush operations cannot be enqueued because an operation queue remains full beyond the client's maximum block time or the calling thread is interrupted before or while waiting for queue space
-  - `java.lang.IllegalArgumentException` — if `delay` is large enough that its absolute expiration timestamp would exceed memcached's 32-bit expiration limit (roughly beyond the year 2038)
+  - `java.lang.IllegalArgumentException` — if `delay` is large enough that its absolute expiration timestamp would exceed spymemcached's signed 32-bit `int` expiration limit (epoch second `2^31-1`, roughly beyond the year 2038)
 - **Examples:**
   ```java
   // Schedule a flush to happen in 10 seconds
@@ -6211,6 +6228,7 @@ A Memcached distributed cache client implementation backed by the SpyMemcached l
 - **Summary:** Disconnects from all Memcached servers, optionally waiting for responses to pending operations.
 - **Contract:**
   - After this method returns, the cache client must not be used again; any subsequent operations will fail.
+  - An operation already past its shutdown check when this method is called can still be enqueued during the graceful wait, after the no-op barrier, and is then abandoned when the connections close.
   - Once called, no other operations should be attempted on this client instance.
 - **Parameters:**
   - `timeout` (`long`) — the maximum response-wait time, in milliseconds, after the graceful no-op commands have been enqueued; must not be negative. A value of `0` skips graceful enqueueing and waiting for pending operations. Synchronization, queue admission, and resource teardown are outside this bound (unlike the constructor's operation `timeout`, this parameter permits zero).
@@ -6433,7 +6451,7 @@ A distributed lock implementation using Memcached as the coordination service.
   - `target` (`K`) — the target resource whose lock status is to be checked (must not be null)
 - **Returns:** `true` if the lock is currently held, `false` otherwise
 - **Throws:**
-  - `java.lang.IllegalStateException` — if this lock client has been closed or is being closed
+  - `java.lang.IllegalStateException` — if this lock client has been closed or is being closed, or if the underlying `SpyMemcached` client refuses the read because its operation queue is full or the calling thread is already interrupted on entry
   - `java.lang.IllegalArgumentException` — if `target` is `null`, or if the key derived from `target` (via `toKey`) is `null`, contains an unpaired UTF-16 surrogate, or is rejected by the memcached client (empty, longer than 250 bytes, or containing a space, CR, LF, or NUL byte)
   - `java.lang.RuntimeException` — if key conversion fails, or if the Memcached read or value decoding fails
 - **Examples:**
@@ -6476,7 +6494,7 @@ A distributed lock implementation using Memcached as the coordination service.
   - `target` (`K`) — the target resource whose associated lock value is to be retrieved (must not be null)
 - **Returns:** the value associated with the lock, or `null` if the target is not locked or if the lock stores an empty byte array
 - **Throws:**
-  - `java.lang.IllegalStateException` — if this lock client has been closed or is being closed
+  - `java.lang.IllegalStateException` — if this lock client has been closed or is being closed, or if the underlying `SpyMemcached` client refuses the read because its operation queue is full or the calling thread is already interrupted on entry
   - `java.lang.IllegalArgumentException` — if `target` is `null`, or if the key derived from `target` (via `toKey`) is `null`, contains an unpaired UTF-16 surrogate, or is rejected by the memcached client (empty, longer than 250 bytes, or containing a space, CR, LF, or NUL byte)
   - `java.lang.RuntimeException` — if key conversion fails, or if the Memcached read or value decoding fails
 - **Examples:**

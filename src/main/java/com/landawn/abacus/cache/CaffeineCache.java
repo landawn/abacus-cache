@@ -172,7 +172,10 @@ public class CaffeineCache<K, V> extends AbstractCache<K, V> {
      * <p><b>Thread Safety:</b> This method is thread-safe and can be called concurrently
      * from multiple threads. The underlying Caffeine cache handles synchronization. If this
      * operation races with {@link #close()}, it removes its own late write when that mapping is
-     * still current and then throws {@link IllegalStateException}; a newer mapping with a different
+     * still current and then throws {@link IllegalStateException}. If that cleanup itself fails (a
+     * synchronous {@code RemovalListener} or custom {@code Ticker} throws while probing or removing),
+     * the late write can remain visible through the caller-owned Caffeine cache, and the cleanup
+     * failure is attached to the {@code IllegalStateException} as suppressed. A newer mapping with a different
      * value instance written directly through the caller-owned Caffeine cache is left completely
      * untouched - the closed-state cleanup probes it quietly, without recording statistics or
      * refreshing its expiration metadata. As with any value-based conditional removal, an ABA
@@ -207,7 +210,8 @@ public class CaffeineCache<K, V> extends AbstractCache<K, V> {
      *         write, not that the entry is retained: a size- or weight-bounded cache may evict it at once
      *         (for example, with {@code maximumSize(0)} or an entry heavier than {@code maximumWeight})
      * @throws IllegalStateException if the cache has been closed, including when {@link #close()} runs concurrently
-     *         with this put (a late write that is still current is removed before the exception is thrown)
+     *         with this put (a late write that is still current is removed before the exception is thrown;
+     *         if that removal fails, the write may remain and the failure is attached as suppressed)
      * @throws IllegalArgumentException if {@code key} or {@code value} is {@code null}, or the configured weigher returns a negative weight
      * @throws RuntimeException if the configured ticker, weigher, or variable-expiration callback fails while storing the entry
      */
@@ -242,11 +246,19 @@ public class CaffeineCache<K, V> extends AbstractCache<K, V> {
         // mapping it explicitly disclaims ownership of. An equals-equal different instance written
         // between the probe and the conditional remove is indistinguishable, same as the ABA case.
         if (isClosed.get()) {
-            if (cacheImpl.policy().getIfPresentQuietly(key) == value) {
-                cacheImpl.asMap().remove(key, value);
+            final IllegalStateException closedException = new IllegalStateException("This cache has been closed");
+
+            // A synchronous RemovalListener or custom Ticker can throw while probing or removing
+            // the late write; attach that failure as suppressed rather than masking the closed state.
+            try {
+                if (cacheImpl.policy().getIfPresentQuietly(key) == value) {
+                    cacheImpl.asMap().remove(key, value);
+                }
+            } catch (final RuntimeException e) {
+                closedException.addSuppressed(e);
             }
 
-            throw new IllegalStateException("This cache has been closed");
+            throw closedException;
         }
 
         putCount.increment();
@@ -561,7 +573,8 @@ public class CaffeineCache<K, V> extends AbstractCache<K, V> {
     public CacheStats stats() {
         final com.github.benmanes.caffeine.cache.stats.CacheStats caffeineStats = cacheImpl.stats();
 
-        final long maximum = cacheImpl.policy().eviction().map(com.github.benmanes.caffeine.cache.Policy.Eviction::getMaximum).orElse(0L);
+        final var eviction = cacheImpl.policy().eviction();
+        final long maximum = eviction.isPresent() ? eviction.get().getMaximum() : 0L;
         final int capacity = maximum > Integer.MAX_VALUE ? Integer.MAX_VALUE : (int) maximum;
 
         final long estimatedSize = cacheImpl.estimatedSize();

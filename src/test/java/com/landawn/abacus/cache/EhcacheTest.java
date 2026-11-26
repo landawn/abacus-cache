@@ -491,6 +491,30 @@ class EhcacheTest {
     }
 
     @Test
+    @SuppressWarnings("unchecked")
+    void putAllSinglePassValidationRejectsNullKeyOrValueWithoutCallingDelegateAndForwardsEmpty() {
+        final org.ehcache.Cache<String, String> delegate = org.mockito.Mockito.mock(org.ehcache.Cache.class);
+        final Ehcache<String, String> wrapper = new Ehcache<>(delegate);
+
+        final Map<String, String> nullKeyMap = new java.util.LinkedHashMap<>();
+        nullKeyMap.put("a", "1");
+        nullKeyMap.put(null, "2");
+        final IllegalArgumentException nullKeyError = assertThrows(IllegalArgumentException.class, () -> wrapper.putAll(nullKeyMap));
+        assertTrue(nullKeyError.getMessage().contains("null key"));
+
+        final Map<String, String> nullValueMap = new java.util.LinkedHashMap<>();
+        nullValueMap.put("a", "1");
+        nullValueMap.put("b", null);
+        final IllegalArgumentException nullValueError = assertThrows(IllegalArgumentException.class, () -> wrapper.putAll(nullValueMap));
+        assertTrue(nullValueError.getMessage().contains("null value"));
+
+        org.mockito.Mockito.verify(delegate, org.mockito.Mockito.never()).putAll(org.mockito.Mockito.any());
+
+        wrapper.putAll(Map.of());
+        org.mockito.Mockito.verify(delegate).putAll(Map.of());
+    }
+
+    @Test
     void removeAllNullKeys() {
         final CacheManager cm = CacheManagerBuilder.newCacheManagerBuilder().build(true);
         try {

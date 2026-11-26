@@ -110,12 +110,11 @@ public class JRedisCluster<T> extends AbstractJedisCacheClient<T> {
      *
      * <p><b>Implementation note:</b> if topology discovery fails partway (after Jedis has created
      * per-node connection pools internally but before the client is fully constructed), the
-     * builder throws and this wrapper receives no handle it could close, so any pools created
-     * during the failed discovery are stranded inside Jedis. They are not reclaimed by garbage
-     * collection: with the default pool configuration, commons-pool registers each pool with the
-     * platform MBean server, which keeps the pool (and its scheduled idle-eviction task) alive until
-     * JVM exit. This is internal to Jedis and cannot be remediated from this wrapper; avoid tight
-     * construction-retry loops against a partially unavailable cluster.
+     * builder throws and this wrapper receives no handle it could close. This wrapper disables
+     * commons-pool JMX MBean registration on its default pool configuration so any stranded pools
+     * remain eligible for garbage collection (and commons-pool's {@code EvictionTimer} cancels
+     * their idle-eviction tasks automatically once collected); still, avoid tight construction-retry
+     * loops against a partially unavailable cluster.
      *
      * @param serverUrl the Redis Cluster seed node(s) in format "host1:port1,host2:port2,...". Must not be {@code null}, empty, or blank.
      * @throws IllegalArgumentException if {@code serverUrl} is {@code null}, empty, blank, or contains no valid server addresses
@@ -188,7 +187,7 @@ public class JRedisCluster<T> extends AbstractJedisCacheClient<T> {
             nodes.add(new HostAndPort(addr.getHostString(), addr.getPort()));
         }
 
-        cluster = RedisClusterClient.builder().nodes(nodes).clientConfig(clientConfig).build();
+        cluster = RedisClusterClient.builder().nodes(nodes).clientConfig(clientConfig).poolConfig(buildPoolConfig()).build();
     }
 
     /**
@@ -203,7 +202,7 @@ public class JRedisCluster<T> extends AbstractJedisCacheClient<T> {
      * @throws IllegalArgumentException if {@code serverUrl} is {@code null}/empty/blank or {@code cluster} is {@code null}
      * @throws IllegalStateException if the optional Kryo dependency is not on the classpath or cannot be initialized
      */
-    JRedisCluster(final String serverUrl, final RedisClusterClient cluster) throws IllegalArgumentException {
+    JRedisCluster(final String serverUrl, final RedisClusterClient cluster) throws IllegalArgumentException, IllegalStateException {
         super(serverUrl);
 
         this.cluster = N.checkArgNotNull(cluster, cs.cluster);

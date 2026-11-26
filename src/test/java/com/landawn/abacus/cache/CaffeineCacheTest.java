@@ -546,6 +546,50 @@ class CaffeineCacheTest {
         }
     }
 
+    @SuppressWarnings("unchecked")
+    @Test
+    void putRacingClosePreservesIllegalStateExceptionWhenCleanupThrows() throws InterruptedException {
+        final com.github.benmanes.caffeine.cache.Cache<String, String> delegate = mock(com.github.benmanes.caffeine.cache.Cache.class);
+        final CountDownLatch putStarted = new CountDownLatch(1);
+        final CountDownLatch allowPutToFinish = new CountDownLatch(1);
+        final RuntimeException cleanupFailure = new RuntimeException("ticker failed during post-close probe");
+
+        Mockito.when(delegate.policy()).thenThrow(cleanupFailure);
+        doAnswer(invocation -> {
+            putStarted.countDown();
+            assertTrue(allowPutToFinish.await(5, TimeUnit.SECONDS));
+            return null;
+        }).when(delegate).put("k", "v");
+
+        final CaffeineCache<String, String> cache = new CaffeineCache<>(delegate);
+        final AtomicReference<Throwable> putFailure = new AtomicReference<>();
+        final Thread putThread = new Thread(() -> {
+            try {
+                cache.put("k", "v", 0, 0);
+            } catch (final Throwable e) {
+                putFailure.set(e);
+            }
+        });
+
+        try {
+            putThread.start();
+            assertTrue(putStarted.await(5, TimeUnit.SECONDS));
+
+            cache.close();
+            allowPutToFinish.countDown();
+            putThread.join(5_000L);
+
+            assertFalse(putThread.isAlive());
+            final IllegalStateException thrown = assertInstanceOf(IllegalStateException.class, putFailure.get());
+            assertEquals(1, thrown.getSuppressed().length);
+            org.junit.jupiter.api.Assertions.assertSame(cleanupFailure, thrown.getSuppressed()[0]);
+        } finally {
+            allowPutToFinish.countDown();
+            putThread.join(5_000L);
+            cache.close();
+        }
+    }
+
     @Test
     void removalListenerCloseDoesNotDeadlockWithConcurrentClear() throws InterruptedException {
         assertRemovalListenerDoesNotDeadlock(false, false, "close");

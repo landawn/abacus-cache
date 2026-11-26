@@ -204,6 +204,23 @@ class AbstractDistributedCacheClientTest {
     }
 
     @Test
+    void compatibilityGuardsClearThreadLocalWhenEmptyAndAvoidAllocatingOnUnmatchedExit() throws Exception {
+        final java.lang.reflect.Field field = DistributedCacheClientCompatibilitySupport.class.getDeclaredField("ACTIVE_BRIDGES");
+        field.setAccessible(true);
+        @SuppressWarnings("unchecked")
+        final ThreadLocal<Object> activeBridges = (ThreadLocal<Object>) field.get(null);
+
+        assertNull(activeBridges.get());
+        DistributedCacheClientCompatibilitySupport.exit(client, DistributedCacheClientCompatibilitySupport.WRITE_PAIR);
+        assertNull(activeBridges.get(), "exit without active bridge must not allocate a ThreadLocal map");
+
+        assertTrue(DistributedCacheClientCompatibilitySupport.tryEnter(client, DistributedCacheClientCompatibilitySupport.WRITE_PAIR));
+        org.junit.jupiter.api.Assertions.assertNotNull(activeBridges.get());
+        DistributedCacheClientCompatibilitySupport.exit(client, DistributedCacheClientCompatibilitySupport.WRITE_PAIR);
+        assertNull(activeBridges.get(), "last exit must clear the ThreadLocal entry");
+    }
+
+    @Test
     void compatibilityOverrideLookupRejectsUnknownAndMissingMethods() {
         assertFalse(DistributedCacheClientCompatibilitySupport.isOverridden(DistributedCacheClient.class, "unknown"));
         assertFalse(DistributedCacheClientCompatibilitySupport.isOverridden(Object.class, "put"));

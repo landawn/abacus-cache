@@ -50,6 +50,41 @@ class SpyMemcachedFutureTest {
 
     @Test
     @SuppressWarnings("unchecked")
+    void asyncFlushAllCancelsDelegateWhenGetTimesOut() throws Exception {
+        final MemcachedClient delegate = mock(MemcachedClient.class);
+        final net.spy.memcached.internal.OperationFuture<Boolean> flushOp = mock(net.spy.memcached.internal.OperationFuture.class);
+        final RuntimeException timeoutFailure = new RuntimeException("Timed out waiting for operation", new TimeoutException("timed out"));
+        final RejectedExecutionException cancelFailure = new RejectedExecutionException("listener executor shut down");
+        when(flushOp.get()).thenThrow(timeoutFailure);
+        when(flushOp.cancel(true)).thenReturn(true).thenThrow(cancelFailure);
+        when(delegate.flush()).thenReturn(flushOp);
+        when(delegate.flush(5)).thenReturn(flushOp);
+
+        final SpyMemcached<Object> cache = clientWithDelegate(delegate);
+        final RuntimeException immediateError = assertThrows(RuntimeException.class, () -> cache.asyncFlushAll().get());
+        assertSame(timeoutFailure, immediateError);
+        // Second call verifies a cancellation failure is suppressed onto the timeout exception rather than masking it.
+        final RuntimeException delayedError = assertThrows(RuntimeException.class, () -> cache.asyncFlushAll(5_000L).get());
+        assertSame(timeoutFailure, delayedError);
+        assertEquals(1, timeoutFailure.getSuppressed().length);
+        assertSame(cancelFailure, timeoutFailure.getSuppressed()[0]);
+        verify(flushOp, times(2)).cancel(true);
+
+        // Non-timeout RuntimeException from get() and caller-timed get(timeout, unit) must NOT cancel the delegate.
+        final net.spy.memcached.internal.OperationFuture<Boolean> otherOp = mock(net.spy.memcached.internal.OperationFuture.class);
+        final RuntimeException nonTimeout = new IllegalStateException("unexpected state");
+        when(otherOp.get()).thenThrow(nonTimeout);
+        when(otherOp.get(10L, TimeUnit.MILLISECONDS)).thenThrow(new TimeoutException("caller timeout"));
+        when(delegate.flush()).thenReturn(otherOp);
+
+        assertSame(nonTimeout, assertThrows(RuntimeException.class, () -> cache.asyncFlushAll().get()));
+        assertThrows(TimeoutException.class, () -> cache.asyncFlushAll().get(10L, TimeUnit.MILLISECONDS));
+        verify(otherOp, never()).cancel(true);
+        verify(otherOp, never()).cancel(false);
+    }
+
+    @Test
+    @SuppressWarnings("unchecked")
     void noArgumentGetIsBoundedWhileExplicitTimeoutPassesThrough() throws Exception {
         final Class<?> adapterType = Class.forName(SpyMemcached.class.getName() + "$DefaultTimeoutFuture");
         final Constructor<?> constructor = adapterType.getDeclaredConstructor(Future.class, long.class);

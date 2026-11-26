@@ -223,6 +223,29 @@ class JRedisTest {
     }
 
     @Test
+    void defaultPoolConfigDisablesJmxRegistration() {
+        final org.apache.commons.pool2.impl.GenericObjectPoolConfig<redis.clients.jedis.Connection> poolConfig = AbstractJedisCacheClient.buildPoolConfig();
+        assertTrue(!poolConfig.getJmxEnabled());
+
+        final RedisClient mockClient = Mockito.mock(RedisClient.class);
+        final RedisClient.Builder builder = Mockito.mock(RedisClient.Builder.class, Mockito.RETURNS_SELF);
+        when(builder.build()).thenReturn(mockClient);
+
+        try (MockedStatic<RedisClient> factory = Mockito.mockStatic(RedisClient.class)) {
+            factory.when(RedisClient::builder).thenReturn(builder);
+            final JRedis<Object> local = new JRedis<>("localhost:6379", 1000L);
+            try {
+                final org.mockito.ArgumentCaptor<org.apache.commons.pool2.impl.GenericObjectPoolConfig<redis.clients.jedis.Connection>> captor = org.mockito.ArgumentCaptor
+                        .forClass(org.apache.commons.pool2.impl.GenericObjectPoolConfig.class);
+                verify(builder).poolConfig(captor.capture());
+                assertTrue(!captor.getValue().getJmxEnabled());
+            } finally {
+                local.disconnect();
+            }
+        }
+    }
+
+    @Test
     void serverUrlReturnsConstructorValue() {
         assertEquals("localhost:6379", cache.serverUrl());
     }

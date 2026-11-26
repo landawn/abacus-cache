@@ -51,7 +51,9 @@ import lombok.experimental.Accessors;
  * <li>Deterministic memory lifetime through a shared {@link Arena}</li>
  * <li>Type-safe memory access via {@link MemorySegment}</li>
  * <li>Comparable steady-state (get/put) performance to an {@code Unsafe}-based implementation;
- *     construction differs - see the construction-cost note on {@code allocate}</li>
+ *     construction differs because {@link Arena#allocate(long)} zero-fills the entire region eagerly
+ *     (making all pages immediately resident in physical memory), whereas {@link OffHeapCache} leaves
+ *     its region uninitialized until slots are first written</li>
  * <li>Better compatibility with future Java versions</li>
  * </ul>
  *
@@ -59,9 +61,13 @@ import lombok.experimental.Accessors;
  * <ul>
  * <li>Uses the Foreign Function &amp; Memory API as finalized in Java 22 (JEP 454); the earlier preview
  *     versions of that API are not supported</li>
- * <li>Needs no JVM flags: arena allocation and {@link MemorySegment} copies are not restricted
+ * <li>Needs no JVM access flags: arena allocation and {@link MemorySegment} copies are not restricted
  *     methods, so neither {@code --sun-misc-unsafe-memory-access} nor {@code --enable-native-access}
  *     is required</li>
+ * <li><b>Native-memory accounting:</b> like {@link OffHeapCache}, {@link Arena#ofShared()} allocates
+ *     native memory outside both the Java heap and {@code -XX:MaxDirectMemorySize} (only GC-managed
+ *     {@link Arena#ofAuto()} arenas and direct {@link java.nio.ByteBuffer}s reserve against that
+ *     limit), so size OS/container memory limits to include the cache capacity</li>
  * <li>Not designed for tiny objects (&lt; 128 bytes after serialization)</li>
  * <li>Objects are copied, so modifications don't affect cached values</li>
  * <li>{@link java.nio.ByteBuffer} values store bytes from index 0 to the current position. Reads
@@ -94,9 +100,14 @@ import lombok.experimental.Accessors;
  *     (double) stats.occupiedMemory() / stats.allocatedMemory());
  * }</pre>
  *
+ * <p><b>Thread Safety:</b> This cache is thread-safe for concurrent reads, writes, removals, and
+ * statistics queries. {@link #close()} coordinates with in-flight operations and cannot be called
+ * reentrantly from a cache callback (serializer, deserializer, store selector, promotion predicate,
+ * or {@link OffHeapStore} method), which throws {@link IllegalStateException}. (For the builder's
+ * own thread safety, see {@link Builder}.)
+ *
  * @param <K> the type of keys used to identify cache entries
  * @param <V> the type of values stored in the cache
- * @see AbstractOffHeapCache
  * @see OffHeapCache
  * @see OffHeapCacheStats
  * @see OffHeapStore
@@ -106,15 +117,12 @@ public class ForeignMemoryOffHeapCache<K, V> extends AbstractOffHeapCache<K, V> 
 
     private static final Logger logger = LoggerFactory.getLogger(ForeignMemoryOffHeapCache.class);
 
-    // Assigned exactly once in allocate() during construction and never reassigned
-    // afterwards (close() merely closes the Arena without nulling these). They must keep
-    // NO field initializer (not even "= null"): allocate() runs inside the super constructor,
-    // before this class's initializers, which would otherwise wipe the assignment. Safe
-    // publication of the cache instance establishes the necessary happens-before,
-    // so these are intentionally non-volatile to avoid a memory barrier on every
-    // off-heap copy in the hot get/put paths.
-    private Arena arena;
-    private MemorySegment buffer;
+    // Assigned once in allocate() during the super constructor (before this class's own field
+    // initializers would run, so these MUST keep NO field initializer, not even "= null").
+    // Declared volatile so unsafe publication of a ForeignMemoryOffHeapCache reference cannot
+    // expose null to another thread (which would cause NPE on copy or silently skip arena.close()).
+    private volatile Arena arena;
+    private volatile MemorySegment buffer;
 
     /**
      * Creates a {@code ForeignMemoryOffHeapCache} with the specified capacity in megabytes.
@@ -282,11 +290,12 @@ public class ForeignMemoryOffHeapCache<K, V> extends AbstractOffHeapCache<K, V> 
      * @param testerForLoadingItemFromDiskToMemory predicate to determine when to promote items from disk back to
      *                                             memory based on access patterns. Receives the {@link ActivityPrint},
      *                                             entry size, and I/O elapsed time. Return {@code true} to promote
-     *                                             the value to memory. Use {@code null} to disable automatic promotion.
+     *                                             the value to memory. Use {@code null} to disable automatic promotion. Never
+     *                                             consulted for values the {@code storeSelector} routed disk-only.
      * @param storeSelector function to determine storage location for each put operation. Receives the key, value,
      *                      and size, and should return: {@code 0} for default (try memory, fallback to disk),
      *                      {@code 1} for memory only (never store to disk), or {@code 2} for disk only (always
-     *                      store to disk). Use {@code null} for default behavior (always try memory first).
+     *                      store to disk, and never promote it into memory). Use {@code null} for default behavior (always try memory first).
      * @throws IllegalArgumentException if {@code capacityInMB} is not positive, if {@code maxBlockSize} is
      *                                  outside [1024, 1048576], or if {@code vacatingFactor} is NaN or outside [0.0, 1.0]
      * @throws OutOfMemoryError if native memory allocation fails
@@ -398,11 +407,10 @@ public class ForeignMemoryOffHeapCache<K, V> extends AbstractOffHeapCache<K, V> 
      * efficient. The relative offset within the buffer is computed by subtracting the region's base
      * address from {@code startPtr} to determine the correct position in the segment.
      *
-     * <p><b>Memory Management:</b> Unlike the {@code sun.misc.Unsafe}-based variant, {@link MemorySegment#copy}
-     * performs bounds checking. An out-of-range offset or length raises {@link IndexOutOfBoundsException},
-     * and accessing the segment after its backing {@link Arena} has been closed (see {@link #deallocate()})
-     * raises {@link IllegalStateException}, instead of risking the undefined behavior / JVM crash of an
-     * unchecked native copy.
+     * <p><b>Memory Management:</b> {@link MemorySegment#copy} enforces both bounds checking and
+     * thread-safe scoped-memory temporal safety. An out-of-range offset or length raises
+     * {@link IndexOutOfBoundsException}, and accessing the segment after its backing {@link Arena}
+     * has been closed (see {@link #deallocate()}) raises {@link IllegalStateException}.
      *
      * @param startPtr the source memory address in off-heap memory from which to copy data. Must be a
      *                 valid address within the allocated memory region.
@@ -436,11 +444,10 @@ public class ForeignMemoryOffHeapCache<K, V> extends AbstractOffHeapCache<K, V> 
      * efficient. The relative offset within the buffer is computed by subtracting the region's base
      * address from {@code startPtr} to determine the correct position in the segment.
      *
-     * <p><b>Memory Management:</b> Unlike the {@code sun.misc.Unsafe}-based variant, {@link MemorySegment#copy}
-     * performs bounds checking. An out-of-range offset or length raises {@link IndexOutOfBoundsException},
-     * and accessing the segment after its backing {@link Arena} has been closed (see {@link #deallocate()})
-     * raises {@link IllegalStateException}, instead of risking the undefined behavior / JVM crash of an
-     * unchecked native copy.
+     * <p><b>Memory Management:</b> {@link MemorySegment#copy} enforces both bounds checking and
+     * thread-safe scoped-memory temporal safety. An out-of-range offset or length raises
+     * {@link IndexOutOfBoundsException}, and accessing the segment after its backing {@link Arena}
+     * has been closed (see {@link #deallocate()}) raises {@link IllegalStateException}.
      *
      * @param startPtr the destination memory address in off-heap memory. Must be a valid address
      *                 within the allocated memory region.
@@ -511,6 +518,9 @@ public class ForeignMemoryOffHeapCache<K, V> extends AbstractOffHeapCache<K, V> 
      * (except {@code capacityInMB}) and can be overridden before calling {@link #build()}.
      * Custom serializers, deserializers, promotion predicates, storage selectors, and
      * stores may be invoked concurrently and therefore must be thread-safe.
+     *
+     * <p><b>Thread Safety:</b> A builder is not thread-safe: configure it and call {@link #build()} on
+     * one thread, or synchronize externally. The cache it builds is safe for concurrent use.
      *
      * <p><b>&#9888;&#65039; Store ownership:</b> A built cache assumes ownership of its configured
      * {@link OffHeapStore} and closes it during explicit early shutdown or from the cache's JVM
@@ -724,7 +734,8 @@ public class ForeignMemoryOffHeapCache<K, V> extends AbstractOffHeapCache<K, V> 
          * <ul>
          * <li>0 - default routing (try memory first, fallback to disk if memory unavailable)</li>
          * <li>1 - memory only (never store to disk, operation fails if memory unavailable)</li>
-         * <li>2 - disk only (always store to disk via {@link #offHeapStore}, skip memory)</li>
+         * <li>2 - disk only (always store to disk via {@link #offHeapStore}, skip memory; the value is
+         * also never promoted into memory by {@link #testerForLoadingItemFromDiskToMemory})</li>
          * </ul>
          * The selector is evaluated for every put. Disk routing requires an
          * {@link #offHeapStore}; without one, disk-only puts return {@code false}.
@@ -765,6 +776,8 @@ public class ForeignMemoryOffHeapCache<K, V> extends AbstractOffHeapCache<K, V> 
 
         /**
          * Sets the predicate used to decide whether an item should be loaded from disk to memory.
+         * It is never consulted for values the {@link #storeSelector} routed disk-only ({@code 2}):
+         * those always stay on disk.
          *
          * @param testerForLoadingItemFromDiskToMemory the predicate to use
          * @return this builder
@@ -798,8 +811,9 @@ public class ForeignMemoryOffHeapCache<K, V> extends AbstractOffHeapCache<K, V> 
          * If {@code maxBlockSizeInBytes} is {@code 0}, the default block size (8192) is applied.
          *
          * <p><b>Memory Management:</b>
-         * Calling this method immediately allocates native memory using the Foreign Memory API and
-         * zero-fills all of it (see the construction-cost note on {@link ForeignMemoryOffHeapCache#allocate(long)}).
+         * Calling this method immediately allocates native memory using a shared {@link Arena}
+         * (outside {@code -XX:MaxDirectMemorySize}) and zero-fills the entire region eagerly
+         * (see the class-level notes on {@link ForeignMemoryOffHeapCache}).
          * The cache registers a JVM shutdown hook for application-lifetime cleanup; call
          * {@link ForeignMemoryOffHeapCache#close()} only to release it deliberately before JVM shutdown.
          *

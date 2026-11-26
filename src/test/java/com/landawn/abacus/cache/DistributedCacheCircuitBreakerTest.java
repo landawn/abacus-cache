@@ -405,6 +405,115 @@ class DistributedCacheCircuitBreakerTest {
 
     // Validation
 
+    /**
+     * Regression: a successful read sampled its "success time" only after its response, so a reader
+     * preempted there looked newer than a failure another reader recorded meanwhile and reset the
+     * circuit that failure had just opened. Ordering is now by request start: a slow success must
+     * never erase a failure recorded while it was in flight, whether the circuit was closed when the
+     * slow request started or already failing (retry window elapsed).
+     */
+    @Test
+    void slowSuccessDoesNotResetACircuitOpenedByAFailureRecordedWhileItWasInFlight() throws Exception {
+        for (final boolean failingBeforeRequest : new boolean[] { false, true }) {
+            final CountDownLatch slowEntered = new CountDownLatch(1);
+            final CountDownLatch releaseSlow = new CountDownLatch(1);
+            final String slowKey = java.util.Base64.getEncoder().encodeToString("slow".getBytes(java.nio.charset.StandardCharsets.UTF_8));
+
+            @SuppressWarnings("unchecked")
+            final DistributedCacheClient<String> client = mock(DistributedCacheClient.class);
+            when(client.get(anyString())).thenAnswer(invocation -> {
+                if (slowKey.equals(invocation.getArgument(0))) {
+                    slowEntered.countDown();
+                    assertTrue(releaseSlow.await(5, TimeUnit.SECONDS));
+                    return "slow-value";
+                }
+                throw new RuntimeException("backend down");
+            });
+
+            final DistributedCache<String, String> cache = new DistributedCache<>(client, "", 1, 60_000L);
+            final ExecutorService pool = Executors.newSingleThreadExecutor();
+            try {
+                if (failingBeforeRequest) {
+                    // An old failure whose retry window has elapsed: reads are allowed again.
+                    setBreakerState(cache, 1, System.nanoTime() - TimeUnit.SECONDS.toNanos(120));
+                }
+
+                final Future<String> slow = pool.submit(() -> cache.getOrNull("slow"));
+                assertTrue(slowEntered.await(5, TimeUnit.SECONDS));
+
+                // While the slow read is in flight, another read fails and opens the circuit (threshold 1).
+                assertNull(cache.getOrNull("bad"));
+
+                releaseSlow.countDown();
+                assertEquals("slow-value", slow.get(5, TimeUnit.SECONDS));
+
+                // The newer failure must survive the older success: the circuit is still open and the
+                // next read fails fast without contacting the backend.
+                assertNull(cache.getOrNull("other"));
+                verify(client, times(2)).get(anyString());
+            } finally {
+                releaseSlow.countDown();
+                pool.shutdownNow();
+                pool.awaitTermination(5, TimeUnit.SECONDS);
+                cache.close();
+            }
+        }
+    }
+
+    @Test
+    @ResourceLock(LogCapture.RESOURCE)
+    void zeroRetryDelayNeverFailsFastEvenWithFutureFailureTimestampAndLogsDisabledFailFast() throws Exception {
+        @SuppressWarnings("unchecked")
+        final DistributedCacheClient<String> client = mock(DistributedCacheClient.class);
+        when(client.get(anyString())).thenThrow(new RuntimeException("backend down")).thenReturn("recovered");
+
+        try (LogCapture logs = new LogCapture(DistributedCache.class, Level.WARN)) {
+            final DistributedCache<String, String> cache = new DistributedCache<>(client, "", 1, 0L);
+            try {
+                assertNull(cache.getOrNull("key"));
+                assertEquals(1, logs.messages().size());
+                assertTrue(logs.messages().get(0).contains("fail-fast is disabled (retryDelay is 0 ms)"), logs.messages().get(0));
+
+                // Simulate a future lastFailedTime (negative System.nanoTime() - lastFailedTime delta).
+                setBreakerState(cache, 1, System.nanoTime() + TimeUnit.SECONDS.toNanos(60));
+                assertEquals("recovered", cache.getOrNull("key"));
+                verify(client, times(2)).get(anyString());
+            } finally {
+                cache.close();
+            }
+        }
+    }
+
+    @Test
+    void openCircuitStillValidatesKeysAndInvokesOverriddenGenerateKey() throws Exception {
+        @SuppressWarnings("unchecked")
+        final DistributedCacheClient<String> client = mock(DistributedCacheClient.class);
+        final DistributedCache<String, String> standard = new DistributedCache<>(client, "p:", 1, 60_000L);
+        final java.util.concurrent.atomic.AtomicInteger overrideCalls = new java.util.concurrent.atomic.AtomicInteger();
+        final DistributedCache<String, String> subclass = new DistributedCache<>(client, "p:", 1, 60_000L) {
+            @Override
+            protected String generateKey(final String key) {
+                overrideCalls.incrementAndGet();
+                return super.generateKey(key);
+            }
+        };
+
+        try {
+            setBreakerState(standard, 1, System.nanoTime());
+            assertThrows(IllegalArgumentException.class, () -> standard.getOrNull(null));
+            assertThrows(IllegalArgumentException.class, () -> standard.getOrNull("\uD800"));
+            assertNull(standard.getOrNull("valid-key"));
+
+            setBreakerState(subclass, 1, System.nanoTime());
+            assertNull(subclass.getOrNull("valid-key"));
+            assertEquals(1, overrideCalls.get());
+            verify(client, times(0)).get(anyString());
+        } finally {
+            standard.close();
+            subclass.close();
+        }
+    }
+
     @Test
     void backendValidationFailureDoesNotChangeBreakerState() throws Exception {
         final DistributedCacheClient<String> client = mock(DistributedCacheClient.class);

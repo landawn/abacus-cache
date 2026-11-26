@@ -113,6 +113,27 @@ class JRedisClusterTest {
     }
 
     @Test
+    @SuppressWarnings("unchecked")
+    void defaultConstructorDisablesJmxRegistrationOnPoolConfig() {
+        final RedisClusterClient.Builder builder = mock(RedisClusterClient.Builder.class, Mockito.RETURNS_SELF);
+        final RedisClusterClient built = mock(RedisClusterClient.class);
+        when(builder.build()).thenReturn(built);
+
+        try (org.mockito.MockedStatic<RedisClusterClient> factory = Mockito.mockStatic(RedisClusterClient.class)) {
+            factory.when(RedisClusterClient::builder).thenReturn(builder);
+            final JRedisCluster<Object> local = new JRedisCluster<>("10.0.0.1:7000", 1_000L);
+            try {
+                final org.mockito.ArgumentCaptor<GenericObjectPoolConfig<Connection>> captor = org.mockito.ArgumentCaptor
+                        .forClass(GenericObjectPoolConfig.class);
+                verify(builder).poolConfig(captor.capture());
+                assertTrue(!captor.getValue().getJmxEnabled());
+            } finally {
+                local.disconnect();
+            }
+        }
+    }
+
+    @Test
     void serverUrlReturnsConstructorValue() {
         assertEquals("10.0.0.1:7000", cache.serverUrl());
     }

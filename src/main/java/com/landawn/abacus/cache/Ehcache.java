@@ -460,10 +460,18 @@ public class Ehcache<K, V> extends AbstractCache<K, V> {
         assertNotClosed();
 
         N.checkArgNotNull(entries, cs.entries);
-        // N.checkElementNotNull treats a string with a space and more than 9 characters as the full
-        // error message (not an argument name), so pass complete messages here.
-        N.checkElementNotNull(entries.keySet(), "null key is found in entries");
-        N.checkElementNotNull(entries.values(), "null value is found in entries");
+
+        if (!entries.isEmpty()) {
+            for (final Map.Entry<? extends K, ? extends V> entry : entries.entrySet()) {
+                if (entry.getKey() == null) {
+                    throw new IllegalArgumentException("null key is found in entries");
+                }
+
+                if (entry.getValue() == null) {
+                    throw new IllegalArgumentException("null value is found in entries");
+                }
+            }
+        }
 
         cacheImpl.putAll(entries);
     }
@@ -705,7 +713,8 @@ public class Ehcache<K, V> extends AbstractCache<K, V> {
      * closed = cache.isClosed();           // returns true
      * }</pre>
      *
-     * @return {@code true} if {@link #close()} has been called on this cache; {@code false} if the cache is still operational
+     * @return {@code true} if {@link #close()} has been called on this wrapper; {@code false} otherwise
+     *         (does not reflect whether the underlying Ehcache was closed or removed via its {@code CacheManager})
      */
     @Override
     public boolean isClosed() {

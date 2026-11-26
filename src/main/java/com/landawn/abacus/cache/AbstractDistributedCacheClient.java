@@ -259,8 +259,9 @@ public abstract class AbstractDistributedCacheClient<T> implements DistributedCa
      * </ul>
      *
      * <p><b>Implementation Note:</b> If you override this method, you should typically also
-     * override {@link #getBulk(String...)} and potentially implement it by delegating to this
-     * method using {@code Arrays.asList(keys)} for consistency.
+     * override {@link #getBulk(String...)} and delegate to this method using {@code Arrays.asList(keys)}
+     * after validating that {@code keys} is non-null (throwing {@link IllegalArgumentException},
+     * since {@code Arrays.asList(null)} throws {@link NullPointerException}).
      *
      * <p><b>Thread Safety:</b> Implementations must be thread-safe and handle
      * concurrent access safely across distributed cache clients.
@@ -441,10 +442,12 @@ public abstract class AbstractDistributedCacheClient<T> implements DistributedCa
         for (int i = 0, len = key.length(); i < len; i++) {
             final char ch = key.charAt(i);
 
-            if (Character.isHighSurrogate(ch) && i + 1 < len && Character.isLowSurrogate(key.charAt(i + 1))) {
-                i++;
-            } else if (Character.isSurrogate(ch)) {
-                throw new IllegalArgumentException("key contains an unpaired UTF-16 surrogate at index: " + i);
+            if (Character.isSurrogate(ch)) {
+                if (Character.isHighSurrogate(ch) && i + 1 < len && Character.isLowSurrogate(key.charAt(i + 1))) {
+                    i++;
+                } else {
+                    throw new IllegalArgumentException("key contains an unpaired UTF-16 surrogate at index: " + i);
+                }
             }
         }
     }

@@ -17,7 +17,9 @@
 package com.landawn.abacus.cache;
 
 import java.lang.reflect.Field;
+import java.util.Objects;
 import java.util.concurrent.RejectedExecutionException;
+import java.util.concurrent.atomic.AtomicIntegerFieldUpdater;
 import java.util.function.BiConsumer;
 import java.util.function.BiFunction;
 
@@ -111,9 +113,14 @@ import lombok.experimental.Accessors;
  *     (double) stats.occupiedMemory() / stats.allocatedMemory());
  * }</pre>
  *
+ * <p><b>Thread Safety:</b> This cache is thread-safe for concurrent reads, writes, removals, and
+ * statistics queries. {@link #close()} coordinates with in-flight operations and cannot be called
+ * reentrantly from a cache callback (serializer, deserializer, store selector, promotion predicate,
+ * or {@link OffHeapStore} method), which throws {@link IllegalStateException}. (For the builder's
+ * own thread safety, see {@link Builder}.)
+ *
  * @param <K> the type of keys used to identify cache entries
  * @param <V> the type of values stored in the cache
- * @see AbstractOffHeapCache
  * @see OffHeapCacheStats
  * @see OffHeapStore
  * @see ForeignMemoryOffHeapCache
@@ -136,6 +143,14 @@ public class OffHeapCache<K, V> extends AbstractOffHeapCache<K, V> {
 
     @SuppressWarnings("removal")
     private static final int BYTE_ARRAY_BASE = UNSAFE.arrayBaseOffset(byte[].class);
+
+    @SuppressWarnings("rawtypes")
+    private static final AtomicIntegerFieldUpdater<OffHeapCache> DEALLOCATED_UPDATER = AtomicIntegerFieldUpdater.newUpdater(OffHeapCache.class, "deallocated");
+
+    // Must keep NO field initializer (not even "= 0"): deallocate() can run inside the super
+    // constructor's failure cleanup before subclass instance field initializers execute.
+    @SuppressWarnings("unused")
+    private volatile int deallocated;
 
     /**
      * Creates an OffHeapCache with the specified capacity in megabytes.
@@ -291,11 +306,12 @@ public class OffHeapCache<K, V> extends AbstractOffHeapCache<K, V> {
      * @param testerForLoadingItemFromDiskToMemory predicate to determine when to load items from disk back to memory
      *                                             based on access patterns. Receives the activity print, size, and
      *                                             I/O elapsed time. Return true to promote the value to memory.
-     *                                             Use null to disable automatic promotion.
+     *                                             Use null to disable automatic promotion. Never consulted
+     *                                             for values the {@code storeSelector} routed disk-only.
      * @param storeSelector function to determine storage location for each put operation. Receives the key, value,
      *                      and size, and should return: 0 for default (try memory, fallback to disk), 1 for memory
-     *                      only (never store to disk), or 2 for disk only (always store to disk). Use null for
-     *                      default behavior (always try memory first).
+     *                      only (never store to disk), or 2 for disk only (always store to disk, and never
+     *                      promote it into memory). Use null for default behavior (always try memory first).
      * @throws IllegalArgumentException if {@code capacityInMB} is not positive, if {@code maxBlockSize} is
      *                                  outside [1024, 1048576], or if {@code vacatingFactor} is NaN or outside [0.0, 1.0]
      * @throws OutOfMemoryError if native memory allocation fails
@@ -357,16 +373,21 @@ public class OffHeapCache<K, V> extends AbstractOffHeapCache<K, V> {
      *
      * <p><b>Memory Management:</b>
      * This method uses {@link sun.misc.Unsafe#freeMemory(long)} to return the allocated native memory
-     * to the operating system. After deallocation, any attempt to access the memory address will result
-     * in undefined behavior (likely a JVM crash). The parent class ensures this method is called at
-     * most once, so the region is never freed twice.
+     * to the operating system. Once deallocated, any subsequent call to {@code deallocate()},
+     * {@link #copyToMemory(long, byte[], int, int)}, or {@link #copyFromMemory(long, byte[], int, int)}
+     * throws {@link IllegalStateException} rather than risking a native double-free or use-after-free.
      *
+     * @throws IllegalStateException if the native memory region has already been deallocated
      * @see #close()
      * @see #allocate(long)
      */
     @SuppressWarnings("removal")
     @Override
-    protected void deallocate() {
+    protected void deallocate() throws IllegalStateException {
+        if (!DEALLOCATED_UPDATER.compareAndSet(this, 0, 1)) {
+            throw new IllegalStateException("This off-heap memory region has already been deallocated");
+        }
+
         // The region is intentionally not zeroed before being freed: freeMemory() returns it to the
         // OS, and during normal operation a slot is always fully written before it is ever read, so
         // no stale bytes are exposed. Zeroing here would only add cost.
@@ -380,17 +401,10 @@ public class OffHeapCache<K, V> extends AbstractOffHeapCache<K, V> {
      * called automatically during cache put operations (and when a disk-backed value is promoted
      * back into memory) and should not be called directly.
      *
-     * <p>The method performs a low-level memory copy using sun.misc.Unsafe.copyMemory, which is
-     * significantly faster than manual byte-by-byte copying. The supplied {@code srcOffset} is a
-     * zero-based array index; this implementation adds {@code BYTE_ARRAY_BASE} with {@code long}
-     * arithmetic so valid indices near {@link Integer#MAX_VALUE} cannot overflow.
-     *
-     * <p><b>Memory Management:</b>
-     * This method uses {@link sun.misc.Unsafe#copyMemory(Object, long, Object, long, long)} to perform
-     * a fast, bulk memory copy. The first object parameter (srcBytes) indicates the source is a Java heap
-     * object, while the second object parameter (null) indicates the destination is native memory.
-     * <p><b>&#9888;&#65039; No bounds checks:</b> Invalid addresses, offsets, or lengths can corrupt
-     * memory or terminate the JVM.
+     * <p>The method performs bounds-checked bulk memory copying via {@code sun.misc.Unsafe.copyMemory}.
+     * The supplied {@code srcOffset} is a zero-based array index; this implementation validates both
+     * the heap-array range and the destination native region before copying, matching
+     * {@link ForeignMemoryOffHeapCache}.
      *
      * @param startPtr the destination memory address in off-heap memory. Must be a valid address
      *                 within the allocated memory region.
@@ -398,16 +412,27 @@ public class OffHeapCache<K, V> extends AbstractOffHeapCache<K, V> {
      * @param srcOffset the zero-based source-array index. Must be non-negative.
      * @param len the number of bytes to copy. Must be non-negative (a value of 0 performs no copy), fit at the destination address,
      *            and satisfy {@code srcOffset + len <= srcBytes.length}.
-     * @throws IllegalArgumentException if {@code srcBytes} is {@code null} (including for a zero-length copy),
-     *         if {@code len} is negative, or if Unsafe rejects the computed source offset or destination
-     *         address; Unsafe's checks of numeric arguments are only best-effort
+     * @throws IllegalArgumentException if {@code srcBytes} is {@code null} (including for a zero-length copy)
+     * @throws IndexOutOfBoundsException if {@code srcOffset}, {@code len}, or the computed destination
+     *         offset is negative or exceeds the array or allocated region bounds
+     * @throws IllegalStateException if the native memory region has already been deallocated
      * @see #allocate(long)
      * @see #copyFromMemory(long, byte[], int, int)
      */
     @SuppressWarnings("removal")
     @Override
-    protected void copyToMemory(final long startPtr, final byte[] srcBytes, final int srcOffset, final int len) throws IllegalArgumentException {
+    protected void copyToMemory(final long startPtr, final byte[] srcBytes, final int srcOffset, final int len)
+            throws IllegalArgumentException, IndexOutOfBoundsException, IllegalStateException {
         N.checkArgNotNull(srcBytes, cs.srcBytes);
+
+        if (deallocated != 0) {
+            throw new IllegalStateException("This off-heap memory region has been deallocated");
+        }
+
+        // Validate both heap and native bounds before Unsafe.copyMemory so a negative offset
+        // cannot read the byte[] object header and an out-of-range pointer cannot corrupt memory.
+        Objects.checkFromIndexSize(srcOffset, len, srcBytes.length);
+        Objects.checkFromIndexSize(startPtr - baseAddress, (long) len, capacityInBytes);
 
         UNSAFE.copyMemory(srcBytes, BYTE_ARRAY_BASE + (long) srcOffset, null, startPtr, len);
     }
@@ -418,17 +443,10 @@ public class OffHeapCache<K, V> extends AbstractOffHeapCache<K, V> {
      * Java array access for maximum performance. This is an internal method
      * called automatically during cache get operations and should not be called directly.
      *
-     * <p>The method performs a low-level memory copy using sun.misc.Unsafe.copyMemory, which is
-     * significantly faster than manual byte-by-byte copying. The supplied {@code destOffset} is a
-     * zero-based array index; this implementation adds {@code BYTE_ARRAY_BASE} with {@code long}
-     * arithmetic so valid indices near {@link Integer#MAX_VALUE} cannot overflow.
-     *
-     * <p><b>Memory Management:</b>
-     * This method uses {@link sun.misc.Unsafe#copyMemory(Object, long, Object, long, long)} to perform
-     * a fast, bulk memory copy. The first object parameter (null) indicates the source is native memory,
-     * while the second object parameter (bytes) indicates the destination is a Java heap object.
-     * <p><b>&#9888;&#65039; No bounds checks:</b> Invalid addresses, offsets, or lengths can corrupt
-     * memory or terminate the JVM.
+     * <p>The method performs bounds-checked bulk memory copying via {@code sun.misc.Unsafe.copyMemory}.
+     * The supplied {@code destOffset} is a zero-based array index; this implementation validates both
+     * the heap-array range and the source native region before copying, matching
+     * {@link ForeignMemoryOffHeapCache}.
      *
      * @param startPtr the source memory address in off-heap memory from which to copy data. Must be a
      *                 valid address within the allocated memory region.
@@ -437,16 +455,25 @@ public class OffHeapCache<K, V> extends AbstractOffHeapCache<K, V> {
      * @param destOffset the zero-based destination-array index. Must be non-negative.
      * @param len the number of bytes to copy. Must be non-negative (a value of 0 performs no copy) and must not exceed the available
      *            space in the destination array starting from destOffset.
-     * @throws IllegalArgumentException if {@code bytes} is {@code null} (including for a zero-length copy),
-     *         if {@code len} is negative, or if Unsafe rejects the source address or computed destination
-     *         offset; Unsafe's checks of numeric arguments are only best-effort
+     * @throws IllegalArgumentException if {@code bytes} is {@code null} (including for a zero-length copy)
+     * @throws IndexOutOfBoundsException if {@code destOffset}, {@code len}, or the computed source
+     *         offset is negative or exceeds the array or allocated region bounds
+     * @throws IllegalStateException if the native memory region has already been deallocated
      * @see #allocate(long)
      * @see #copyToMemory(long, byte[], int, int)
      */
     @SuppressWarnings("removal")
     @Override
-    protected void copyFromMemory(final long startPtr, final byte[] bytes, final int destOffset, final int len) throws IllegalArgumentException {
+    protected void copyFromMemory(final long startPtr, final byte[] bytes, final int destOffset, final int len)
+            throws IllegalArgumentException, IndexOutOfBoundsException, IllegalStateException {
         N.checkArgNotNull(bytes, cs.bytes);
+
+        if (deallocated != 0) {
+            throw new IllegalStateException("This off-heap memory region has been deallocated");
+        }
+
+        Objects.checkFromIndexSize(destOffset, len, bytes.length);
+        Objects.checkFromIndexSize(startPtr - baseAddress, (long) len, capacityInBytes);
 
         UNSAFE.copyMemory(null, startPtr, bytes, BYTE_ARRAY_BASE + (long) destOffset, len);
     }
@@ -503,6 +530,9 @@ public class OffHeapCache<K, V> extends AbstractOffHeapCache<K, V> {
      * and can be overridden as needed before calling {@link #build()}.
      * Custom serializers, deserializers, promotion predicates, storage selectors, and
      * stores may be invoked concurrently and therefore must be thread-safe.
+     *
+     * <p><b>Thread Safety:</b> A builder is not thread-safe: configure it and call {@link #build()} on
+     * one thread, or synchronize externally. The cache it builds is safe for concurrent use.
      *
      * <p><b>&#9888;&#65039; Store ownership:</b> A built cache assumes ownership of its configured
      * {@link OffHeapStore} and closes it during explicit early shutdown or from the cache's JVM
@@ -720,7 +750,8 @@ public class OffHeapCache<K, V> extends AbstractOffHeapCache<K, V> {
          * <ul>
          * <li>0 - default routing (try memory first, fallback to disk if memory unavailable)</li>
          * <li>1 - memory only (never store to disk, operation fails if memory unavailable)</li>
-         * <li>2 - disk only (always store to disk via {@link #offHeapStore}, skip memory)</li>
+         * <li>2 - disk only (always store to disk via {@link #offHeapStore}, skip memory; the value is
+         * also never promoted into memory by {@link #testerForLoadingItemFromDiskToMemory})</li>
          * </ul>
          * The selector is evaluated for every put. Disk routing requires an
          * {@link #offHeapStore}; without one, disk-only puts return {@code false}.
@@ -761,6 +792,8 @@ public class OffHeapCache<K, V> extends AbstractOffHeapCache<K, V> {
 
         /**
          * Sets the predicate used to decide whether an item should be loaded from disk to memory.
+         * It is never consulted for values the {@link #storeSelector} routed disk-only ({@code 2}):
+         * those always stay on disk.
          *
          * @param testerForLoadingItemFromDiskToMemory the predicate to use
          * @return this builder

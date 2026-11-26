@@ -57,6 +57,22 @@ class DistributedCacheTest {
 
     // Key encoding and validation
 
+    @Test
+    void generateKeyMatchesStandardBase64AcrossAsciiAndUnicodeLengths() throws Exception {
+        for (final String prefix : List.of("", "myapp:")) {
+            final DistributedCache<String, String> cache = new DistributedCache<>(newClient(), prefix);
+            try {
+                for (final String key : List.of("", "a", "ab", "abc", "abcd", "abcde", "abcdef", "user:1234567", "\u00e9", "\u4e2d\u6587", "a\uD83D\uDE00b")) {
+                    final String expectedEncoded = key.isEmpty() ? "-" : Base64.getEncoder().encodeToString(key.getBytes(StandardCharsets.UTF_8));
+                    assertEquals(prefix + expectedEncoded, cache.generateKey(key), "prefix=" + prefix + ", key=" + key);
+                }
+            } finally {
+                cache.close();
+            }
+        }
+
+    }
+
     /**
      * Base64 encodes an empty byte sequence as an empty string, but Memcached rejects an empty key.
      * The wrapper must therefore use a non-empty marker that cannot collide with standard Base64.

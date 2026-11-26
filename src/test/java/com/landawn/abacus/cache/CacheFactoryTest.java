@@ -546,6 +546,113 @@ class CacheFactoryTest {
         }
 
         @Test
+        void createCacheRejectsBlankServerUrlAcrossBuiltInProviders() {
+            for (final String spec : new String[] { "RedisCluster(\"   \", 10.0.0.2:7000)", "Memcached(\"   \", prefix:, badTimeout)",
+                    "Redis(\"   \", prefix:, badTimeout)" }) {
+                final IllegalArgumentException error = assertThrows(IllegalArgumentException.class, () -> CacheFactory.createCache(spec), spec);
+                assertTrue(error.getMessage().contains("server URL cannot be empty"), () -> spec + " -> " + error.getMessage());
+            }
+        }
+
+        @Test
+        void createCacheRedisClusterDistinguishesBracketedPrefixAndIpv6AndNonAscii() throws ReflectiveOperationException {
+            try (MockedConstruction<ClusterConnectionProvider> providerIntercept = Mockito.mockConstruction(ClusterConnectionProvider.class);
+                 MockedConstruction<RedisClusterClient> clientIntercept = Mockito.mockConstruction(RedisClusterClient.class)) {
+                // Non-IPv6 bracketed token must be treated as key prefix rather than a seed node.
+                final Cache<String, Object> withBracketedPrefix = CacheFactory.createCache("RedisCluster(10.0.0.1:7000, [app]:1, 3000)");
+                try {
+                    assertEquals("10.0.0.1:7000", distributedClient(withBracketedPrefix).serverUrl());
+                    final Field prefixField = DistributedCache.class.getDeclaredField("keyPrefix");
+                    prefixField.setAccessible(true);
+                    assertEquals("[app]:1", prefixField.get(withBracketedPrefix));
+                } finally {
+                    withBracketedPrefix.close();
+                }
+
+                // Single-colon hex-character bracketed token is NOT a valid IPv6 literal and must be treated as key prefix.
+                final Cache<String, Object> withSingleColonHexPrefix = CacheFactory.createCache("RedisCluster(10.0.0.1:7000, [dead:beef]:1, 3000)");
+                try {
+                    assertEquals("10.0.0.1:7000", distributedClient(withSingleColonHexPrefix).serverUrl());
+                    final Field prefixField = DistributedCache.class.getDeclaredField("keyPrefix");
+                    prefixField.setAccessible(true);
+                    assertEquals("[dead:beef]:1", prefixField.get(withSingleColonHexPrefix));
+                } finally {
+                    withSingleColonHexPrefix.close();
+                }
+
+                // Valid bracketed IPv6 literal with RFC 6874 zone ID is recognized as a seed node.
+                final Cache<String, Object> withIpv6Zone = CacheFactory.createCache("RedisCluster(10.0.0.1:7000, [fe80::1%eth0]:7000, prefix:)");
+                try {
+                    assertEquals("10.0.0.1:7000,[fe80::1%eth0]:7000", distributedClient(withIpv6Zone).serverUrl());
+                    final Field prefixField = DistributedCache.class.getDeclaredField("keyPrefix");
+                    prefixField.setAccessible(true);
+                    assertEquals("prefix:", prefixField.get(withIpv6Zone));
+                } finally {
+                    withIpv6Zone.close();
+                }
+
+                // Non-ASCII host-like or zone-ID token must not be misclassified as a seed node; DistributedCache rejects it as a non-ASCII prefix.
+                assertThrows(IllegalArgumentException.class, () -> CacheFactory.createCache("RedisCluster(10.0.0.1:7000, caf\u00e9:7000)"));
+                assertThrows(IllegalArgumentException.class, () -> CacheFactory.createCache("RedisCluster(10.0.0.1:7000, [fe80::1%caf\u00e9]:7000)"));
+            }
+        }
+
+        /**
+         * Regression: counting colons accepted incomplete bracketed literals such as [a:b:c], so
+         * the documented first-non-endpoint rule consumed the intended key prefix as a second seed
+         * node and silently dropped the namespace.
+         */
+        @Test
+        void createCacheRedisClusterTreatsIncompleteBracketedIpv6AsKeyPrefix() throws ReflectiveOperationException {
+            try (MockedConstruction<ClusterConnectionProvider> providerIntercept = Mockito.mockConstruction(ClusterConnectionProvider.class);
+                 MockedConstruction<RedisClusterClient> clientIntercept = Mockito.mockConstruction(RedisClusterClient.class)) {
+                final Cache<String, Object> cache = CacheFactory.createCache("RedisCluster(127.0.0.1:7000,[a:b:c]:7001)");
+                try {
+                    assertEquals("127.0.0.1:7000", distributedClient(cache).serverUrl());
+                    final Field prefixField = DistributedCache.class.getDeclaredField("keyPrefix");
+                    prefixField.setAccessible(true);
+                    assertEquals("[a:b:c]:7001", prefixField.get(cache));
+                } finally {
+                    cache.close();
+                }
+
+                // An embedded IPv4 octet with leading zeros is not a valid literal either, so it is the key prefix.
+                final Cache<String, Object> zeroPadded = CacheFactory.createCache("RedisCluster(127.0.0.1:7000,[::ffff:000000000000001.2.3.4]:7001)");
+                try {
+                    assertEquals("127.0.0.1:7000", distributedClient(zeroPadded).serverUrl());
+                    final Field prefixField = DistributedCache.class.getDeclaredField("keyPrefix");
+                    prefixField.setAccessible(true);
+                    assertEquals("[::ffff:000000000000001.2.3.4]:7001", prefixField.get(zeroPadded));
+                } finally {
+                    zeroPadded.close();
+                }
+
+                // A complete compressed literal is still a seed node.
+                final Cache<String, Object> seeds = CacheFactory.createCache("RedisCluster(127.0.0.1:7000,[2001:db8::7]:7001,ns:)");
+                try {
+                    assertEquals("127.0.0.1:7000,[2001:db8::7]:7001", distributedClient(seeds).serverUrl());
+                } finally {
+                    seeds.close();
+                }
+            }
+        }
+
+        @Test
+        void isIpv6AddressAcceptsOnlyCompleteRfc4291Literals() {
+            for (final String valid : new String[] { "::", "::1", "1::", "fe80::1", "2001:db8::7", "1:2:3:4:5:6:7:8", "1:2:3:4:5:6:7::", "::ffff:192.0.2.1",
+                    "1:2:3:4:5:6:192.0.2.1", "ABCD:ef01::", "0:0:0:0:0:0:0:0", "::ffff:0.0.0.0", "::ffff:10.0.100.255" }) {
+                assertTrue(CacheFactory.isIpv6Address(valid), valid);
+            }
+
+            for (final String invalid : new String[] { "", ":", "a:b:c", "dead:beef", "1:2:3:4:5:6:7", "1:2:3:4:5:6:7:8:9", "1:2:3:4:5:6:7:8::", "1::2::3",
+                    ":1", "1:", "1:::2", "12345::", "g::1", "::1.2.3", "::256.0.0.1", "1.2.3.4", "::1.2.3.4:5", "1:2:3:4:5:6:7:1.2.3.4", "\uff11::",
+                    // RFC 3986 dec-octet: at most three digits and no leading zero
+                    "::ffff:000000000000001.2.3.4", "::ffff:01.2.3.4", "::ffff:1.2.3.00", "::ffff:1.2.3.0001", "::ffff:1.2.3.1000" }) {
+                assertFalse(CacheFactory.isIpv6Address(invalid), invalid);
+            }
+        }
+
+        @Test
         void createCacheRedisClusterWithTimeout() {
             try (MockedConstruction<ClusterConnectionProvider> providerIntercept = Mockito.mockConstruction(ClusterConnectionProvider.class);
                  MockedConstruction<RedisClusterClient> clientIntercept = Mockito.mockConstruction(RedisClusterClient.class)) {

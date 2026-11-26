@@ -228,6 +228,20 @@ class KryoTranscoderTest {
         }
 
         @Test
+        void decodeNonZeroFlagsThrowsKryoException() {
+            final KryoTranscoder<String> tx = new KryoTranscoder<>();
+            final byte[] payload = tx.encode("hello").getData();
+
+            for (final int foreignFlag : new int[] { 1, 2, 256, 512, 2048, -1 }) {
+                for (final byte[] data : new byte[][] { payload, new byte[0] }) {
+                    final CachedData foreign = new CachedData(foreignFlag, data, CachedData.MAX_SIZE);
+                    final KryoException error = assertThrows(KryoException.class, () -> tx.decode(foreign), "flags=" + foreignFlag + ", len=" + data.length);
+                    assertTrue(error.getMessage().contains("unsupported flags"), error.getMessage());
+                }
+            }
+        }
+
+        @Test
         void decodeEmptyData() {
             final KryoTranscoder<String> tx = new KryoTranscoder<>();
             // CachedData with zero-length byte array decodes to null.
@@ -358,6 +372,43 @@ class KryoTranscoderTest {
             assertArrayEquals(originalFormat, exactFit.encode(value).getData());
             assertArrayEquals(originalFormat, parser.encode(exactFit.decode(exactFit.encode(value))));
             assertThrows(IllegalArgumentException.class, () -> new KryoTranscoder<>(originalFormat.length - 1, parser).encode(value));
+        }
+
+        @Test
+        void singleByteWritesAndGrowingChunksJoinAccuratelyUpToExactMaxSize() throws Exception {
+            final Class<?> streamType = Class.forName(KryoTranscoder.class.getName() + "$SizeLimitedOutputStream");
+            final Constructor<?> ctor = streamType.getDeclaredConstructor(int.class);
+            ctor.setAccessible(true);
+            final java.lang.reflect.Method toByteArray = streamType.getDeclaredMethod("toByteArray");
+            toByteArray.setAccessible(true);
+            final java.lang.reflect.Field activeChunkField = streamType.getDeclaredField("activeChunk");
+            activeChunkField.setAccessible(true);
+
+            final byte[] expected = new byte[25_000];
+            new Random(7).nextBytes(expected);
+
+            final OutputStream stream = (OutputStream) ctor.newInstance(expected.length);
+            // Mix single-byte writes and multi-chunk writes across growing chunk boundaries.
+            for (int i = 0; i < 100; i++) {
+                stream.write(expected[i] & 0xFF);
+            }
+            for (int pos = 100; pos < expected.length; pos += 4096) {
+                stream.write(expected, pos, Math.min(4096, expected.length - pos));
+            }
+            assertArrayEquals(expected, (byte[]) toByteArray.invoke(stream));
+
+            // One extra byte past maxSize must be rejected.
+            assertThrows(IllegalArgumentException.class, () -> stream.write(1));
+
+            // A single multi-chunk write after an initial byte write must cap the newly allocated
+            // activeChunk at the exact remaining budget (10_000 - 8192 = 1808) rather than over-allocating.
+            final byte[] tenK = new byte[10_000];
+            new Random(11).nextBytes(tenK);
+            final OutputStream cappedStream = (OutputStream) ctor.newInstance(tenK.length);
+            cappedStream.write(tenK[0] & 0xFF);
+            cappedStream.write(tenK, 1, tenK.length - 1);
+            assertEquals(1808, ((byte[]) activeChunkField.get(cappedStream)).length);
+            assertArrayEquals(tenK, (byte[]) toByteArray.invoke(cappedStream));
         }
 
         /**

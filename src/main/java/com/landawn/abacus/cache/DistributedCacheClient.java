@@ -804,8 +804,11 @@ public interface DistributedCacheClient<T> {
      *     logger.info("Disconnection complete");
      * }
      * }</pre>
+     *
+     * @throws RuntimeException if an implementation surfaces an unexpected shutdown failure
+     * @throws Error if closing an underlying resource throws an {@link Error}
      */
-    void disconnect();
+    void disconnect() throws RuntimeException, Error;
 }
 
 /**
@@ -858,11 +861,10 @@ final class DistributedCacheClientCompatibilitySupport {
 
     /**
      * Active default bridges for the current thread, keyed by client identity rather than
-     * {@code equals}. Entries exist only for the duration of a default-method delegation and the
-     * empty map is retained so repeated compatibility calls on the same thread do not allocate.
-     * Client references themselves are always removed when their delegation finishes.
+     * {@code equals}. Allocated lazily only when a legacy compatibility bridge is entered, and
+     * removed from the {@code ThreadLocal} once empty so pooled threads retain no state.
      */
-    private static final ThreadLocal<IdentityHashMap<DistributedCacheClient<?>, Integer>> ACTIVE_BRIDGES = ThreadLocal.withInitial(IdentityHashMap::new);
+    private static final ThreadLocal<IdentityHashMap<DistributedCacheClient<?>, Integer>> ACTIVE_BRIDGES = new ThreadLocal<>();
 
     private DistributedCacheClientCompatibilitySupport() {
         // Utility class.
@@ -901,7 +903,13 @@ final class DistributedCacheClientCompatibilitySupport {
      * @see #exit(DistributedCacheClient, int)
      */
     static boolean tryEnter(final DistributedCacheClient<?> client, final int pairMask) {
-        final IdentityHashMap<DistributedCacheClient<?>, Integer> activeBridges = ACTIVE_BRIDGES.get();
+        IdentityHashMap<DistributedCacheClient<?>, Integer> activeBridges = ACTIVE_BRIDGES.get();
+
+        if (activeBridges == null) {
+            activeBridges = new IdentityHashMap<>(2);
+            ACTIVE_BRIDGES.set(activeBridges);
+        }
+
         final int activeMask = activeBridges.getOrDefault(client, 0);
 
         if ((activeMask & pairMask) != 0) {
@@ -914,7 +922,7 @@ final class DistributedCacheClientCompatibilitySupport {
 
     /**
      * Clears the active-delegation mark for the given compatibility pair on the current thread,
-     * removing the client's entry entirely once no pair remains active.
+     * removing the client's entry (and clearing the {@code ThreadLocal}) once no pair remains active.
      *
      * @param client the client whose default bridge finished delegating
      * @param pairMask the guard-bit mask of the pair being exited ({@link #WRITE_PAIR} or {@link #REMOVE_PAIR})
@@ -922,6 +930,11 @@ final class DistributedCacheClientCompatibilitySupport {
      */
     static void exit(final DistributedCacheClient<?> client, final int pairMask) {
         final IdentityHashMap<DistributedCacheClient<?>, Integer> activeBridges = ACTIVE_BRIDGES.get();
+
+        if (activeBridges == null) {
+            return;
+        }
+
         final Integer activeMask = activeBridges.get(client);
 
         if (activeMask == null) {
@@ -932,6 +945,10 @@ final class DistributedCacheClientCompatibilitySupport {
 
         if (remainingMask == 0) {
             activeBridges.remove(client);
+
+            if (activeBridges.isEmpty()) {
+                ACTIVE_BRIDGES.remove();
+            }
         } else {
             activeBridges.put(client, remainingMask);
         }

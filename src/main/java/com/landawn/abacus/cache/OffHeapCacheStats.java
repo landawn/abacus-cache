@@ -179,9 +179,8 @@ import com.landawn.abacus.util.N;
  *                      the inner map contains segment index as key and the number of occupied slots in
  *                      that segment as value. This provides granular visibility into memory fragmentation
  *                      and utilization patterns.
- * @see AbstractOffHeapCache#stats()
- * @see OffHeapCache
- * @see ForeignMemoryOffHeapCache
+ * @see OffHeapCache#stats()
+ * @see ForeignMemoryOffHeapCache#stats()
  * @see MinMaxAvg
  */
 public record OffHeapCacheStats(int capacity, int size, long sizeOnDisk, long putCount, long putCountToDisk, long getCount, long hitCount,
@@ -311,7 +310,7 @@ public record OffHeapCacheStats(int capacity, int size, long sizeOnDisk, long pu
             return Map.of();
         }
 
-        final Map<Integer, Map<Integer, Integer>> copy = new LinkedHashMap<>(occupiedSlots.size());
+        final Map<Integer, Map<Integer, Integer>> copy = LinkedHashMap.newLinkedHashMap(occupiedSlots.size());
 
         for (final Map.Entry<Integer, Map<Integer, Integer>> entry : occupiedSlots.entrySet()) {
             final Integer sizeOfSlot = Objects.requireNonNull(entry.getKey(), "occupiedSlots contains a null key");
@@ -319,7 +318,7 @@ public record OffHeapCacheStats(int capacity, int size, long sizeOnDisk, long pu
                     "occupiedSlots contains a null nested map for slot size: " + sizeOfSlot);
             N.checkArgument(sizeOfSlot > 0, () -> "occupiedSlots contains a non-positive slot size: " + sizeOfSlot);
 
-            final Map<Integer, Integer> segmentCopy = new LinkedHashMap<>(segmentSlots.size());
+            final Map<Integer, Integer> segmentCopy = LinkedHashMap.newLinkedHashMap(segmentSlots.size());
             for (final Map.Entry<Integer, Integer> segmentEntry : segmentSlots.entrySet()) {
                 final Integer segmentIndex = Objects.requireNonNull(segmentEntry.getKey(),
                         "occupiedSlots contains a null segment index for slot size: " + sizeOfSlot);
@@ -374,7 +373,14 @@ public record OffHeapCacheStats(int capacity, int size, long sizeOnDisk, long pu
             checkNonNegativeFinite(max, "max");
             checkNonNegativeFinite(avg, "avg");
 
-            N.checkArgument(min <= max && avg >= min && avg <= max, () -> "Expected min <= avg <= max but was: min=" + min + ", avg=" + avg + ", max=" + max);
+            // Normalize IEEE 754 -0.0 to +0.0 so equality, hashCode, and toString stay consistent.
+            min = min == 0.0D ? 0.0D : min;
+            max = max == 0.0D ? 0.0D : max;
+            avg = avg == 0.0D ? 0.0D : avg;
+
+            if (min > max || avg < min || avg > max) {
+                throw new IllegalArgumentException("Expected min <= avg <= max but was: min=" + min + ", avg=" + avg + ", max=" + max);
+            }
         }
 
         /**

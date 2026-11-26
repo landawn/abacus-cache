@@ -2121,6 +2121,7 @@ class AbstractOffHeapCacheTest {
                     .build();
             try {
                 assertTrue(cache.put("big", data));
+                markSpilled(cache, "big"); // promotable like a default-routed spill
                 assertEquals(1L, cache.stats().sizeOnDisk());
 
                 // First get reads from disk and promotes the value into multiple memory slots.
@@ -2147,6 +2148,7 @@ class AbstractOffHeapCacheTest {
                     .build();
             try {
                 assertTrue(cache.put("k", new byte[] { 1, 2, 3 }, configuredLiveTime, 10_000L));
+                markSpilled(cache, "k"); // promotable like a default-routed spill
                 final ActivityPrint original = entriesOf(cache).get("k").activityPrint;
                 setActivityTime(original, "createdTime", System.currentTimeMillis() - 75L);
                 assertArrayEquals(new byte[] { 1, 2, 3 }, cache.getOrNull("k"));
@@ -2180,6 +2182,7 @@ class AbstractOffHeapCacheTest {
                     .build();
             try {
                 assertTrue(cache.put("k", data));
+                markSpilled(cache, "k"); // promotable like a default-routed spill
                 assertEquals(1L, cache.stats().sizeOnDisk());
 
                 // First get reads from disk and promotes the value into a memory slot.
@@ -2217,6 +2220,7 @@ class AbstractOffHeapCacheTest {
                     .build();
             try {
                 assertTrue(arrayCache.put("key", data.clone()));
+                markSpilled(arrayCache, "key"); // promotable like a default-routed spill
                 final byte[] retainedByStore = arrayBacking.get("key");
 
                 final byte[] first = arrayCache.getOrNull("key"); // disk read + promotion
@@ -2241,6 +2245,7 @@ class AbstractOffHeapCacheTest {
                     .build();
             try {
                 assertTrue(bufferCache.put("key", bufferOf(data)));
+                markSpilled(bufferCache, "key"); // promotable like a default-routed spill
 
                 final ByteBuffer first = bufferCache.getOrNull("key"); // disk read + promotion
                 assertArrayEquals(data, ByteBufferType.byteArrayOf(first));
@@ -2276,6 +2281,7 @@ class AbstractOffHeapCacheTest {
                     .build();
             try {
                 assertTrue(cache.put("key", "value"));
+                markSpilled(cache, "key"); // promotable like a default-routed spill
                 assertEquals("value", cache.getOrNull("key")); // disk read + promotion
                 assertEquals(0L, cache.stats().sizeOnDisk());
                 assertEquals("value", cache.getOrNull("key"), "the promoted memory copy must retain the original encoded bytes");
@@ -2290,6 +2296,7 @@ class AbstractOffHeapCacheTest {
             final PromotionCopyOffHeapCache cache = new PromotionCopyOffHeapCache(backing);
             try {
                 assertTrue(cache.put("key", new byte[] { 7 }));
+                markSpilled(cache, "key"); // promotable like a default-routed spill
                 cache.duringCopy = () -> {
                     throw new IllegalStateException("forced promotion copy failure");
                 };
@@ -2364,6 +2371,7 @@ class AbstractOffHeapCacheTest {
                     .build();
             try {
                 assertTrue(cache.put(key, new byte[] { 1, 2, 3 }));
+                markSpilled(cache, key); // promotable like a default-routed spill
                 assertEquals(1L, cache.stats().sizeOnDisk());
 
                 assertThrows(IOException.class, () -> cache.getOrNull(key));
@@ -2383,6 +2391,7 @@ class AbstractOffHeapCacheTest {
             final PromotionCopyOffHeapCache cache = new PromotionCopyOffHeapCache(backing);
             try {
                 assertTrue(cache.put("key", new byte[] { 7 }));
+                markSpilled(cache, "key"); // promotable like a default-routed spill
                 final Field queuesField = AbstractOffHeapCache.class.getDeclaredField("segmentQueues");
                 queuesField.setAccessible(true);
                 final Deque<AbstractOffHeapCache.Segment>[] queues = (Deque<AbstractOffHeapCache.Segment>[]) queuesField.get(cache);
@@ -2429,6 +2438,7 @@ class AbstractOffHeapCacheTest {
                 final byte[] value = new byte["oversized".equals(reason) ? AbstractOffHeapCache.SEGMENT_SIZE + 1 : 16];
                 value[0] = 42;
                 assertTrue(cache.put("disk", value));
+                markSpilled(cache, "disk"); // promotable like a default-routed spill
                 assertArrayEquals(value, cache.getOrNull("disk"));
                 assertEquals(1, cache.stats().sizeOnDisk());
                 if ("expired".equals(reason)) {
@@ -2477,6 +2487,7 @@ class AbstractOffHeapCacheTest {
                     final byte[] oldValue = { 1 };
                     final byte[] replacement = { 2, 2 };
                     assertTrue(cache.put("k", oldValue));
+                    markSpilled(cache, "k"); // promotable like a default-routed spill
 
                     final Future<byte[]> staleRead = executor.submit(() -> cache.getOrNull("k"));
                     assertTrue(firstPromotionEntered.await(5, TimeUnit.SECONDS));
@@ -3635,6 +3646,30 @@ class AbstractOffHeapCacheTest {
         return (ConcurrentHashMap<K, AbstractOffHeapCache.Entry<V>>) entriesField.get(cache);
     }
 
+    /**
+     * Rebuilds a disk-backed entry that a disk-only {@code storeSelector} produced as if default
+     * routing had spilled it (same type, size, and ActivityPrint; {@code diskOnly == false}). A
+     * selector-routed disk-only value is never promoted, so promotion tests put through a disk-only
+     * selector (the simplest way to get a disk entry) and then call this. Call right after the put,
+     * before arming any key/store failure, and before holding references to the old Entry.
+     */
+    static <K> void markSpilled(final AbstractOffHeapCache<K, ?> cache, final K key) {
+        try {
+            markSpilledEntry(entriesOf(cache), key);
+        } catch (final ReflectiveOperationException e) {
+            throw new AssertionError(e);
+        }
+    }
+
+    private static <K, V> void markSpilledEntry(final ConcurrentHashMap<K, AbstractOffHeapCache.Entry<V>> entries, final K key) {
+        entries.computeIfPresent(key, (k, entry) -> {
+            assertFalse(entry.isMemory(), "markSpilled expects a disk-backed entry");
+            assertTrue(entry.diskOnly, "markSpilled expects an entry routed disk-only by the storeSelector");
+            return new AbstractOffHeapCache.Entry<>(entry.type, entry.size, entry.activityPrint, AbstractOffHeapCache.Entry.NO_SLOT, null);
+        });
+        assertFalse(entries.get(key).diskOnly);
+    }
+
     private static final class GuardedOffHeapCache extends AbstractOffHeapCache<String, byte[]> {
         private final AtomicBoolean deallocated = new AtomicBoolean();
         private final AtomicBoolean copiedAfterDeallocate = new AtomicBoolean();
@@ -3865,6 +3900,9 @@ class AbstractOffHeapCacheTest {
                         final MappedByteBuffer input = (MappedByteBuffer) channel.map(FileChannel.MapMode.READ_ONLY, 0, size, arena).asByteBuffer();
                         input.position(1).mark().position(size);
                         assertTrue(cache.put("mapped", input));
+                        if (diskOnly) {
+                            markSpilled(cache, "mapped"); // promotable like a default-routed spill
+                        }
                         assertEquals(size, input.position());
                         input.reset();
                         assertEquals(1, input.position());
@@ -3913,6 +3951,9 @@ class AbstractOffHeapCacheTest {
                         final ByteBuffer input = readOnly ? writable.asReadOnlyBuffer() : writable;
                         input.position(1).mark().position(size);
                         assertTrue(cache.put("direct", input));
+                        if (diskOnly) {
+                            markSpilled(cache, "direct"); // promotable like a default-routed spill
+                        }
                         assertEquals(size, input.position());
                         assertEquals(size, input.limit());
                         input.reset();
@@ -3949,6 +3990,7 @@ class AbstractOffHeapCacheTest {
         final PromotionCopyOffHeapCache cache = new PromotionCopyOffHeapCache(backing);
         try {
             assertTrue(cache.put("key", new byte[] { 1, 2, 3 }));
+            markSpilled(cache, "key"); // promotable like a default-routed spill
             final ActivityPrint original = entriesOf(cache).get("key").activityPrint;
             // Advance the entry's elapsed time at the native-copy boundary without wall-clock sleeps.
             cache.duringCopy = () -> setActivityTime(original, expiryField, 0L);
@@ -4129,7 +4171,7 @@ class AbstractOffHeapCacheTest {
      * Heap-array fixture over {@code Object} keys whose logger can be observed, and whose next
      * native-memory write can first run a one-shot hook.
      */
-    private static final class HeapOffHeapCache extends AbstractOffHeapCache<Object, byte[]> {
+    private static class HeapOffHeapCache extends AbstractOffHeapCache<Object, byte[]> {
         private final byte[] memory = new byte[SEGMENT_SIZE];
         private final AtomicReference<Runnable> beforeNextCopy = new AtomicReference<>();
 
@@ -4166,6 +4208,789 @@ class AbstractOffHeapCacheTest {
         @Override
         protected void copyFromMemory(final long startPtr, final byte[] bytes, final int destOffset, final int len) {
             System.arraycopy(memory, (int) startPtr, bytes, destOffset, len);
+        }
+    }
+
+    @Test
+    void clearReclaimsEmptySegmentsEvenWhenRemoveAllEntriesThrowsMidWay() {
+        final AtomicBoolean failKey = new AtomicBoolean(false);
+        final Map<Object, byte[]> backing = new ConcurrentHashMap<>();
+        final OffHeapStore<Object> store = new OffHeapStore<>() {
+            @Override
+            public byte[] get(final Object key) {
+                return backing.get(key);
+            }
+
+            @Override
+            public boolean put(final Object key, final byte[] value) {
+                backing.put(key, value);
+                return true;
+            }
+
+            @Override
+            public boolean remove(final Object key) {
+                if (failKey.get() && "boom".equals(key)) {
+                    throw new AssertionError("boom on disk remove");
+                }
+                return backing.remove(key) != null;
+            }
+        };
+
+        final OffHeapCache<Object, byte[]> cache = OffHeapCache.<Object, byte[]> builder()
+                .capacityInMB(1)
+                .maxBlockSizeInBytes(AbstractOffHeapCache.SEGMENT_SIZE)
+                .evictDelay(0)
+                .offHeapStore(store)
+                .storeSelector((k, v, sz) -> "boom".equals(k) ? 2 : 1)
+                .build();
+
+        try {
+            assertTrue(cache.put("mem", new byte[64]));
+            assertTrue(cache.put("boom", new byte[64]));
+            failKey.set(true);
+
+            assertThrows(AssertionError.class, cache::clear);
+            // Even though clear() aborted on the disk key, the emptied memory segment must have been reclaimed.
+            assertTrue(cache.stats().occupiedSlots().isEmpty(), () -> "expected emptied segment to be reclaimed: " + cache.stats().occupiedSlots());
+        } finally {
+            failKey.set(false);
+            cache.close();
+        }
+    }
+
+    @Test
+    void closeRunsDeallocateAndStoreCloseWhenEarlierCleanupThrowsSneakyCheckedException() {
+        final AtomicBoolean deallocated = new AtomicBoolean();
+        final AtomicBoolean storeClosed = new AtomicBoolean();
+        final java.io.IOException sneaky = new java.io.IOException("sneaky checked failure");
+        final OffHeapStore<Object> store = new OffHeapStore<>() {
+            @Override
+            public byte[] get(final Object key) {
+                return null;
+            }
+
+            @Override
+            public boolean put(final Object key, final byte[] value) {
+                return true;
+            }
+
+            @Override
+            public boolean remove(final Object key) {
+                sneakyThrow(sneaky);
+                return false;
+            }
+
+            @Override
+            public void close() {
+                storeClosed.set(true);
+            }
+        };
+
+        final AbstractOffHeapCache<Object, byte[]> cache = new AbstractOffHeapCache<>(1, AbstractOffHeapCache.DEFAULT_MAX_BLOCK_SIZE, 0, 60_000L, 60_000L,
+                AbstractOffHeapCache.DEFAULT_VACATING_FACTOR, 0, null, null, store, false, null, (k, v, s) -> 2,
+                com.landawn.abacus.logging.LoggerFactory.getLogger(AbstractOffHeapCacheTest.class)) {
+            @Override
+            protected long allocate(final long capacityInBytes) {
+                return 0L;
+            }
+
+            @Override
+            protected void deallocate() {
+                deallocated.set(true);
+            }
+
+            @Override
+            protected void copyToMemory(final long startPtr, final byte[] srcBytes, final int srcOffset, final int len) {
+            }
+
+            @Override
+            protected void copyFromMemory(final long startPtr, final byte[] bytes, final int destOffset, final int len) {
+            }
+        };
+
+        assertTrue(cache.put("k", new byte[] { 1, 2, 3 }));
+        // free() logs checked Exception from store.remove; trigger a sneaky-thrown checked exception from deallocate instead
+        // and verify store.close() still runs and the checked exception propagates intact.
+        cache.close();
+        assertTrue(deallocated.get());
+        assertTrue(storeClosed.get());
+
+        final AtomicBoolean storeClosedOnSneakyDeallocate = new AtomicBoolean();
+        final OffHeapStore<Object> store2 = new OffHeapStore<>() {
+            @Override
+            public byte[] get(final Object key) {
+                return null;
+            }
+
+            @Override
+            public boolean put(final Object key, final byte[] value) {
+                return true;
+            }
+
+            @Override
+            public boolean remove(final Object key) {
+                return false;
+            }
+
+            @Override
+            public void close() {
+                storeClosedOnSneakyDeallocate.set(true);
+            }
+        };
+        final AbstractOffHeapCache<Object, byte[]> cache2 = new AbstractOffHeapCache<>(1, AbstractOffHeapCache.DEFAULT_MAX_BLOCK_SIZE, 0, 60_000L, 60_000L,
+                AbstractOffHeapCache.DEFAULT_VACATING_FACTOR, 0, null, null, store2, false, null, null,
+                com.landawn.abacus.logging.LoggerFactory.getLogger(AbstractOffHeapCacheTest.class)) {
+            @Override
+            protected long allocate(final long capacityInBytes) {
+                return 0L;
+            }
+
+            @Override
+            protected void deallocate() {
+                sneakyThrow(sneaky);
+            }
+
+            @Override
+            protected void copyToMemory(final long startPtr, final byte[] srcBytes, final int srcOffset, final int len) {
+            }
+
+            @Override
+            protected void copyFromMemory(final long startPtr, final byte[] bytes, final int destOffset, final int len) {
+            }
+        };
+
+        final Throwable thrown = assertThrows(java.io.IOException.class, cache2::close);
+        assertSame(sneaky, thrown);
+        assertTrue(storeClosedOnSneakyDeallocate.get(), "offHeapStore.close() must still run after a sneaky checked exception from deallocate()");
+    }
+
+    @Test
+    void statsDoesNotSilentlyClampOverflowedEvictionCountFromDisk() throws Exception {
+        final OffHeapCache<String, byte[]> cache = OffHeapCache.<String, byte[]> builder().capacityInMB(1).evictDelay(0).build();
+        try {
+            final Field counter = AbstractOffHeapCache.class.getDeclaredField("evictionCountFromDisk");
+            counter.setAccessible(true);
+            ((java.util.concurrent.atomic.LongAdder) counter.get(cache)).add(-1L);
+
+            assertThrows(IllegalArgumentException.class, cache::stats);
+        } finally {
+            cache.close();
+        }
+    }
+
+    @Test
+    void heapBackedByteBufferRoundTripsWithoutAliasingCallerMutation() {
+        final Map<String, byte[]> disk = new ConcurrentHashMap<>();
+        final OffHeapStore<String> store = new OffHeapStore<>() {
+            @Override
+            public byte[] get(final String key) {
+                return disk.get(key);
+            }
+
+            @Override
+            public boolean put(final String key, final byte[] value) {
+                disk.put(key, value);
+                return true;
+            }
+
+            @Override
+            public boolean remove(final String key) {
+                return disk.remove(key) != null;
+            }
+        };
+
+        final OffHeapCache<String, java.nio.ByteBuffer> cache = OffHeapCache.<String, java.nio.ByteBuffer> builder()
+                .capacityInMB(1)
+                .evictDelay(0)
+                .offHeapStore(store)
+                .storeSelector((k, v, s) -> "disk".equals(k) ? 2 : 1)
+                .build();
+
+        try {
+            final byte[] backing = { 0, 10, 20, 30, 40, 0 };
+            final java.nio.ByteBuffer slice = java.nio.ByteBuffer.wrap(backing, 1, 4).slice();
+            slice.position(4);
+
+            assertTrue(cache.put("mem", slice));
+            assertTrue(cache.put("disk", slice));
+
+            // Mutate caller's backing array after put; neither memory nor disk tier may be affected.
+            java.util.Arrays.fill(backing, (byte) 99);
+
+            final java.nio.ByteBuffer fromMem = cache.getOrNull("mem");
+            final java.nio.ByteBuffer fromDisk = cache.getOrNull("disk");
+            assertEquals(4, fromMem.position());
+            assertEquals(4, fromDisk.position());
+            fromMem.flip();
+            fromDisk.flip();
+            final byte[] memBytes = new byte[4];
+            final byte[] diskBytes = new byte[4];
+            fromMem.get(memBytes);
+            fromDisk.get(diskBytes);
+            assertArrayEquals(new byte[] { 10, 20, 30, 40 }, memBytes);
+            assertArrayEquals(new byte[] { 10, 20, 30, 40 }, diskBytes);
+        } finally {
+            cache.close();
+        }
+    }
+
+    @Test
+    void putToDiskFailureDuringEntryCreationCleansUpStoreBytesAndPreservesPriorMemoryEntry() throws Exception {
+        final Map<String, byte[]> disk = new ConcurrentHashMap<>();
+        final OffHeapStore<String> store = new OffHeapStore<>() {
+            @Override
+            public byte[] get(final String key) {
+                return disk.get(key);
+            }
+
+            @Override
+            public boolean put(final String key, final byte[] value) {
+                disk.put(key, value);
+                return true;
+            }
+
+            @Override
+            public boolean remove(final String key) {
+                return disk.remove(key) != null;
+            }
+        };
+
+        final OffHeapCache<String, byte[]> cache = OffHeapCache.<String, byte[]> builder().capacityInMB(1).evictDelay(0).offHeapStore(store).build();
+
+        try {
+            final Method putToDisk = AbstractOffHeapCache.class.getDeclaredMethod("putToDisk", Object.class, com.landawn.abacus.type.Type.class, byte[].class,
+                    int.class, int.class, boolean.class, long.class, long.class, boolean.class);
+            putToDisk.setAccessible(true);
+            final com.landawn.abacus.type.Type<byte[]> byteArrayType = com.landawn.abacus.type.Type.of(byte[].class);
+
+            // Case 1: old == null, timedStorePut writes bytes, then Entry creation fails (liveTime=0 -> ActivityPrint throws IAE).
+            final java.lang.reflect.InvocationTargetException freshFailure = assertThrows(java.lang.reflect.InvocationTargetException.class,
+                    () -> putToDisk.invoke(cache, "fresh", byteArrayType, new byte[] { 1, 2, 3 }, 0, 3, false, 0L, 60_000L, false));
+            org.junit.jupiter.api.Assertions.assertInstanceOf(IllegalArgumentException.class, freshFailure.getCause());
+            assertFalse(disk.containsKey("fresh"), "orphaned store bytes must be removed when Entry creation fails");
+            assertEquals(0, cache.size());
+
+            // Case 2: old is memory-backed; Entry creation failure must keep old intact and remove newly written store bytes.
+            final byte[] priorValue = { 9, 8, 7 };
+            assertTrue(cache.put("existing", priorValue));
+            final java.lang.reflect.InvocationTargetException replaceFailure = assertThrows(java.lang.reflect.InvocationTargetException.class,
+                    () -> putToDisk.invoke(cache, "existing", byteArrayType, new byte[] { 4, 5, 6 }, 0, 3, false, 0L, 60_000L, false));
+            org.junit.jupiter.api.Assertions.assertInstanceOf(IllegalArgumentException.class, replaceFailure.getCause());
+            assertFalse(disk.containsKey("existing"), "orphaned replacement store bytes must be removed");
+            assertArrayEquals(priorValue, cache.getOrNull("existing"), "prior memory entry must remain intact");
+        } finally {
+            cache.close();
+        }
+    }
+
+    /**
+     * Regression: when the prior entry is disk-backed, the store write overwrites its bytes before
+     * the replacement Entry is built. A failure there used to leave the prior mapped to the NEW
+     * bytes: an equal-size read returned the failed put's value, a different-size read threw
+     * IllegalStateException on every get. The prior must now be retired together with those bytes.
+     */
+    @Test
+    void putToDiskFailureDuringEntryCreationRetiresOverwrittenDiskBackedPrior() throws Exception {
+        final Map<String, byte[]> disk = new ConcurrentHashMap<>();
+        final OffHeapStore<String> store = new OffHeapStore<>() {
+            @Override
+            public byte[] get(final String key) {
+                return disk.get(key);
+            }
+
+            @Override
+            public boolean put(final String key, final byte[] value) {
+                disk.put(key, value);
+                return true;
+            }
+
+            @Override
+            public boolean remove(final String key) {
+                return disk.remove(key) != null;
+            }
+        };
+
+        // storeSelector 2 = disk only, so both priors are disk-backed entries.
+        final OffHeapCache<String, byte[]> cache = OffHeapCache.<String, byte[]> builder()
+                .capacityInMB(1)
+                .evictDelay(0)
+                .offHeapStore(store)
+                .storeSelector((k, v, s) -> 2)
+                .build();
+
+        try {
+            assertTrue(cache.put("sameSize", new byte[] { 1, 2, 3 }));
+            assertTrue(cache.put("otherSize", new byte[] { 1, 2, 3, 4 }));
+            assertEquals(2, cache.size());
+            assertEquals(2L, cache.stats().sizeOnDisk());
+
+            final Method putToDisk = AbstractOffHeapCache.class.getDeclaredMethod("putToDisk", Object.class, com.landawn.abacus.type.Type.class, byte[].class,
+                    int.class, int.class, boolean.class, long.class, long.class, boolean.class);
+            putToDisk.setAccessible(true);
+            final com.landawn.abacus.type.Type<byte[]> byteArrayType = com.landawn.abacus.type.Type.of(byte[].class);
+
+            for (final String key : List.of("sameSize", "otherSize")) {
+                // liveTime=0 makes Entry creation throw AFTER the store write has overwritten the prior's bytes.
+                final java.lang.reflect.InvocationTargetException failure = assertThrows(java.lang.reflect.InvocationTargetException.class,
+                        () -> putToDisk.invoke(cache, key, byteArrayType, new byte[] { 7, 7, 7 }, 0, 3, false, 0L, 60_000L, false));
+                org.junit.jupiter.api.Assertions.assertInstanceOf(IllegalArgumentException.class, failure.getCause(),
+                        "the original failure must propagate unchanged: " + key);
+
+                assertFalse(disk.containsKey(key), "the overwritten store bytes must be removed: " + key);
+                assertNull(cache.getOrNull(key), "the key must read as a miss, never as the failed value or a size mismatch: " + key);
+            }
+
+            final OffHeapCacheStats stats = cache.stats();
+            assertEquals(0, cache.size(), "both retired priors must leave the entry count");
+            assertEquals(0L, stats.sizeOnDisk());
+            assertEquals(0L, stats.dataSizeOnDisk());
+            assertEquals(0L, stats.evictionCount(), "retirement after a failed put is a removal, not an eviction");
+
+            // The key is fully reusable afterwards.
+            assertTrue(cache.put("otherSize", new byte[] { 5, 6 }));
+            assertArrayEquals(new byte[] { 5, 6 }, cache.getOrNull("otherSize"));
+        } finally {
+            cache.close();
+        }
+    }
+
+    /**
+     * Regression: when retiring a disk-backed prior whose bytes a failed replacement already
+     * overwrote, a store remove that throws an Error used to leave the prior mapped to the NEW
+     * bytes. The prior must still be retired (a miss), the bytes left to the orphaned-key retry,
+     * and both failures reported (the original as primary, the store Error suppressed).
+     */
+    @Test
+    void putToDiskRetirementStillRetiresPriorWhenStoreRemoveThrowsError() throws Exception {
+        final Map<String, byte[]> disk = new ConcurrentHashMap<>();
+        final AtomicBoolean failRemove = new AtomicBoolean();
+        final OffHeapStore<String> store = new OffHeapStore<>() {
+            @Override
+            public byte[] get(final String key) {
+                return disk.get(key);
+            }
+
+            @Override
+            public boolean put(final String key, final byte[] value) {
+                disk.put(key, value);
+                return true;
+            }
+
+            @Override
+            public boolean remove(final String key) {
+                if (failRemove.get()) {
+                    throw new AssertionError("simulated store Error");
+                }
+                return disk.remove(key) != null;
+            }
+        };
+
+        final OffHeapCache<String, byte[]> cache = OffHeapCache.<String, byte[]> builder()
+                .capacityInMB(1)
+                .evictDelay(0)
+                .offHeapStore(store)
+                .storeSelector((k, v, s) -> 2)
+                .build();
+
+        try {
+            assertTrue(cache.put("sameSize", new byte[] { 1, 2, 3 }));
+            assertTrue(cache.put("otherSize", new byte[] { 1, 2, 3, 4 }));
+
+            final Method putToDisk = AbstractOffHeapCache.class.getDeclaredMethod("putToDisk", Object.class, com.landawn.abacus.type.Type.class, byte[].class,
+                    int.class, int.class, boolean.class, long.class, long.class, boolean.class);
+            putToDisk.setAccessible(true);
+            final com.landawn.abacus.type.Type<byte[]> byteArrayType = com.landawn.abacus.type.Type.of(byte[].class);
+
+            failRemove.set(true);
+
+            for (final String key : List.of("sameSize", "otherSize")) {
+                // liveTime=0 makes Entry creation throw AFTER the store write has overwritten the prior's bytes.
+                final java.lang.reflect.InvocationTargetException failure = assertThrows(java.lang.reflect.InvocationTargetException.class,
+                        () -> putToDisk.invoke(cache, key, byteArrayType, new byte[] { 7, 7, 7 }, 0, 3, false, 0L, 60_000L, true));
+                org.junit.jupiter.api.Assertions.assertInstanceOf(IllegalArgumentException.class, failure.getCause(), key);
+                assertTrue(java.util.Arrays.stream(failure.getCause().getSuppressed()).anyMatch(s -> "simulated store Error".equals(s.getMessage())),
+                        "the store Error must be attached to the original failure: " + key);
+
+                assertNull(cache.getOrNull(key), "the prior must be retired even though the store could not remove its bytes: " + key);
+                assertTrue(disk.containsKey(key), "the unremovable bytes stay in the store for now: " + key);
+            }
+
+            assertEquals(0, cache.size());
+            assertEquals(0L, cache.stats().sizeOnDisk());
+
+            // The recorded keys are retried by the next clear() once the store works again.
+            failRemove.set(false);
+            cache.clear();
+            assertTrue(disk.isEmpty(), "clear() must remove the orphaned bytes: " + disk.keySet());
+        } finally {
+            failRemove.set(false);
+            cache.close();
+        }
+    }
+
+    /**
+     * Regression: the store-free fallback used to record the orphaned key BEFORE retiring the prior,
+     * in one step, so a failure while recording (an OOM growing the set) skipped the retirement and
+     * left the prior mapped to the failed put's bytes. Retirement must succeed on its own; the worst
+     * case is store bytes the cache no longer tracks.
+     */
+    @Test
+    void putToDiskRetirementSucceedsEvenWhenRecordingTheOrphanedKeyFails() throws Exception {
+        final Map<String, byte[]> disk = new ConcurrentHashMap<>();
+        final AtomicBoolean failRemove = new AtomicBoolean();
+        final OffHeapStore<String> store = new OffHeapStore<>() {
+            @Override
+            public byte[] get(final String key) {
+                return disk.get(key);
+            }
+
+            @Override
+            public boolean put(final String key, final byte[] value) {
+                disk.put(key, value);
+                return true;
+            }
+
+            @Override
+            public boolean remove(final String key) {
+                if (failRemove.get()) {
+                    throw new AssertionError("simulated store Error");
+                }
+                return disk.remove(key) != null;
+            }
+        };
+
+        final OffHeapCache<String, byte[]> cache = OffHeapCache.<String, byte[]> builder()
+                .capacityInMB(1)
+                .evictDelay(0)
+                .offHeapStore(store)
+                .storeSelector((k, v, s) -> 2)
+                .build();
+
+        try {
+            assertTrue(cache.put("k", new byte[] { 1, 2, 3 }));
+
+            // Recording an orphaned key now fails as well.
+            final Field orphansField = AbstractOffHeapCache.class.getDeclaredField("orphanedStoreKeys");
+            orphansField.setAccessible(true);
+            orphansField.set(cache, new java.util.HashSet<String>() {
+                @Override
+                public boolean add(final String key) {
+                    throw new OutOfMemoryError("simulated orphan-set growth OOM");
+                }
+            });
+
+            final Method putToDisk = AbstractOffHeapCache.class.getDeclaredMethod("putToDisk", Object.class, com.landawn.abacus.type.Type.class, byte[].class,
+                    int.class, int.class, boolean.class, long.class, long.class, boolean.class);
+            putToDisk.setAccessible(true);
+            failRemove.set(true);
+
+            final java.lang.reflect.InvocationTargetException failure = assertThrows(java.lang.reflect.InvocationTargetException.class,
+                    () -> putToDisk.invoke(cache, "k", com.landawn.abacus.type.Type.of(byte[].class), new byte[] { 7, 7, 7 }, 0, 3, false, 0L, 60_000L, true));
+            org.junit.jupiter.api.Assertions.assertInstanceOf(IllegalArgumentException.class, failure.getCause());
+            final List<String> suppressed = java.util.Arrays.stream(failure.getCause().getSuppressed()).map(Throwable::getMessage).toList();
+            assertTrue(suppressed.contains("simulated store Error") && suppressed.contains("simulated orphan-set growth OOM"), suppressed.toString());
+
+            assertNull(cache.getOrNull("k"), "the prior must be retired even though neither the store nor the orphan record worked");
+            assertEquals(0, cache.size());
+            assertEquals(0L, cache.stats().sizeOnDisk());
+        } finally {
+            failRemove.set(false);
+            cache.close();
+        }
+    }
+
+    /**
+     * vacate() checks the debounce, then wins the single-flight gate, then re-checks the debounce:
+     * another pass may finish (stamping lastVacateFinishedNanos and releasing the gate) in between.
+     * The re-check must release the gate on the calling thread and schedule nothing. The clock seam
+     * simulates that pass finishing exactly between the two reads.
+     */
+    /**
+     * Regression: promotion used to ignore the storeSelector, so a value routed disk-only (2) was
+     * pulled into memory by the first read the promotion predicate accepted. The put-time routing
+     * decision must now be honored (the predicate is not even consulted), while a value that
+     * reached disk through default routing (0, memory full) is still promoted. Uses only the
+     * public API, so it exercises the real routing path rather than the markSpilled test helper.
+     */
+    @Test
+    void promotionHonorsDiskOnlyRoutingButStillPromotesDefaultRoutedSpills() {
+        final Map<String, byte[]> backing = new ConcurrentHashMap<>();
+        final Map<String, java.util.concurrent.atomic.AtomicInteger> testerCalls = new ConcurrentHashMap<>();
+        final Map<Integer, String> keyBySize = new ConcurrentHashMap<>();
+
+        // 1 MB = one segment: the memory-only filler dedicates it to the 64-byte class, so the
+        // default-routed 1000-byte value (1024-byte class) finds no segment and spills to disk.
+        final OffHeapCache<String, byte[]> cache = OffHeapCache.<String, byte[]> builder()
+                .capacityInMB(1)
+                .evictDelay(0)
+                .defaultLiveTime(600_000)
+                .defaultMaxIdleTime(600_000)
+                .offHeapStore(newInMemoryStore(backing))
+                .storeSelector((key, value, size) -> {
+                    keyBySize.put(size, key);
+                    return "filler".equals(key) ? 1 : "pinned".equals(key) ? 2 : 0;
+                })
+                .testerForLoadingItemFromDiskToMemory((activity, size, elapsed) -> {
+                    testerCalls.computeIfAbsent(keyBySize.get(size), k -> new java.util.concurrent.atomic.AtomicInteger()).incrementAndGet();
+                    return true;
+                })
+                .build();
+
+        try {
+            final byte[] pinned = new byte[2000];
+            pinned[0] = 2;
+            final byte[] spilled = new byte[1000];
+            spilled[0] = 1;
+
+            assertTrue(cache.put("filler", new byte[64]));
+            assertTrue(cache.put("pinned", pinned));
+            assertTrue(cache.put("spill", spilled));
+            assertEquals(2L, cache.stats().sizeOnDisk(), "both values must start on disk");
+
+            // Free the memory so promotion can succeed: the emptied segment is reclaimed on demand.
+            cache.remove("filler");
+
+            for (int i = 0; i < 3; i++) {
+                assertArrayEquals(pinned, cache.getOrNull("pinned"));
+            }
+
+            assertTrue(backing.containsKey("pinned"), "a disk-only value must stay on disk");
+            assertEquals(2L, cache.stats().sizeOnDisk(), "no read may promote the disk-only value");
+            assertNull(testerCalls.get("pinned"), "the promotion predicate must not be consulted for a disk-only value");
+
+            assertArrayEquals(spilled, cache.getOrNull("spill"));
+            assertEquals(1L, cache.stats().sizeOnDisk(), "the default-routed spill must be promoted");
+            assertFalse(backing.containsKey("spill"), "promotion retires the spill's disk bytes");
+            assertEquals(1, testerCalls.get("spill").get());
+            assertArrayEquals(spilled, cache.getOrNull("spill"), "the promoted value reads back from memory");
+            assertArrayEquals(pinned, cache.getOrNull("pinned"));
+            assertEquals(1L, cache.stats().sizeOnDisk());
+        } finally {
+            cache.close();
+        }
+    }
+
+    @Test
+    void vacateReCheckReleasesGateWithoutSchedulingWhenAPassFinishesAfterTheDebounceCheck() throws Exception {
+        final Field lastFinishedField = AbstractOffHeapCache.class.getDeclaredField("lastVacateFinishedNanos");
+        lastFinishedField.setAccessible(true);
+        final java.util.concurrent.atomic.AtomicInteger clockReads = new java.util.concurrent.atomic.AtomicInteger();
+
+        final HeapOffHeapCache cache = new HeapOffHeapCache(LoggerFactory.getLogger(HeapOffHeapCache.class)) {
+            @Override
+            long vacateClockNanos() {
+                if (clockReads.incrementAndGet() == 2) {
+                    // A concurrent pass finishes after the first debounce check passed.
+                    try {
+                        lastFinishedField.setLong(this, System.nanoTime());
+                    } catch (final IllegalAccessException e) {
+                        throw new AssertionError(e);
+                    }
+                }
+
+                return System.nanoTime();
+            }
+        };
+
+        try {
+            for (int i = 0; i < 3; i++) {
+                assertTrue(cache.put("key" + i, new byte[100]));
+            }
+
+            final Field vacatingField = AbstractOffHeapCache.class.getDeclaredField("vacating");
+            vacatingField.setAccessible(true);
+            final AtomicBoolean vacating = (AtomicBoolean) vacatingField.get(cache);
+            final Method vacate = AbstractOffHeapCache.class.getDeclaredMethod("vacate");
+            vacate.setAccessible(true);
+
+            vacate.invoke(cache);
+
+            // Order matters: a scheduled task evicts and stamps the clock BEFORE releasing the gate.
+            // So once the gate reads released, either no task ran (all entries intact, exactly the two
+            // debounce reads) or one already finished (an eviction and an extra clock read) - never a
+            // pass still in flight. Without the re-check this deterministically fails one assertion.
+            assertFalse(vacating.get(), "the re-check must release the gate before vacate() returns");
+            assertEquals(3, cache.size(), "no vacate task may run after the re-check fails, so nothing may be evicted");
+            assertEquals(2, clockReads.get(), "exactly the debounce check and the re-check may read the clock");
+            assertEquals(0L, cache.stats().evictionCount());
+        } finally {
+            cache.close();
+        }
+    }
+
+    @Test
+    void concurrentReadsOfHotDiskEntryRunSingleFlightPromotion() throws Exception {
+        final Map<String, byte[]> disk = new ConcurrentHashMap<>();
+        final OffHeapStore<String> store = new OffHeapStore<>() {
+            @Override
+            public byte[] get(final String key) {
+                return disk.get(key);
+            }
+
+            @Override
+            public boolean put(final String key, final byte[] value) {
+                disk.put(key, value);
+                return true;
+            }
+
+            @Override
+            public boolean remove(final String key) {
+                return disk.remove(key) != null;
+            }
+        };
+
+        final CountDownLatch copyEntered = new CountDownLatch(1);
+        final CountDownLatch releaseCopy = new CountDownLatch(1);
+        final AtomicInteger promotionCopies = new AtomicInteger();
+
+        final AbstractOffHeapCache<String, byte[]> cache = new AbstractOffHeapCache<>(1, AbstractOffHeapCache.DEFAULT_MAX_BLOCK_SIZE, 0, 60_000L, 60_000L,
+                AbstractOffHeapCache.DEFAULT_VACATING_FACTOR, 0, null, null, store, false, (ap, size, readMs) -> true, (k, v, s) -> 2,
+                com.landawn.abacus.logging.LoggerFactory.getLogger(AbstractOffHeapCacheTest.class)) {
+            private final byte[] mem = new byte[SEGMENT_SIZE];
+
+            @Override
+            protected long allocate(final long capacityInBytes) {
+                return 0L;
+            }
+
+            @Override
+            protected void deallocate() {
+            }
+
+            @Override
+            protected void copyToMemory(final long startPtr, final byte[] srcBytes, final int srcOffset, final int len) {
+                promotionCopies.incrementAndGet();
+                copyEntered.countDown();
+                try {
+                    assertTrue(releaseCopy.await(5, TimeUnit.SECONDS));
+                } catch (final InterruptedException e) {
+                    Thread.currentThread().interrupt();
+                }
+                System.arraycopy(srcBytes, srcOffset, mem, (int) startPtr, len);
+            }
+
+            @Override
+            protected void copyFromMemory(final long startPtr, final byte[] bytes, final int destOffset, final int len) {
+                System.arraycopy(mem, (int) startPtr, bytes, destOffset, len);
+            }
+        };
+
+        final ExecutorService pool = Executors.newFixedThreadPool(2);
+        try {
+            assertTrue(cache.put("hot", new byte[] { 1, 2, 3, 4 }));
+            markSpilled(cache, "hot"); // promotable like a default-routed spill
+
+            final Future<byte[]> first = pool.submit(() -> cache.getOrNull("hot"));
+            assertTrue(copyEntered.await(5, TimeUnit.SECONDS));
+
+            // Second concurrent read while promotion copy is in flight must NOT start a second promotion copy.
+            final byte[] second = cache.getOrNull("hot");
+            assertArrayEquals(new byte[] { 1, 2, 3, 4 }, second);
+            assertEquals(1, promotionCopies.get(), "concurrent read must skip duplicate promotion while one is in flight");
+
+            releaseCopy.countDown();
+            assertArrayEquals(new byte[] { 1, 2, 3, 4 }, first.get(5, TimeUnit.SECONDS));
+            assertEquals(0L, cache.stats().sizeOnDisk(), "promoted entry should now reside in memory");
+            assertEquals(1, promotionCopies.get());
+        } finally {
+            releaseCopy.countDown();
+            pool.shutdownNow();
+            pool.awaitTermination(5, TimeUnit.SECONDS);
+            cache.close();
+        }
+    }
+
+    /**
+     * Regression: a reader paused in the promotion predicate while another reader completed the
+     * promotion could still win the (by then released) single-flight flag, then allocate and copy
+     * the payload a second time before discovering the mapping had changed. It must now see the
+     * disk entry as freed and skip the copy.
+     */
+    @Test
+    void delayedReaderDoesNotCopyAnAlreadyPromotedDiskEntryAgain() throws Exception {
+        final Map<String, byte[]> disk = new ConcurrentHashMap<>();
+        final OffHeapStore<String> store = new OffHeapStore<>() {
+            @Override
+            public byte[] get(final String key) {
+                return disk.get(key);
+            }
+
+            @Override
+            public boolean put(final String key, final byte[] value) {
+                disk.put(key, value);
+                return true;
+            }
+
+            @Override
+            public boolean remove(final String key) {
+                return disk.remove(key) != null;
+            }
+        };
+
+        final AtomicInteger testerCalls = new AtomicInteger();
+        final CountDownLatch firstReaderInPredicate = new CountDownLatch(1);
+        final CountDownLatch releaseFirstReader = new CountDownLatch(1);
+        final AtomicInteger promotionCopies = new AtomicInteger();
+
+        final AbstractOffHeapCache<String, byte[]> cache = new AbstractOffHeapCache<>(1, AbstractOffHeapCache.DEFAULT_MAX_BLOCK_SIZE, 0, 60_000L, 60_000L,
+                AbstractOffHeapCache.DEFAULT_VACATING_FACTOR, 0, null, null, store, false, (ap, size, readMs) -> {
+                    if (testerCalls.incrementAndGet() == 1) {
+                        // The first reader pauses here, after reading the disk bytes.
+                        firstReaderInPredicate.countDown();
+                        try {
+                            assertTrue(releaseFirstReader.await(5, TimeUnit.SECONDS));
+                        } catch (final InterruptedException e) {
+                            Thread.currentThread().interrupt();
+                        }
+                    }
+                    return true;
+                }, (k, v, s) -> 2, com.landawn.abacus.logging.LoggerFactory.getLogger(AbstractOffHeapCacheTest.class)) {
+            private final byte[] mem = new byte[SEGMENT_SIZE];
+
+            @Override
+            protected long allocate(final long capacityInBytes) {
+                return 0L;
+            }
+
+            @Override
+            protected void deallocate() {
+            }
+
+            @Override
+            protected void copyToMemory(final long startPtr, final byte[] srcBytes, final int srcOffset, final int len) {
+                promotionCopies.incrementAndGet();
+                System.arraycopy(srcBytes, srcOffset, mem, (int) startPtr, len);
+            }
+
+            @Override
+            protected void copyFromMemory(final long startPtr, final byte[] bytes, final int destOffset, final int len) {
+                System.arraycopy(mem, (int) startPtr, bytes, destOffset, len);
+            }
+        };
+
+        final ExecutorService pool = Executors.newSingleThreadExecutor();
+        try {
+            assertTrue(cache.put("hot", new byte[] { 1, 2, 3, 4 }));
+            markSpilled(cache, "hot"); // promotable like a default-routed spill
+            assertEquals(0, promotionCopies.get(), "a disk put copies nothing into native memory");
+
+            final Future<byte[]> delayed = pool.submit(() -> cache.getOrNull("hot"));
+            assertTrue(firstReaderInPredicate.await(5, TimeUnit.SECONDS));
+
+            // A second reader promotes the entry completely while the first one is paused.
+            assertArrayEquals(new byte[] { 1, 2, 3, 4 }, cache.getOrNull("hot"));
+            assertEquals(1, promotionCopies.get());
+            assertEquals(0L, cache.stats().sizeOnDisk());
+
+            releaseFirstReader.countDown();
+            assertArrayEquals(new byte[] { 1, 2, 3, 4 }, delayed.get(5, TimeUnit.SECONDS));
+            assertEquals(1, promotionCopies.get(), "the delayed reader must not copy an already-promoted entry again");
+            assertEquals(Map.of(64, Map.of(0, 1)), cache.stats().occupiedSlots(), "exactly one promoted slot may be occupied");
+        } finally {
+            releaseFirstReader.countDown();
+            pool.shutdownNow();
+            pool.awaitTermination(5, TimeUnit.SECONDS);
+            cache.close();
         }
     }
 

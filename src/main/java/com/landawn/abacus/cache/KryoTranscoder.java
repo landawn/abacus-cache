@@ -174,8 +174,9 @@ public class KryoTranscoder<T> implements Transcoder<T> {
      * cache and helps maintain predictable memory usage.
      *
      * <p>Use this constructor when you need to enforce custom size limits based on your
-     * application's memory constraints or cache infrastructure requirements. The limit also
-     * applies to reads (see {@link #getMaxSize()}): do not set it below the size of entries
+     * application's memory constraints or cache infrastructure requirements. SpyMemcached also
+     * applies this limit to entries it reads (see {@link #getMaxSize()}); direct calls to
+     * {@link #decode(CachedData)} do not re-check it. Do not set it below the size of entries
      * written by other clients that share the cache.
      *
      * <p><b>Usage Examples:</b>
@@ -381,6 +382,10 @@ public class KryoTranscoder<T> implements Transcoder<T> {
     }
 
     private static boolean isCausedBy(final Throwable e, final Throwable cause) {
+        if (e == cause || e.getCause() == cause) {
+            return true;
+        }
+
         // Throwable.initCause rejects only self-causation, so a serializer's failure can carry a
         // cyclic cause chain (A -> B -> A); findCause stops at the first repeated link instead of
         // spinning forever like a plain getCause() walk.
@@ -390,16 +395,23 @@ public class KryoTranscoder<T> implements Transcoder<T> {
     /**
      * Collects the encoded payload, rejecting a write that would exceed {@code maxSize} before copying it.
      * Kryo hands this stream its whole internal buffer on each flush, so a payload that fits that buffer
-     * (the common case) arrives in one write, whose exact-size copy becomes the payload itself. A larger
-     * payload is kept as one chunk per write and joined once at the end, so nothing is regrown or
-     * recopied. Unlike a pooled {@code ByteArrayOutputStream}, it needs no buffer borrowed from
-     * {@code Objectory} and wiped per entry. (Each encode still borrows a pooled Kryo {@code Output},
-     * under {@code KryoParser}'s own global pool lock, inside {@code KryoParser.serialize}.)
+     * (the common case) arrives in one write, whose exact-size copy becomes the payload itself. Later
+     * writes accumulate into chunks that start at 8 KB and double up to 1 MB, never exceeding the
+     * remaining {@code maxSize} budget; a single write larger than the current chunk size gets one
+     * chunk of exactly the bytes it still needs, so it is copied in one step rather than split. The
+     * chunks are joined once at the end, avoiding thousands of small-chunk allocations and the
+     * single-byte array allocation {@link #write(int)} would otherwise need.
      */
     private static final class SizeLimitedOutputStream extends OutputStream {
+        private static final int INITIAL_CHUNK_SIZE = 8192;
+        private static final int MAX_CHUNK_SIZE = 1024 * 1024;
+
         private final int maxSize;
         private byte[] firstChunk;
-        private List<byte[]> laterChunks;
+        private List<byte[]> fullChunks;
+        private byte[] activeChunk;
+        private int activeChunkPos;
+        private int nextChunkSize = INITIAL_CHUNK_SIZE;
         private int size;
         private IllegalArgumentException sizeFailure;
 
@@ -409,7 +421,10 @@ public class KryoTranscoder<T> implements Transcoder<T> {
 
         @Override
         public void write(final int value) {
-            write(new byte[] { (byte) value }, 0, 1);
+            checkSize(1);
+            ensureActiveChunk(1);
+            activeChunk[activeChunkPos++] = (byte) value;
+            size++;
         }
 
         @Override
@@ -421,32 +436,72 @@ public class KryoTranscoder<T> implements Transcoder<T> {
                 return;
             }
 
-            final byte[] chunk = Arrays.copyOfRange(data, offset, offset + length);
-
-            if (firstChunk == null) {
-                firstChunk = chunk;
-            } else {
-                if (laterChunks == null) {
-                    laterChunks = new ArrayList<>();
-                }
-
-                laterChunks.add(chunk);
+            if (size == 0 && firstChunk == null && activeChunk == null) {
+                firstChunk = Arrays.copyOfRange(data, offset, offset + length);
+                size = length;
+                return;
             }
 
-            size += length;
+            int srcPos = offset;
+            int remaining = length;
+
+            while (remaining > 0) {
+                ensureActiveChunk(remaining);
+                final int toCopy = Math.min(remaining, activeChunk.length - activeChunkPos);
+                System.arraycopy(data, srcPos, activeChunk, activeChunkPos, toCopy);
+                activeChunkPos += toCopy;
+                srcPos += toCopy;
+                remaining -= toCopy;
+                size += toCopy;
+            }
+        }
+
+        private void ensureActiveChunk(final int minNeeded) {
+            if (activeChunk != null && activeChunkPos < activeChunk.length) {
+                return;
+            }
+
+            if (activeChunk != null) {
+                if (fullChunks == null) {
+                    fullChunks = new ArrayList<>();
+                }
+
+                fullChunks.add(activeChunk);
+                nextChunkSize = Math.min(MAX_CHUNK_SIZE, nextChunkSize << 1);
+            }
+
+            final int remainingBudget = maxSize - size;
+            final int target = Math.max(minNeeded, Math.min(nextChunkSize, remainingBudget));
+            activeChunk = new byte[Math.min(target, remainingBudget)];
+            activeChunkPos = 0;
         }
 
         byte[] toByteArray() {
-            if (laterChunks == null) {
+            if (activeChunk == null) {
                 return firstChunk == null ? N.EMPTY_BYTE_ARRAY : firstChunk;
             }
 
-            final byte[] payload = Arrays.copyOf(firstChunk, size);
-            int position = firstChunk.length;
+            if (firstChunk == null && fullChunks == null && activeChunkPos == activeChunk.length) {
+                return activeChunk;
+            }
 
-            for (final byte[] chunk : laterChunks) {
-                System.arraycopy(chunk, 0, payload, position, chunk.length);
-                position += chunk.length;
+            final byte[] payload = new byte[size];
+            int position = 0;
+
+            if (firstChunk != null) {
+                System.arraycopy(firstChunk, 0, payload, 0, firstChunk.length);
+                position = firstChunk.length;
+            }
+
+            if (fullChunks != null) {
+                for (final byte[] chunk : fullChunks) {
+                    System.arraycopy(chunk, 0, payload, position, chunk.length);
+                    position += chunk.length;
+                }
+            }
+
+            if (activeChunkPos > 0) {
+                System.arraycopy(activeChunk, 0, payload, position, activeChunkPos);
             }
 
             return payload;
@@ -486,10 +541,12 @@ public class KryoTranscoder<T> implements Transcoder<T> {
      * (e.g., fields added or removed), deserialization may fail or produce unexpected results.
      * A type may encode successfully yet fail to decode if it lacks a no-argument constructor
      * and no configured serializer provides its instantiation. Custom serializers and class
-     * registrations must match those used to encode the entry. Kryo payloads carry no format
-     * marker, so foreign data is not always detected: a counter's ASCII digits always fail, but
-     * other bytes (for example, a raw string stored by the stock transcoder) can decode into an
-     * unrelated object, such as an empty {@code OptionalInt}.
+     * registrations must match those used to encode the entry. Entries marked with non-zero
+     * Memcached flags are rejected up front, whereas {@code flags == 0} Kryo payloads carry no
+     * format marker, so unflagged foreign data is not always detected: a counter's ASCII digits
+     * always fail, but other unflagged bytes (for example, a raw UTF-8 string stored with
+     * {@code flags == 0} by the stock transcoder) can decode into an unrelated object, such as an
+     * empty {@code OptionalInt}.
      *
      * <p><b>Usage Examples:</b>
      * <pre>{@code
@@ -513,17 +570,19 @@ public class KryoTranscoder<T> implements Transcoder<T> {
      *
      * @param d the cached data to decode and deserialize; if {@code null}, {@code null} is returned
      * @return the deserialized object of type {@code T}, or {@code null} if {@code d} is
-     *         {@code null}, its data is empty, or {@code null} was originally encoded
+     *         {@code null}, its data is empty (with {@code flags == 0}), or {@code null} was originally encoded
      * @throws IllegalArgumentException if the parser's Kryo registrations assign one registration ID to
      *         two different classes
-     * @throws RuntimeException if the payload is corrupt, truncated, uses an unavailable or incompatible
-     *         class, or was not written with compatible Kryo serializers (for example, a counter's ASCII
-     *         digits); normally a {@link KryoException}. A bare {@link IncompatibleClassChangeError} or an
-     *         {@link InstantiationError} raised while decoding is converted to a {@code KryoException}
-     *         with that error as its cause: foreign bytes and an incompatibly changed application class
-     *         can raise the same error, and its type cannot tell them apart. The other
-     *         {@code IncompatibleClassChangeError} subclasses (such as {@link NoSuchMethodError}), which
-     *         only an application class incompatibility raises, propagate unchanged.
+     * @throws RuntimeException if the payload carries non-zero Memcached flags (e.g. an entry written
+     *         with Java serialization, GZIP compression, or primitive packing by another transcoder,
+     *         including zero-length packed values), is corrupt or truncated,
+     *         uses an unavailable or incompatible class, or was not written with compatible Kryo serializers
+     *         (for example, a counter's ASCII digits); normally a {@link KryoException}. A bare
+     *         {@link IncompatibleClassChangeError} or an {@link InstantiationError} raised while decoding is
+     *         converted to a {@code KryoException} with that error as its cause: foreign bytes and an
+     *         incompatibly changed application class can raise the same error, and its type cannot tell them
+     *         apart. The other {@code IncompatibleClassChangeError} subclasses (such as {@link NoSuchMethodError}),
+     *         which only an application class incompatibility raises, propagate unchanged.
      * @see #encode(Object)
      * @see CachedData#getData()
      */
@@ -532,6 +591,14 @@ public class KryoTranscoder<T> implements Transcoder<T> {
         if (d == null) {
             return null;
         }
+
+        // encode() always writes flags = 0; reject entries marked with non-zero flags (such as
+        // SpyMemcached SerializingTranscoder's serialized/compressed/primitive entries, including
+        // zero-length packed 0 / byte[0] payloads) before the empty-data short-circuit or Kryo decode.
+        if (d.getFlags() != 0) {
+            throw KryoFailures.ofUnsupportedFlags(d.getFlags());
+        }
+
         final byte[] data = d.getData();
         if (data == null || data.length == 0) {
             return null;
@@ -573,6 +640,10 @@ public class KryoTranscoder<T> implements Transcoder<T> {
         static RuntimeException ofEncode(final Object value, final IOException cause) {
             return new KryoException("A Kryo serializer failed with an I/O error while encoding a value of type "
                     + (value == null ? "null" : value.getClass().getName()) + ": " + cause, cause);
+        }
+
+        static RuntimeException ofUnsupportedFlags(final int flags) {
+            return new KryoException("Cannot decode CachedData with unsupported flags (" + flags + "): KryoTranscoder only decodes entries with flags == 0");
         }
 
         static RuntimeException ofDecode(final IncompatibleClassChangeError e) {

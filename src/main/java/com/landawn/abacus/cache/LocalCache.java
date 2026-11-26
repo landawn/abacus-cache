@@ -384,8 +384,9 @@ public class LocalCache<K, V> extends AbstractCache<K, V> {
      * <p><b>&#9888;&#65039; Not a side-effect-free probe:</b> per the {@link KeyedObjectPool#peek(Object)}
      * contract, an entry found to have expired is removed and destroyed by this call before
      * {@code false} is returned. Probing an expired key therefore reclaims it immediately, which can
-     * be observed as a drop in {@link #size()} and {@link #keySet()}. This differs from the off-heap
-     * caches, whose {@code containsKey} leaves an expired entry for the next maintenance pass.
+     * be observed as a drop in {@link #size()} and {@link #keySet()} and an increment in
+     * {@link #stats()}{@code .evictionCount()} (without affecting hit/miss counts). This differs from
+     * the off-heap caches, whose {@code containsKey} leaves an expired entry for the next maintenance pass.
      *
      * <p><b>Thread Safety:</b> This method is thread-safe and can be called concurrently.
      *
@@ -467,10 +468,12 @@ public class LocalCache<K, V> extends AbstractCache<K, V> {
      * }</pre>
      *
      * @return a set containing all cache keys (including potentially expired entries that haven't been evicted yet)
-     * @throws IllegalStateException if the underlying pool has been closed
+     * @throws IllegalStateException if the cache has been closed
      */
     @Override
     public Set<K> keySet() throws IllegalStateException {
+        assertNotClosed();
+
         return pool.keySet();
     }
 
@@ -501,10 +504,12 @@ public class LocalCache<K, V> extends AbstractCache<K, V> {
      * }</pre>
      *
      * @return the number of entries currently in the cache (including potentially expired entries that haven't been evicted yet)
-     * @throws IllegalStateException if the underlying pool has been closed
+     * @throws IllegalStateException if the cache has been closed
      */
     @Override
     public int size() throws IllegalStateException {
+        assertNotClosed();
+
         return pool.size();
     }
 
@@ -535,10 +540,12 @@ public class LocalCache<K, V> extends AbstractCache<K, V> {
      * cache.clear();      // invalidate all cached users
      * }</pre>
      *
-     * @throws IllegalStateException if the underlying pool has been closed
+     * @throws IllegalStateException if the cache has been closed
      */
     @Override
     public void clear() throws IllegalStateException {
+        assertNotClosed();
+
         pool.clear();
     }
 
@@ -606,18 +613,21 @@ public class LocalCache<K, V> extends AbstractCache<K, V> {
      * }</pre>
      *
      * @return a snapshot of current cache statistics including capacity, size, hit/miss counts, and eviction metrics
-     * @throws IllegalStateException if the underlying pool has been closed
+     * @throws IllegalStateException if the cache has been closed
      * @throws IllegalArgumentException if the underlying pool cannot construct a valid statistics snapshot,
      *         for example because an operation counter overflowed or its memory accounting is inconsistent
      * @see CacheStats
      * @see PoolStats
      */
     public CacheStats stats() throws IllegalStateException, IllegalArgumentException {
+        assertNotClosed();
+
         final PoolStats poolStats = pool.stats();
 
-        // A custom pool with a time-varying memory measure can let its data-size accounting
-        // drift below zero; clamp to the -1 "not tracked" sentinel for CacheStats.
-        // The pool's own snapshot validation may reject inconsistent samples before this point.
+        // Defensive only: PoolStats (a final record) already rejects maxMemory/dataSize below -1, and
+        // a dataSize of -1 together with a memory limit, so a real pool throws inside pool.stats()
+        // rather than returning a drifted snapshot. Anything below -1 that still arrives is mapped
+        // onto CacheStats' "not tracked" sentinel instead of failing CacheStats' own validation.
         return new CacheStats(poolStats.capacity(), poolStats.size(), poolStats.putCount(), poolStats.getCount(), poolStats.hitCount(), poolStats.missCount(),
                 poolStats.evictionCount(), N.max(-1L, poolStats.maxMemory()), N.max(-1L, poolStats.dataSize()));
     }
@@ -625,10 +635,10 @@ public class LocalCache<K, V> extends AbstractCache<K, V> {
     /**
      * Closes the cache and releases all associated resources.
      * Stops the eviction scheduler, clears all entries, and releases the underlying
-     * object pool. After closing, the cache cannot be used - subsequent
-     * {@code get}/{@code put}/{@code remove}/{@code containsKey} operations throw
-     * {@link IllegalStateException} from this cache's own state check (before argument validation),
-     * and {@code keySet}/{@code size}/{@code clear}/{@code stats} throw it from the closed pool.
+     * object pool. After closing, the cache cannot be used - subsequent data operations
+     * ({@code get}/{@code put}/{@code remove}/{@code containsKey}/{@code keySet}/{@code size}/{@code clear}/{@code stats})
+     * throw {@link IllegalStateException} from this cache's own state check (before argument validation
+     * or pool delegation).
      *
      * <p>This method is idempotent and thread-safe - multiple calls have no additional
      * effect beyond the first invocation. The method is synchronized to ensure proper
@@ -660,7 +670,7 @@ public class LocalCache<K, V> extends AbstractCache<K, V> {
      * applicationCache.isClosed();    // returns true
      *
      * // After close, query methods such as size()/keySet()/stats() throw IllegalStateException.
-     * applicationCache.size();        // throws IllegalStateException (pool is closed)
+     * applicationCache.size();        // throws IllegalStateException (cache is closed)
      *
      * applicationCache.close();       // idempotent no-op after the first call
      * }</pre>

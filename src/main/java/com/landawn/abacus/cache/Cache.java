@@ -663,8 +663,8 @@ public interface Cache<K, V> {
      * metadata attached to the cache. The same instance is returned for the lifetime of the cache.
      * Thread-safety of the bag and its collection-view iterators is implementation-defined.
      * Implementations based on {@link AbstractCache} synchronize individual map operations and
-     * provide {@link Properties#copy()} for stable traversal, but their live-view iterators still
-     * must not race with mutation.
+     * provide {@link Properties#copy()} for stable traversal, but their live-view iterators,
+     * spliterators, and streams still must not race with mutation.
      *
      * <p><b>Usage Examples:</b>
      * <pre>{@code
@@ -703,6 +703,7 @@ public interface Cache<K, V> {
      * @param <T> the expected type of the property value (caller responsibility)
      * @param propName the property name to look up
      * @return the property value cast to {@code T}, or {@code null} if no such property is set
+     *         (or if the property was mapped to {@code null})
      * @see #getProperties()
      * @see #setProperty(String, Object)
      */
@@ -734,6 +735,7 @@ public interface Cache<K, V> {
      * @param propName the property name to set
      * @param propValue the property value to set (may be {@code null})
      * @return the previous value associated with this property name, or {@code null} if there was none
+     *         (or if the property was previously mapped to {@code null})
      * @throws IllegalStateException if the cache has been closed (property reads remain usable;
      *         direct mutation through the map returned by {@link #getProperties()} is not routed
      *         through this lifecycle check)
@@ -762,6 +764,7 @@ public interface Cache<K, V> {
      * @param <T> the expected type of the removed property value (caller responsibility)
      * @param propName the property name to remove
      * @return the previous value associated with this property name, or {@code null} if there was none
+     *         (or if the property was mapped to {@code null})
      * @throws IllegalStateException if the cache has been closed (property reads remain usable;
      *         direct mutation through the map returned by {@link #getProperties()} is not routed
      *         through this lifecycle check)

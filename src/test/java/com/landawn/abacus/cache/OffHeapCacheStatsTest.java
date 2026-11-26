@@ -39,6 +39,16 @@ class OffHeapCacheStatsTest {
         assertThrows(IllegalArgumentException.class, () -> new MinMaxAvg(0, 0, -1));
     }
 
+    @Test
+    void minMaxAvgNormalizesNegativeZeroToPositiveZero() {
+        final MinMaxAvg negZero = new MinMaxAvg(-0.0, -0.0, -0.0);
+        final MinMaxAvg posZero = new MinMaxAvg(0.0, 0.0, 0.0);
+
+        assertEquals(posZero, negZero);
+        assertEquals(posZero.hashCode(), negZero.hashCode());
+        assertEquals("{min: 0.0, max: 0.0, avg: 0.0}", negZero.toString());
+    }
+
     /**
      * Regression: {@link MinMaxAvg} documents its values as non-negative, finite milliseconds, but the
      * previous {@code N.checkArgNotNegative} guard let {@code NaN} and {@code +Infinity} through —

@@ -44,7 +44,7 @@
  *
  * <p><b>Off-heap</b>
  * <ul>
- * <li>{@link com.landawn.abacus.cache.AbstractOffHeapCache} — package-private shared machinery for caches that
+ * <li>{@code AbstractOffHeapCache} — package-private shared machinery for caches that
  *     serialize values into native memory divided into 1 MB segments of equally sized slots,
  *     keeping large data sets out of reach of the garbage collector.</li>
  * <li>{@link com.landawn.abacus.cache.OffHeapCache} — {@code sun.misc.Unsafe}-based implementation.</li>
@@ -72,7 +72,7 @@
  *     {@link com.landawn.abacus.cache.KryoTranscoder} for compact Kryo payloads.</li>
  * <li>{@link com.landawn.abacus.cache.JRedis} (client-side sharding across standalone servers) and
  *     {@link com.landawn.abacus.cache.JRedisCluster} (Redis Cluster), sharing command and
- *     serialization logic through the package-private {@link com.landawn.abacus.cache.AbstractJedisCacheClient}.</li>
+ *     serialization logic through the package-private {@code AbstractJedisCacheClient}.</li>
  * </ul>
  *
  * <p><b>Statistics</b>

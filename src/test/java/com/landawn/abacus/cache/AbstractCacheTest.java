@@ -15,6 +15,7 @@ import static org.junit.jupiter.api.Assertions.assertTrue;
 import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.when;
 
+import java.lang.reflect.Method;
 import java.util.ArrayList;
 import java.util.HashMap;
 import java.util.List;
@@ -25,6 +26,7 @@ import java.util.concurrent.ExecutionException;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
 import java.util.concurrent.Future;
+import java.util.concurrent.ThreadPoolExecutor;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicReference;
@@ -32,8 +34,13 @@ import java.util.concurrent.atomic.AtomicReference;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.ValueSource;
+import org.mockito.ArgumentMatchers;
+import org.mockito.MockedStatic;
+import org.mockito.Mockito;
 
+import com.landawn.abacus.util.AsyncExecutor;
 import com.landawn.abacus.util.ContinuableFuture;
+import com.landawn.abacus.util.MoreExecutors;
 import com.landawn.abacus.util.Properties;
 import com.landawn.abacus.util.u.Optional;
 
@@ -622,6 +629,74 @@ class AbstractCacheTest {
     }
 
     // Lifecycle
+
+    /**
+     * The real JVM-shutdown path, in a fresh child JVM: with abacus-common already initialized (as
+     * in any application that used it before shutting down), AbstractCache can be initialized from a
+     * shutdown hook and its executor runs tasks on daemon threads. Without abacus-common initialized
+     * first, abacus-common's own class initialization fails, which this library cannot intercept;
+     * that limitation is documented on createAsyncExecutor and deliberately not asserted here.
+     */
+    @Test
+    void abstractCacheInitializesFromAShutdownHookWhenAbacusCommonIsAlreadyLoaded() throws Exception {
+        final String javaBin = java.nio.file.Paths.get(System.getProperty("java.home"), "bin", "java").toString();
+        final Process process = new ProcessBuilder(javaBin, "-cp", System.getProperty("java.class.path"), ShutdownHookInitialization.class.getName())
+                .redirectErrorStream(true)
+                .start();
+
+        final String output;
+        try (java.io.InputStream in = process.getInputStream()) {
+            assertTrue(process.waitFor(60, TimeUnit.SECONDS), "the child JVM must exit");
+            output = new String(in.readAllBytes(), java.nio.charset.StandardCharsets.UTF_8);
+        } finally {
+            process.destroyForcibly();
+        }
+
+        assertTrue(output.contains("SHUTDOWN-INIT-OK daemon=true"), output);
+    }
+
+    /** Child-JVM entry point for {@link #abstractCacheInitializesFromAShutdownHookWhenAbacusCommonIsAlreadyLoaded()}. */
+    public static final class ShutdownHookInitialization {
+        public static void main(final String[] args) {
+            // Initialize abacus-common (and its own shutdown hooks) while the JVM is still running.
+            com.landawn.abacus.util.N.max(1, 2);
+
+            Runtime.getRuntime().addShutdownHook(new Thread(() -> {
+                try {
+                    Class.forName(AbstractCache.class.getName(), true, ShutdownHookInitialization.class.getClassLoader());
+                    final java.lang.reflect.Field field = AbstractCache.class.getDeclaredField("asyncExecutor");
+                    field.setAccessible(true);
+                    final AsyncExecutor executor = (AsyncExecutor) field.get(null);
+                    final boolean daemon = executor.execute(() -> Thread.currentThread().isDaemon()).get(10, TimeUnit.SECONDS);
+                    System.out.println("SHUTDOWN-INIT-OK daemon=" + daemon);
+                } catch (final Throwable t) {
+                    System.out.println("SHUTDOWN-INIT-FAILED " + t);
+                }
+                System.out.flush();
+            }));
+        }
+    }
+
+    @Test
+    void createAsyncExecutorFallsBackToDaemonPoolDuringJvmShutdown() throws Exception {
+        final Method factory = AbstractCache.class.getDeclaredMethod("createAsyncExecutor");
+        factory.setAccessible(true);
+
+        try (MockedStatic<MoreExecutors> moreExecutors = Mockito.mockStatic(MoreExecutors.class)) {
+            moreExecutors.when(() -> MoreExecutors.getExitingExecutorService(ArgumentMatchers.any(ThreadPoolExecutor.class)))
+                    .thenThrow(new IllegalStateException("Shutdown in progress"));
+
+            final AsyncExecutor executor = (AsyncExecutor) factory.invoke(null);
+            assertNotNull(executor);
+
+            try {
+                final Boolean ranOnDaemon = executor.execute(() -> Thread.currentThread().isDaemon()).get(5, TimeUnit.SECONDS);
+                assertTrue(ranOnDaemon);
+            } finally {
+                ((ExecutorService) executor.getExecutor()).shutdownNow();
+            }
+        }
+    }
 
     @Test
     void cacheContractDeclaresCloseWithoutBeingAutoCloseable() throws NoSuchMethodException {

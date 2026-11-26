@@ -540,8 +540,8 @@ class MemcachedLockTest {
             assertThrows(RuntimeException.class, () -> lock.tryUnlock("key"));
             assertFalse(lock.unlockQuietly("key"));
             if ("DEBUG".equals(level)) {
-                for (final String expected : List.of("Acquired lock", "Lock already held", "Released lock", "No lock to release", "acquisition failed",
-                        "release failed")) {
+                for (final String expected : List.of("Acquired lock", "Lock already held", "Released lock", "No lock to release",
+                        "acquisition failed for key: key", "Memcached lock release failed for key: key", "Quiet Memcached lock release failed for key: key")) {
                     assertTrue(logs.messages().stream().anyMatch(message -> message.contains(expected)), expected);
                 }
             } else {

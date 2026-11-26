@@ -285,6 +285,98 @@ class AbstractJedisCacheClientTest {
         assertEquals(1, iteratorCalls.get(), "the caller's collection must be consumed exactly once");
     }
 
+    @Test
+    void getBulkValidatesSubclassGetKeyBytesUpFrontAndEncodesDistinctKeysOnce() {
+        final AtomicInteger encodeCalls = new AtomicInteger();
+        final AbstractJedisCacheClient<String> customClient = new AbstractJedisCacheClient<>("unit.test:6379") {
+            @Override
+            protected byte[] getKeyBytes(final String key) {
+                encodeCalls.incrementAndGet();
+                if ("forbidden".equals(key)) {
+                    throw new IllegalArgumentException("forbidden key");
+                }
+                return super.getKeyBytes(key);
+            }
+
+            @Override
+            protected UnifiedJedis clientFor(final byte[] keyBytes) {
+                return mockJedis;
+            }
+
+            @Override
+            protected void closeClients() {
+                mockJedis.close();
+            }
+
+            @Override
+            public void flushAll() {
+                assertNotShutdown();
+                mockJedis.flushAll();
+            }
+        };
+
+        try {
+            assertThrows(IllegalArgumentException.class, () -> customClient.getBulk("first", "forbidden"));
+            verify(mockJedis, never()).get(any(byte[].class));
+
+            encodeCalls.set(0);
+            when(mockJedis.get(utf8("a"))).thenReturn(KRYO.encode("va"));
+            when(mockJedis.get(utf8("b"))).thenReturn(KRYO.encode("vb"));
+
+            assertEquals(Map.of("a", "va", "b", "vb"), customClient.getBulk("a", "b", "a", "b"));
+            assertEquals(2, encodeCalls.get(), "each distinct key must be encoded exactly once");
+        } finally {
+            customClient.disconnect();
+        }
+    }
+
+    /**
+     * Regression: the bulk snapshot retained getKeyBytes results, so an override that reuses one
+     * buffer (safe while each result was consumed immediately) made every snapshot entry alias the
+     * last key's bytes: single gets returned a and b, but getBulk("a", "b") returned {a=b, b=b}.
+     */
+    @Test
+    void getBulkIsCorrectWithAGetKeyBytesOverrideThatReusesItsBuffer() {
+        final byte[] sharedBuffer = new byte[1];
+        final AbstractJedisCacheClient<String> reusingClient = new AbstractJedisCacheClient<>("unit.test:6379") {
+            @Override
+            protected byte[] getKeyBytes(final String key) {
+                final byte[] encoded = super.getKeyBytes(key);
+                assertEquals(1, encoded.length, "this fixture only encodes one-byte keys");
+                sharedBuffer[0] = encoded[0];
+                return sharedBuffer;
+            }
+
+            @Override
+            protected UnifiedJedis clientFor(final byte[] keyBytes) {
+                return mockJedis;
+            }
+
+            @Override
+            protected void closeClients() {
+                mockJedis.close();
+            }
+
+            @Override
+            public void flushAll() {
+                assertNotShutdown();
+                mockJedis.flushAll();
+            }
+        };
+
+        try {
+            when(mockJedis.get(utf8("a"))).thenReturn(KRYO.encode("va"));
+            when(mockJedis.get(utf8("b"))).thenReturn(KRYO.encode("vb"));
+
+            assertEquals("va", reusingClient.get("a"));
+            assertEquals("vb", reusingClient.get("b"));
+            assertEquals(Map.of("a", "va", "b", "vb"), reusingClient.getBulk("a", "b"));
+            assertEquals(Map.of("a", "va", "b", "vb"), reusingClient.getBulk(List.of("a", "b", "a")));
+        } finally {
+            reusingClient.disconnect();
+        }
+    }
+
     /**
      * A bulk result is keyed by the requested key, so duplicate requests must not trigger repeated
      * network reads (which could observe different values or expiry states for the same map entry).

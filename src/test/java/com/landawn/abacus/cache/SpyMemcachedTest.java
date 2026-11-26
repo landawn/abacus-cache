@@ -1028,6 +1028,54 @@ class SpyMemcachedTest {
     }
 
     @Test
+    @SuppressWarnings("unchecked")
+    void mutateWithAsciiSeedRejectsFollowUpStepsAfterConcurrentDisconnect() throws Exception {
+        // Case 1: disconnect occurs during the initial asyncIncr -> add() must not be dispatched.
+        final MemcachedClient delegate1 = mock(MemcachedClient.class);
+        final SpyMemcached<Object> cache1 = clientWithDelegate(delegate1);
+        final net.spy.memcached.internal.OperationFuture<Long> missing = mock(net.spy.memcached.internal.OperationFuture.class);
+        when(missing.get(25L, TimeUnit.MILLISECONDS)).thenAnswer(invocation -> {
+            cache1.disconnect();
+            return -1L;
+        });
+        when(delegate1.asyncIncr("counter", 1L)).thenReturn(missing);
+
+        assertThrows(IllegalStateException.class, () -> cache1.incr("counter", 1L, 10L));
+        verify(delegate1, never()).add(anyString(), anyInt(), any(), any());
+
+        // Case 2: disconnect occurs during add() (which lost a race and returned false) -> retry asyncDecr must not be dispatched.
+        final MemcachedClient delegate2 = mock(MemcachedClient.class);
+        final SpyMemcached<Object> cache2 = clientWithDelegate(delegate2);
+        final net.spy.memcached.internal.OperationFuture<Long> firstDecr = mock(net.spy.memcached.internal.OperationFuture.class);
+        final net.spy.memcached.internal.OperationFuture<Boolean> lostAdd = mock(net.spy.memcached.internal.OperationFuture.class);
+        when(firstDecr.get(25L, TimeUnit.MILLISECONDS)).thenReturn(-1L);
+        when(lostAdd.get(25L, TimeUnit.MILLISECONDS)).thenAnswer(invocation -> {
+            cache2.disconnect();
+            return false;
+        });
+        when(delegate2.asyncDecr("counter", 2L)).thenReturn(firstDecr);
+        when(delegate2.add(anyString(), anyInt(), any(), any())).thenReturn(lostAdd);
+
+        assertThrows(IllegalStateException.class, () -> cache2.decr("counter", 2L, 10L));
+        verify(delegate2, times(1)).asyncDecr("counter", 2L);
+    }
+
+    @Test
+    void checkKeySinglePassPreservesValidationPrecedence() {
+        // Unpaired surrogate takes precedence over >250 bytes and invalid chars.
+        final IllegalArgumentException surrogate = assertThrows(IllegalArgumentException.class, () -> SpyMemcached.checkKey(" ".repeat(300) + (char) 0xD800));
+        assertTrue(surrogate.getMessage().contains("surrogate"), surrogate.getMessage());
+
+        // >250 UTF-8 bytes takes precedence over invalid whitespace.
+        final IllegalArgumentException tooLong = assertThrows(IllegalArgumentException.class, () -> SpyMemcached.checkKey("\u00e9".repeat(126) + " "));
+        assertTrue(tooLong.getMessage().contains("too long"), tooLong.getMessage());
+
+        // Valid 4-byte supplementary characters within 250 UTF-8 bytes (62 * 4 = 248 bytes) pass; 63 * 4 = 252 bytes fail.
+        SpyMemcached.checkKey("\uD83D\uDE00".repeat(62));
+        assertThrows(IllegalArgumentException.class, () -> SpyMemcached.checkKey("\uD83D\uDE00".repeat(63)));
+    }
+
+    @Test
     void memcachedKeyValidationPrecedesLaterArgumentsAndDispatch() throws Exception {
         final MemcachedClient delegate = mock(MemcachedClient.class);
         final SpyMemcached<Object> cache = clientWithDelegate(delegate);

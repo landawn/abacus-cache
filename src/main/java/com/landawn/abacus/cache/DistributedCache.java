@@ -105,10 +105,11 @@ public class DistributedCache<K, V> extends AbstractCache<K, V> {
 
     private final String keyPrefix;
 
-    // Precomputed once: keyPrefix is normalized to Strings.EMPTY in the constructor,
-    // so the empty-vs-prefixed branch in generateKey() is fixed for the instance's
-    // lifetime and need not be re-evaluated on every cache operation.
+    // Precomputed once: keyPrefix is normalized to Strings.EMPTY in the constructor, so the
+    // empty-vs-prefixed branch in key generation is fixed for the instance's lifetime.
     private final boolean hasKeyPrefix;
+
+    private final String emptyCacheKey;
 
     private final int maxFailuresBeforeCircuitOpen;
 
@@ -283,7 +284,9 @@ public class DistributedCache<K, V> extends AbstractCache<K, V> {
         N.checkArgNotNegative(retryDelay, cs.retryDelay);
 
         this.keyPrefix = normalizedKeyPrefix;
-        this.hasKeyPrefix = Strings.isNotEmpty(this.keyPrefix);
+        final boolean hasPrefix = Strings.isNotEmpty(this.keyPrefix);
+        this.hasKeyPrefix = hasPrefix;
+        this.emptyCacheKey = hasPrefix ? (this.keyPrefix + EMPTY_KEY_MARKER) : EMPTY_KEY_MARKER;
         this.client = client;
         this.maxFailuresBeforeCircuitOpen = maxFailuresBeforeCircuitOpen;
         this.retryDelay = retryDelay;
@@ -304,8 +307,8 @@ public class DistributedCache<K, V> extends AbstractCache<K, V> {
      * The circuit breaker has two effective states (there is no canonical "half-open" single-probe gate):
      * <ul>
      * <li><b>Closed (Normal):</b> Operations proceed normally. Each failure increments the counter
-     *     and updates the last-failure timestamp; each success resets both, except for a failure recorded
-     *     concurrently after the success (see State Transitions below).</li>
+     *     and updates the last-failure timestamp; each success resets both, except for failures recorded
+     *     while that successful read was in flight (see State Transitions below).</li>
      * <li><b>Open (Failing Fast):</b> When at least one failure has been recorded, the recorded failure count is at least
      *     {@code maxFailuresBeforeCircuitOpen}, AND the time since the last failure is less than {@code retryDelay}
      *     milliseconds (so a {@code retryDelay} of {@code 0} never fails fast), this method returns
@@ -317,9 +320,11 @@ public class DistributedCache<K, V> extends AbstractCache<K, V> {
      * <p><b>State Transitions:</b>
      * <ul>
      * <li>Successful operation: Atomically resets the failure count to 0 and clears the recorded-failure marker
-     *     (closes circuit), unless concurrent reads recorded failures after this read's successful response.
-     *     The most recent of those failures is fresher availability information: it is kept, with its timestamp,
-     *     as a run of one consecutive failure, while the failures counted before the success are discarded</li>
+     *     (closes circuit), unless concurrent reads recorded failures after this read's request started. Such a
+     *     failure may be newer than the response, so it is never erased: if the circuit was closed when the
+     *     request started, the success leaves every failure recorded meanwhile untouched; otherwise the most
+     *     recent such failure is kept, with its timestamp, as a run of one consecutive failure, while the
+     *     failures counted before the request are discarded</li>
      * <li>Failed operation: Atomically increments the failure count (capped at the threshold) and records the failure
      *     time using a monotonic clock ({@code System.nanoTime()}), so wall-clock adjustments cannot affect the window</li>
      * <li>Local key conversion/validation runs before the circuit check, so an invalid application key
@@ -413,31 +418,41 @@ public class DistributedCache<K, V> extends AbstractCache<K, V> {
         // short-circuit to null before generateKey(key) is reached.
         N.checkArgNotNull(key, cs.key);
 
-        // Generate the key before consulting the breaker. Key conversion is deterministic local work;
-        // allowing an open circuit to bypass it would make an invalid non-null key sometimes throw and
-        // sometimes masquerade as a miss solely according to unrelated backend health.
-        final String cacheKey = generateKey(key);
+        // Validate the key before consulting the breaker so an open circuit never hides a
+        // deterministic local key-conversion failure. For the unsubclassed DistributedCache,
+        // defer Base64/prefix encoding until the circuit allows a backend attempt so fail-fast
+        // outage reads avoid per-call byte[]/String allocations.
+        final boolean defaultKeyGeneration = getClass() == DistributedCache.class;
+        final String validatedKeyStr = defaultKeyGeneration ? toValidatedKeyString(key) : null;
+        final String precomputedCacheKey = defaultKeyGeneration ? null : generateKey(key);
 
         // Read count + timestamp as one coherent snapshot. Elapsed time is measured with
         // System.nanoTime(), so wall-clock corrections cannot extend the fail-fast window.
+        // Skip the clock read when retryDelay == 0 so fail-fast is strictly disabled.
         final CircuitBreakerState breakerSnapshot = circuitBreaker.get();
 
-        if ((breakerSnapshot.failedCount >= maxFailuresBeforeCircuitOpen) && breakerSnapshot.hasFailure
+        if (retryDelayNanos > 0 && breakerSnapshot.hasFailure && breakerSnapshot.failedCount >= maxFailuresBeforeCircuitOpen
                 && ((System.nanoTime() - breakerSnapshot.lastFailedTime) < retryDelayNanos)) {
             return null;
         }
 
-        V result = null;
-        // TRUE = success, FALSE = availability failure, null = an outcome that must neither reset
-        // nor advance the breaker: a client-side validation error (rethrown) or a failure caused by
-        // the caller's own interrupt (reported as a miss).
-        Boolean isOK = null;
-        long successNanos = 0L;
+        // Bug fix: order this read against concurrent failures by when the REQUEST started. Sampling
+        // the clock after the response let a reader preempted between its response and the state
+        // read look newer than a failure another reader recorded meanwhile, and reset a circuit that
+        // failure had just opened. A breaker closed before this request means every failure seen
+        // afterwards arrived during the request: leave those alone. Otherwise apply stateAfterSuccess
+        // against the request start: if every recorded failure is older, the circuit closes; if any is
+        // newer, the state cannot tell how many are, so it keeps only the newest one as a run of one
+        // (a deliberate lower bound - see that method for why erasing or keeping all would be worse).
+        // The steady state (closed before and after) reads no clock.
+        final boolean breakerClosedBeforeRequest = !breakerSnapshot.hasFailure;
+        final long requestStartNanos = breakerClosedBeforeRequest ? 0L : System.nanoTime();
+
+        final String cacheKey = defaultKeyGeneration ? encodeValidatedKey(validatedKeyStr) : precomputedCacheKey;
+        final V result;
 
         try {
             result = client.get(cacheKey);
-            successNanos = System.nanoTime();
-            isOK = Boolean.TRUE;
         } catch (final IllegalArgumentException e) {
             // A deterministic client-side validation error (e.g. the generated key exceeding
             // memcached's 250-character limit after prefixing and Base64 expansion) indicates a
@@ -451,7 +466,7 @@ public class DistributedCache<K, V> extends AbstractCache<K, V> {
                 // SpyMemcached, for example, refuses every operation from a thread whose interrupt
                 // status is set before contacting the server. Counting it would let a single thread
                 // that keeps its interrupt flag set open the circuit for ALL threads. Report a miss
-                // without touching the breaker (isOK stays null) and leave the interrupt status set.
+                // without touching the breaker and leave the interrupt status set.
                 // The flag alone is not evidence: a genuine backend failure on an interrupted thread
                 // (e.g. a Redis connection error) carries no interrupt cause and is still counted.
                 if (logger.isDebugEnabled()) {
@@ -469,52 +484,54 @@ public class DistributedCache<K, V> extends AbstractCache<K, V> {
                 return null;
             }
 
-            isOK = Boolean.FALSE;
-
-            // Swallowed by design: the circuit breaker (updated in the finally block) handles
-            // recovery, so callers see a cache miss rather than an exception. Logged at debug
-            // to aid diagnosis without flooding logs while the circuit is open.
+            // Swallowed by design: the circuit breaker handles recovery, so callers see a cache
+            // miss rather than an exception. Logged at debug to aid diagnosis without flooding
+            // logs while the circuit is open.
             if (logger.isDebugEnabled()) {
                 // Report the current count rather than guessing the post-increment value: the
-                // increment happens in the finally block below and is capped at maxFailuresBeforeCircuitOpen,
-                // so "current + 1" would over-report once the breaker threshold has been reached.
+                // increment happens below and is capped at maxFailuresBeforeCircuitOpen, so
+                // "current + 1" would over-report once the breaker threshold has been reached.
                 logger.debug("Distributed cache read failed (treated as cache miss); consecutive failure count is ~" + circuitBreaker.get().failedCount, e);
             }
-        } finally {
-            if (isOK == null) {
-                // Validation error or caller interrupt: leave the breaker state untouched.
-            } else if (isOK) {
-                // Steady-state fast path: skip the atomic write when the circuit is already closed.
-                if (circuitBreaker.get() != CLOSED_CIRCUIT) {
-                    // Clears only failures recorded before this response (see stateAfterSuccess).
-                    final long successTime = successNanos;
-                    circuitBreaker.getAndUpdate(current -> stateAfterSuccess(current, successTime));
-                }
-            } else {
-                // Publish the new timestamp and capped count in one CAS update. Besides preventing
-                // a torn state, this keeps the counter from overflowing after prolonged outages.
-                // Sample the clock inside the update function so a delayed failure cannot overwrite
-                // a newer failure's timestamp with an older one and prematurely end the retry delay.
-                // A CAS retry after another update also samples the clock again.
-                final CircuitBreakerState previousState = circuitBreaker.getAndUpdate(current -> new CircuitBreakerState(
-                        current.failedCount < maxFailuresBeforeCircuitOpen ? current.failedCount + 1 : current.failedCount, System.nanoTime(), true));
 
-                // Surface the closed->open transition once at WARN: while the circuit is open
-                // every read returns null with only debug-level logging, so without this the
-                // cache can be silently disabled in production.
-                final boolean circuitJustOpened = maxFailuresBeforeCircuitOpen == 0 ? !previousState.hasFailure
-                        : previousState.failedCount == maxFailuresBeforeCircuitOpen - 1;
+            recordReadFailure();
+            return null;
+        }
 
-                if (circuitJustOpened && logger.isWarnEnabled()) {
-                    final int effectiveFailureThreshold = Math.max(1, maxFailuresBeforeCircuitOpen);
-                    logger.warn("Distributed cache circuit breaker opened after " + effectiveFailureThreshold + " consecutive read failure"
-                            + (effectiveFailureThreshold == 1 ? "" : "s") + "; reads will fail fast (returning null) until " + retryDelay
-                            + " ms have elapsed since the most recent failure");
-                }
-            }
+        // Steady-state fast path: skip the atomic write when the circuit is still closed. Failures
+        // recorded while a request that started on a closed circuit was in flight are left alone.
+        if (!breakerClosedBeforeRequest && circuitBreaker.get() != CLOSED_CIRCUIT) {
+            // Closes the circuit if every failure predates this request; otherwise keeps the newest
+            // failure as a run of one (a lower bound; see stateAfterSuccess).
+            circuitBreaker.getAndUpdate(current -> stateAfterSuccess(current, requestStartNanos));
         }
 
         return result;
+    }
+
+    private void recordReadFailure() {
+        // Publish the new timestamp and capped count in one CAS update. Besides preventing
+        // a torn state, this keeps the counter from overflowing after prolonged outages.
+        // Sample the clock inside the update function so a delayed failure cannot overwrite
+        // a newer failure's timestamp with an older one and prematurely end the retry delay.
+        // A CAS retry after another update also samples the clock again.
+        final CircuitBreakerState previousState = circuitBreaker.getAndUpdate(current -> new CircuitBreakerState(
+                current.failedCount < maxFailuresBeforeCircuitOpen ? current.failedCount + 1 : current.failedCount, System.nanoTime(), true));
+
+        // Surface the closed->open transition once at WARN: while the circuit is open
+        // every read returns null with only debug-level logging, so without this the
+        // cache can be silently disabled in production.
+        final boolean circuitJustOpened = maxFailuresBeforeCircuitOpen == 0 ? !previousState.hasFailure
+                : previousState.failedCount == maxFailuresBeforeCircuitOpen - 1;
+
+        if (circuitJustOpened && logger.isWarnEnabled()) {
+            final int effectiveFailureThreshold = Math.max(1, maxFailuresBeforeCircuitOpen);
+            final String suffix = retryDelayNanos > 0
+                    ? "; reads will fail fast (returning null) until " + retryDelay + " ms have elapsed since the most recent failure"
+                    : "; fail-fast is disabled (retryDelay is 0 ms), so subsequent reads will continue attempting the backend";
+            logger.warn("Distributed cache circuit breaker opened after " + effectiveFailureThreshold + " consecutive read failure"
+                    + (effectiveFailureThreshold == 1 ? "" : "s") + suffix);
+        }
     }
 
     /**
@@ -603,7 +620,7 @@ public class DistributedCache<K, V> extends AbstractCache<K, V> {
      */
     @Override
     public boolean put(final K key, final V value, final long liveTime, final long maxIdleTime)
-            throws IllegalStateException, IllegalArgumentException, RuntimeException, StackOverflowError {
+            throws IllegalStateException, IllegalArgumentException, UnsupportedOperationException, RuntimeException, StackOverflowError {
         assertNotClosed();
 
         N.checkArgNotNull(key, cs.key);
@@ -674,7 +691,7 @@ public class DistributedCache<K, V> extends AbstractCache<K, V> {
      * @see DistributedCacheClient#remove(String)
      */
     @Override
-    public void remove(final K key) throws IllegalStateException, IllegalArgumentException, RuntimeException {
+    public void remove(final K key) throws IllegalStateException, IllegalArgumentException, UnsupportedOperationException, RuntimeException {
         assertNotClosed();
 
         N.checkArgNotNull(key, cs.key);
@@ -960,12 +977,13 @@ public class DistributedCache<K, V> extends AbstractCache<K, V> {
      * cache.getOrNull("key");     // throws IllegalStateException (cache is closed)
      * }</pre>
      *
+     * @throws Error if the underlying client's {@link DistributedCacheClient#disconnect()} throws an {@link Error}
      * @see DistributedCacheClient#disconnect()
      * @see #isClosed()
      * @see #assertNotClosed()
      */
     @Override
-    public synchronized void close() {
+    public synchronized void close() throws Error {
         // Read the private lifecycle state directly. Calling the overridable isClosed() method here
         // lets a subclass accidentally defeat idempotence by returning a synthetic value.
         if (isClosed) {
@@ -1144,6 +1162,10 @@ public class DistributedCache<K, V> extends AbstractCache<K, V> {
      * @see N#stringOf(Object)
      */
     protected String generateKey(final K key) throws IllegalArgumentException, RuntimeException {
+        return encodeValidatedKey(toValidatedKeyString(key));
+    }
+
+    private String toValidatedKeyString(final K key) {
         N.checkArgNotNull(key, cs.key);
 
         // Fast path for String keys: skip N.stringOf (which may do reflection/formatting
@@ -1154,11 +1176,19 @@ public class DistributedCache<K, V> extends AbstractCache<K, V> {
         }
 
         AbstractDistributedCacheClient.checkUtf8Key(keyStr);
+        return keyStr;
+    }
 
+    private String encodeValidatedKey(final String keyStr) {
+        if (keyStr.isEmpty()) {
+            return emptyCacheKey;
+        }
+
+        // The JDK encoder (and String.getBytes(UTF_8)) are intrinsified; a hand-written table loop
+        // measured several times slower for typical and long keys.
         final String base64Key = Strings.base64Encode(keyStr.getBytes(Charsets.UTF_8));
-        final String encodedKey = base64Key.isEmpty() ? EMPTY_KEY_MARKER : base64Key;
 
-        return hasKeyPrefix ? (keyPrefix + encodedKey) : encodedKey;
+        return hasKeyPrefix ? (keyPrefix + base64Key) : base64Key;
     }
 
     /**
@@ -1176,7 +1206,7 @@ public class DistributedCache<K, V> extends AbstractCache<K, V> {
      * This method is thread-safe and reads the volatile {@code isClosed} field to ensure
      * visibility of close operations across threads.
      *
-     * @throws IllegalStateException if the cache has been closed (i.e., {@link #isClosed()} returns true)
+     * @throws IllegalStateException if the cache has been closed (i.e., {@link #close()} has been called)
      * @see #isClosed()
      * @see #close()
      */
@@ -1187,25 +1217,33 @@ public class DistributedCache<K, V> extends AbstractCache<K, V> {
     }
 
     /**
-     * Returns the breaker state that a successful read, whose response arrived at {@code successNanos},
-     * publishes over {@code current}.
+     * Returns the breaker state that a successful read, whose request started at {@code requestStartNanos},
+     * publishes over {@code current}. Only reads that started on an already-failing circuit call this;
+     * a read that started on a closed circuit leaves every failure recorded during it untouched.
      *
-     * <p>Failures recorded before the response are superseded by it, so the circuit closes. A plain
-     * reset would also erase a failure that a concurrent read recorded after the response (success at
-     * t1, failure at t2 &gt; t1, reset at t3 &gt; t2), restarting the count with stale availability
-     * information. Keeping {@code current} unchanged would be wrong the other way: the failures counted
-     * before t1 belong to a run that this success interrupted, and keeping them could open the circuit
-     * on a single failure after the success. The state cannot tell how many counted failures postdate
-     * the response, so it keeps the one that certainly does, with its timestamp. That is a lower
-     * bound, but the window between the response and this update is only a few instructions wide.
+     * <p>Failures recorded before the request started are superseded by its success, so the circuit
+     * closes. Failures recorded after the request started may postdate the response, and erasing them
+     * would restart the count with stale availability information. Keeping {@code current} unchanged
+     * would be wrong the other way: the failures counted before the request belong to a run that this
+     * success interrupted, and keeping them could open the circuit on a single later failure. The state
+     * cannot tell how many counted failures are newer than the request, so it keeps the one that
+     * certainly is, with its timestamp. That is a lower bound: with a threshold above one, several
+     * failures recorded while the request was in flight collapse to one, so reads may reach the
+     * backend again before {@code retryDelay} elapses. That is accepted deliberately. The upper bound
+     * (leave the state untouched whenever any failure is newer than the request) would, under
+     * concurrent traffic against an intermittently failing backend, stop almost every success from
+     * resetting the count and open the circuit on a mostly healthy backend. Comparing against the
+     * request start rather than a timestamp sampled after the response guarantees that a failure
+     * newer than the request is never erased entirely: a reader preempted after its response can no
+     * longer appear newer than a failure recorded meanwhile.
      */
-    private static CircuitBreakerState stateAfterSuccess(final CircuitBreakerState current, final long successNanos) {
+    private static CircuitBreakerState stateAfterSuccess(final CircuitBreakerState current, final long requestStartNanos) {
         if (!current.hasFailure) {
             return current;
         }
 
         // Subtract rather than compare directly: System.nanoTime() values may wrap around.
-        if (current.lastFailedTime - successNanos < 0) {
+        if (current.lastFailedTime - requestStartNanos < 0) {
             return CLOSED_CIRCUIT;
         }
 

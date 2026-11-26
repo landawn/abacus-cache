@@ -56,10 +56,13 @@ package com.landawn.abacus.cache;
  *     implementations need not null-check arguments; behavior on a {@code null} key or value is left
  *     to the implementation.</li>
  * <li>No callbacks into the cache - the owning cache calls these methods while holding its own
- *     internal locks (the key's map-bin lock around {@code put} and {@code remove}, the entry's
- *     monitor around {@code get}, and an exclusive lifecycle lock while the cache closes), so an
- *     implementation must not call back into that cache. A slow {@code put} or {@code remove} also
- *     delays concurrent writes to other keys that share the same internal map bin.</li>
+ *     internal locks (the cache's lifecycle read lock around {@code get}, {@code put}, and
+ *     {@code remove}, the key's map-bin lock and affected entry's monitor around {@code put} and
+ *     {@code remove}, the entry's monitor around {@code get}, and the exclusive lifecycle write
+ *     lock while the cache closes), so an implementation must not call back into that cache (in
+ *     particular, calling {@code cache.close()} synchronously fails with
+ *     {@link IllegalStateException}). A slow {@code put} or {@code remove} also delays concurrent
+ *     reads on the same key and concurrent writes to other keys that share the same internal map bin.</li>
  * </ul>
  *
  * <p><b>Usage Examples:</b>
@@ -156,7 +159,6 @@ package com.landawn.abacus.cache;
  * @param <K> the type of keys used to identify and retrieve stored values
  * @see OffHeapCache
  * @see ForeignMemoryOffHeapCache
- * @see AbstractOffHeapCache
  */
 public interface OffHeapStore<K> extends AutoCloseable {
 

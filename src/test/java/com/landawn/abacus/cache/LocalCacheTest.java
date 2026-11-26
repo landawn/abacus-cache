@@ -499,10 +499,51 @@ class LocalCacheTest {
     }
 
     /**
-     * Every data operation documents {@code @throws IllegalStateException} after close. Key-based
-     * operations check the state in LocalCache itself; keySet/size/clear/stats rely on the backing
-     * pool, so pin both paths here against dependency changes.
+     * stats() passes a valid pool snapshot through unchanged. Drifted memory accounting never reaches
+     * it from a real pool, because PoolStats itself rejects it (the second half of this test pins that
+     * assumption); the defensive -1 mapping in stats() is covered by
+     * statsNegativePoolMemoryAccountingClampedInsteadOfThrowing.
      */
+    @Test
+    @SuppressWarnings("unchecked")
+    void statsPassesThroughPoolSnapshotBecausePoolStatsRejectsDriftedMemoryAccounting() {
+        final KeyedObjectPool<String, PoolableAdapter<String>> pool = mock(KeyedObjectPool.class);
+        when(pool.stats()).thenReturn(new PoolStats(100, 1, 2L, 3L, 2L, 1L, 0L, 1024L, 512L));
+
+        final LocalCache<String, String> cache = new LocalCache<>(60_000L, 30_000L, pool);
+        try {
+            assertEquals(new CacheStats(100, 1, 2L, 3L, 2L, 1L, 0L, 1024L, 512L), cache.stats());
+        } finally {
+            cache.close();
+        }
+
+        for (final long drifted : new long[] { -2L, -5L }) {
+            assertThrows(IllegalArgumentException.class, () -> new PoolStats(100, 1, 2L, 3L, 2L, 1L, 0L, 1024L, drifted), "dataSize=" + drifted);
+        }
+
+        assertThrows(IllegalArgumentException.class, () -> new PoolStats(100, 1, 2L, 3L, 2L, 1L, 0L, 1024L, -1L),
+                "a memory limit implies tracking, so -1 must be rejected");
+    }
+
+    @Test
+    @SuppressWarnings("unchecked")
+    void allDataOperationsAfterCloseThrowEvenWithPermissiveCustomPool() {
+        final KeyedObjectPool<String, PoolableAdapter<String>> pool = mock(KeyedObjectPool.class);
+        final LocalCache<String, String> cache = new LocalCache<>(60_000L, 30_000L, pool);
+        cache.close();
+        when(pool.isClosed()).thenReturn(true);
+
+        assertThrows(IllegalStateException.class, cache::keySet);
+        assertThrows(IllegalStateException.class, cache::size);
+        assertThrows(IllegalStateException.class, cache::clear);
+        assertThrows(IllegalStateException.class, cache::stats);
+        org.mockito.Mockito.verify(pool, org.mockito.Mockito.never()).keySet();
+        org.mockito.Mockito.verify(pool, org.mockito.Mockito.never()).size();
+        org.mockito.Mockito.verify(pool, org.mockito.Mockito.never()).clear();
+        org.mockito.Mockito.verify(pool, org.mockito.Mockito.never()).stats();
+    }
+
+    /** Every data operation documents and enforces {@code @throws IllegalStateException} after close. */
     @Test
     void operationsAfterCloseThrowIllegalStateException() {
         final LocalCache<String, String> cache = new LocalCache<>(100, 0);

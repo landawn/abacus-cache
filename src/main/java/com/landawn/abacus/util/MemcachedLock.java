@@ -342,7 +342,8 @@ public class MemcachedLock<K, V> implements AutoCloseable {
             throw e;
         } catch (final Exception e) {
             if (logger.isWarnEnabled()) {
-                logger.warn("Memcached lock acquisition failed (liveTime=" + liveTime + " ms); acquisition state may be indeterminate", e);
+                logger.warn("Memcached lock acquisition failed for key: " + key + " (liveTime=" + liveTime
+                        + " ms); if dispatched to Memcached, acquisition state may be indeterminate", e);
             }
 
             throw new RuntimeException("Failed to acquire lock for key: " + key, e);
@@ -400,7 +401,9 @@ public class MemcachedLock<K, V> implements AutoCloseable {
      *
      * @param target the target resource whose lock status is to be checked (must not be null)
      * @return {@code true} if the lock is currently held, {@code false} otherwise
-     * @throws IllegalStateException if this lock client has been closed or is being closed
+     * @throws IllegalStateException if this lock client has been closed or is being closed, or if the
+     *         underlying {@link SpyMemcached} client refuses the read because its operation queue is
+     *         full or the calling thread is already interrupted on entry
      * @throws IllegalArgumentException if {@code target} is {@code null}, or if the key derived from
      *         {@code target} (via {@code toKey}) is {@code null}, contains an unpaired UTF-16 surrogate, or
      *         is rejected by the memcached client (empty, longer than 250 bytes, or containing a space,
@@ -480,7 +483,9 @@ public class MemcachedLock<K, V> implements AutoCloseable {
      * @param target the target resource whose associated lock value is to be retrieved (must not be null)
      * @return the value associated with the lock, or {@code null} if the target is not locked
      *         or if the lock stores an empty byte array
-     * @throws IllegalStateException if this lock client has been closed or is being closed
+     * @throws IllegalStateException if this lock client has been closed or is being closed, or if the
+     *         underlying {@link SpyMemcached} client refuses the read because its operation queue is
+     *         full or the calling thread is already interrupted on entry
      * @throws IllegalArgumentException if {@code target} is {@code null}, or if the key derived from
      *         {@code target} (via {@code toKey}) is {@code null}, contains an unpaired UTF-16 surrogate, or
      *         is rejected by the memcached client (empty, longer than 250 bytes, or containing a space,
@@ -590,7 +595,7 @@ public class MemcachedLock<K, V> implements AutoCloseable {
             throw e;
         } catch (final Exception e) {
             if (logger.isWarnEnabled()) {
-                logger.warn("Memcached lock release failed; the lock may remain held until its lease expires", e);
+                logger.warn("Memcached lock release failed for key: " + key + "; the lock may remain held until its lease expires", e);
             }
 
             throw new RuntimeException("Failed to release lock for key: " + key, e);
@@ -676,7 +681,8 @@ public class MemcachedLock<K, V> implements AutoCloseable {
             throw e;
         } catch (final Exception e) {
             if (logger.isWarnEnabled()) {
-                logger.warn("Quiet Memcached lock release failed; returning false and the lock may remain held until its lease expires", e);
+                logger.warn("Quiet Memcached lock release failed for key: " + key + "; returning false and the lock may remain held until its lease expires",
+                        e);
             }
 
             return false;

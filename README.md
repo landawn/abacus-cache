@@ -389,8 +389,8 @@ Both builders expose these fluent settings:
 | `deserializer(BiFunction)` | Built-in deserializer | Receives `byte[]` and `Type<V>`, returns a value. |
 | `offHeapStore(OffHeapStore<K>)` | `null` | Optional backing store for spillover. |
 | `statsTimeOnDisk(boolean)` | `false` | Records store read/write timing in milliseconds. |
-| `storeSelector(TriFunction)` | `null` | Selects storage per put using `(key, value, serializedSize)`. |
-| `testerForLoadingItemFromDiskToMemory(TriPredicate)` | `null` | Decides whether a disk read should attempt promotion using `(activityPrint, size, readMillis)`. |
+| `storeSelector(TriFunction)` | `null` | Selects storage per put using `(key, value, serializedSize)`. A value routed disk-only (`2`) stays on disk for its lifetime and is never promoted. |
+| `testerForLoadingItemFromDiskToMemory(TriPredicate)` | `null` | Decides whether a disk read should attempt promotion using `(activityPrint, size, readMillis)`. Not consulted for values the `storeSelector` routed disk-only. |
 
 The allocator uses 1 MiB segments and 64-byte minimum slots. Slot rounding, segments dedicated to different slot sizes, and fragmentation mean serialized data size can be below configured capacity while allocation fails. An unsuccessful memory write may schedule eviction and return `false`; the triggering write is not automatically retried. Check admission results. `maxBlockSizeInBytes` is not a maximum value size.
 
@@ -437,9 +437,9 @@ Implement [OffHeapStore<K>](src/main/java/com/landawn/abacus/cache/OffHeapStore.
 
 Stores must support concurrent access and exact byte round trips. Compression/encryption must be reversed before returning bytes. A stored-length mismatch fails the read. Give each cache its own store or isolated namespace; direct writes under a cache-owned key can invalidate its metadata.
 
-`storeSelector` returns `0` for memory first with spillover, `1` for memory only, or `2` for disk only. Disk-only puts without a store return `false`. Other results, including `null`, throw `IllegalArgumentException`. Default routing spills incoming values when they cannot be placed in memory; it does not automatically move every evicted memory entry to disk.
+`storeSelector` returns `0` for memory first with spillover, `1` for memory only, or `2` for disk only. A disk-only decision is recorded with the entry when it is put: that value stays on disk for its lifetime and is never promoted into memory (the selector is not called again on reads). Disk-only puts without a store return `false`. Other results, including `null`, throw `IllegalArgumentException`. Default routing spills incoming values when they cannot be placed in memory; it does not automatically move every evicted memory entry to disk.
 
-Disk reads remain on disk unless a promotion predicate is supplied. Returning `true` attempts promotion if memory is available, preserving expiration and access metadata. Treat the callback's `ActivityPrint` as read-only. Promotion may be skipped when space is unavailable.
+Disk reads remain on disk unless a promotion predicate is supplied. For a value that reached disk through default routing (`0` spillover), returning `true` attempts promotion if memory is available, preserving expiration and access metadata; values routed disk-only (`2`) are never offered to the predicate. Treat the callback's `ActivityPrint` as read-only. Promotion may be skipped when space is unavailable.
 
 **A persistent store does not make the cache restart-persistent.** The key index, value types, and expiration state live in JVM memory. Store bytes alone cannot restore entries, and normal cache shutdown removes tracked entries before closing the store. See [OffHeapCacheRocksDbIT](src/test/java/com/landawn/abacus/cache/OffHeapCacheRocksDbIT.java) for a test adapter and round-trip examples.
 
