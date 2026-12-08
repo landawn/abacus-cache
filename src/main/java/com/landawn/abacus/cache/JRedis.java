@@ -70,7 +70,8 @@ import redis.clients.jedis.UnifiedJedis;
  * {@link RedisClient}, which maintains its own internal connection pool and transparently borrows and
  * returns a connection for each command, so the client may be freely shared across threads. If Jedis
  * consumes the calling thread's interrupt status during a pool wait, this client restores the interrupt
- * flag before propagating the exception.
+ * flag before propagating the exception, and {@link #disconnect()} keeps a status that was set when it
+ * was called although closing the shard pools can clear it.
  * Instances are intended to be long-lived and application-scoped; optionally call
  * {@link #disconnect()} once during application shutdown rather than around each cache use.
  *
@@ -152,9 +153,9 @@ public class JRedis<T> extends AbstractJedisCacheClient<T> {
      * @throws IllegalArgumentException if {@code serverUrl} is {@code null}, empty, blank, or contains no valid server addresses
      * @throws IllegalStateException if the optional Kryo dependency is not on the classpath or cannot be initialized (checked
      *         before any shard client is built)
-     * @throws RuntimeException if a shard's client pool cannot be constructed. Note that an
-     *         unresolvable hostname does NOT fail construction: the failure surfaces on the first
-     *         operation routed to that shard.
+     * @throws RuntimeException if a shard's client pool cannot be constructed (the shard clients
+     *         already built are closed first). Note that an unresolvable hostname does NOT fail
+     *         construction: the failure surfaces on the first operation routed to that shard.
      * @see #JRedis(String, long)
      */
     public JRedis(final String serverUrl) throws IllegalArgumentException, RuntimeException {
@@ -197,9 +198,9 @@ public class JRedis<T> extends AbstractJedisCacheClient<T> {
      *         or if {@code timeout} is not positive or exceeds {@link Integer#MAX_VALUE}
      * @throws IllegalStateException if the optional Kryo dependency is not on the classpath or cannot be initialized (checked
      *         after {@code serverUrl} is found non-blank and before any shard client is built)
-     * @throws RuntimeException if a shard's client pool cannot be constructed. Note that an
-     *         unresolvable hostname does NOT fail construction: the failure surfaces on the first
-     *         operation routed to that shard.
+     * @throws RuntimeException if a shard's client pool cannot be constructed (the shard clients
+     *         already built are closed first). Note that an unresolvable hostname does NOT fail
+     *         construction: the failure surfaces on the first operation routed to that shard.
      * @see #JRedis(String)
      */
     public JRedis(final String serverUrl, final long timeout) throws IllegalArgumentException, RuntimeException {
@@ -223,9 +224,14 @@ public class JRedis<T> extends AbstractJedisCacheClient<T> {
                         .build());
             }
         } catch (final RuntimeException | Error e) {
+            // Closing a pool can clear the interrupt status (see AbstractJedisCacheClient.disconnect()),
+            // so note a status the caller set before the cleanup clears it.
+            final boolean interrupted = Thread.currentThread().isInterrupted();
+
             // If a later shard's construction fails, close the already-built ones: each owns a
-            // connection pool with a scheduled evictor task that would otherwise survive until JVM
-            // exit with no reference left to close it.
+            // connection pool (holding the construction probe's idle connection) and a scheduled
+            // evictor task that would otherwise linger until garbage collection, with no reference
+            // left to close them.
             for (final RedisClient built : shardClients) {
                 try {
                     built.close();
@@ -241,11 +247,11 @@ public class JRedis<T> extends AbstractJedisCacheClient<T> {
                 }
             }
 
-            // Bug fix: restore a consumed interrupt only after the cleanup. Closing the last pool
-            // cancels commons-pool2's shared evictor, whose EvictionTimer.cancel awaits termination and
-            // swallows an InterruptedException, so a flag restored before the cleanup could be
-            // cleared again.
-            if (e instanceof final RuntimeException re) {
+            // Re-assert the interrupt only after the cleanup, which could clear it again: the status
+            // the caller had set, or the one Jedis consumed while building the failing shard.
+            if (interrupted) {
+                Thread.currentThread().interrupt();
+            } else if (e instanceof final RuntimeException re) {
                 restoreInterruptIfConsumed(re);
             }
 
@@ -435,7 +441,8 @@ public class JRedis<T> extends AbstractJedisCacheClient<T> {
      * remaining pools permanently unclosable, because {@code disconnect()} marks the client shut down
      * even on failure. Reuse of the same {@code Error} instance by multiple clients is tolerated
      * without attempting illegal self-suppression. Invoked once by the idempotent
-     * {@link #disconnect()} template.
+     * {@link #disconnect()} template. (Jedis 8's {@code UnifiedJedis.close()} itself swallows every
+     * {@link Exception} raised while closing its pool, so normally only an {@link Error} escapes it.)
      *
      * @throws Error if closing a shard raises an error; all shards are attempted before the first
      *         error is rethrown, with later distinct errors attached as suppressed exceptions

@@ -177,23 +177,15 @@ class ForeignMemoryOffHeapCacheTest {
 
     /**
      * A capacity of {@code Integer.MAX_VALUE} MB (~2 PB) is impossible to satisfy, so construction
-     * must fail rather than return a half-built cache. (It currently fails while sizing the
-     * base-class segment table, before {@code allocate()} is reached; the arena-cleanup branch of
-     * {@code allocate()} itself is covered by
-     * {@link #allocateDirectFailureRethrowsAndLeavesLiveSegmentUsable()}.)
+     * must fail with {@link OutOfMemoryError} rather than return a half-built cache. (It fails while
+     * sizing the base-class segment table, before {@code allocate()} is reached; the arena-cleanup
+     * branch of {@code allocate()} itself is covered by
+     * {@link #allocateDirectFailureRethrowsAndLeavesLiveSegmentUsable()} and
+     * {@link #allocationFailureRetainsItsIdentityWhenArenaCleanupAlsoFails(boolean)}.)
      */
     @Test
-    void allocateFailureClosesArenaAndRethrows() {
-        assertThrows(OutOfMemoryError.class, () -> {
-            final ForeignMemoryOffHeapCache<String, byte[]> cache = new ForeignMemoryOffHeapCache<>(Integer.MAX_VALUE);
-
-            try {
-                // unreachable: allocation of ~2 PB must fail during construction.
-                cache.put("k", new byte[1]);
-            } finally {
-                cache.close();
-            }
-        });
+    void impossibleCapacityFailsConstructionWithOutOfMemoryError() {
+        assertThrows(OutOfMemoryError.class, () -> new ForeignMemoryOffHeapCache<String, byte[]>(Integer.MAX_VALUE));
     }
 
     @ParameterizedTest
@@ -243,6 +235,8 @@ class ForeignMemoryOffHeapCacheTest {
 
         assertFalse(arena.scope().isAlive());
         assertDoesNotThrow(cache::close);
+        // The documented hook contract, shared with OffHeapCache: a second deallocation is rejected.
+        assertThrows(IllegalStateException.class, cache::deallocate);
     }
 
     /**
@@ -278,6 +272,69 @@ class ForeignMemoryOffHeapCacheTest {
 
         assertThrows(IllegalStateException.class, () -> cache.copyFromMemory(base, new byte[1], 0, 1));
         assertThrows(IllegalStateException.class, () -> cache.copyToMemory(base, new byte[1], 0, 1));
+        // Bounds are checked before the arena's liveness, the precedence OffHeapCache shares.
+        assertThrows(IndexOutOfBoundsException.class, () -> cache.copyFromMemory(end, new byte[1], 0, 1));
+        assertThrows(IndexOutOfBoundsException.class, () -> cache.copyToMemory(end, new byte[1], 0, 1));
+    }
+
+    /**
+     * A construction step after the native allocation fails (here: registering the shutdown hook
+     * while the JVM is shutting down). The constructor's cleanup must close the freshly created
+     * arena (no native leak), close the store it took ownership of, and rethrow the original failure
+     * unchanged, mirroring OffHeapCache.
+     */
+    @Test
+    void constructorFailureAfterAllocateClosesTheArenaAndTheStore() {
+        // Initialize the shared scheduler before Runtime is mocked: its static initializer registers
+        // a shutdown hook through Runtime too.
+        assertNotNull(AbstractOffHeapCache.SCHEDULED_EXECUTOR);
+
+        final Runtime runtime = Mockito.mock(Runtime.class);
+        final IllegalStateException shutdownFailure = new IllegalStateException("JVM shutting down");
+        Mockito.doThrow(shutdownFailure).when(runtime).addShutdownHook(Mockito.any(Thread.class));
+
+        final AtomicBoolean storeClosed = new AtomicBoolean();
+        final OffHeapStore<String> store = new OffHeapStore<>() {
+            @Override
+            public byte[] get(final String key) {
+                return null;
+            }
+
+            @Override
+            public boolean put(final String key, final byte[] value) {
+                return false;
+            }
+
+            @Override
+            public boolean remove(final String key) {
+                return false;
+            }
+
+            @Override
+            public void close() {
+                storeClosed.set(true);
+            }
+        };
+
+        final Arena arena = Arena.ofShared();
+
+        try (MockedStatic<Runtime> runtimes = Mockito.mockStatic(Runtime.class);
+             MockedStatic<Arena> arenas = Mockito.mockStatic(Arena.class)) {
+            runtimes.when(Runtime::getRuntime).thenReturn(runtime);
+            arenas.when(Arena::ofShared).thenReturn(arena);
+
+            final IllegalStateException thrown = assertThrows(IllegalStateException.class, () -> new ForeignMemoryOffHeapCache<String, byte[]>(1,
+                    AbstractOffHeapCache.DEFAULT_MAX_BLOCK_SIZE, 0L, 60_000L, 60_000L, 0f, null, null, store, false, null, null));
+
+            assertSame(shutdownFailure, thrown);
+            assertEquals(0, thrown.getSuppressed().length);
+            assertFalse(arena.scope().isAlive(), "the arena allocated before the failure must be closed");
+            assertTrue(storeClosed.get());
+        } finally {
+            if (arena.scope().isAlive()) {
+                arena.close();
+            }
+        }
     }
 
     @Test

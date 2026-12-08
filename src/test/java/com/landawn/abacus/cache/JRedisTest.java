@@ -417,6 +417,67 @@ class JRedisTest {
         verify(shards.get(2)).close();
     }
 
+    /**
+     * Regression: closing the JVM's last commons-pool2 pool cancels the shared evictor, and
+     * {@code EvictionTimer.cancel} swallows the {@link InterruptedException} its termination wait
+     * throws on an interrupted thread, so {@code disconnect()} returned with the caller's interrupt
+     * status cleared. The close below clears the status the way that swallowed wait does.
+     */
+    @Test
+    void disconnectKeepsTheCallersInterruptStatusWhenClosingAShardClearsIt() {
+        final JRedis<Object> sharded = newShardedCache("h1:6379,h2:6379");
+        doAnswer(JRedisTest::clearInterrupt).when(shards.get(1)).close();
+        Thread.interrupted();
+
+        try {
+            Thread.currentThread().interrupt();
+            sharded.disconnect();
+            assertTrue(Thread.currentThread().isInterrupted(), "disconnect() must not clear the caller's interrupt status");
+        } finally {
+            Thread.interrupted();
+        }
+
+        verify(shards.get(0)).close();
+        verify(shards.get(1)).close();
+
+        // An uninterrupted caller stays uninterrupted.
+        final JRedis<Object> other = newShardedCache("h3:6379");
+        other.disconnect();
+        org.junit.jupiter.api.Assertions.assertFalse(Thread.currentThread().isInterrupted());
+    }
+
+    /**
+     * The constructor's cleanup closes the shards already built, which can clear the interrupt
+     * status the same way; a status the caller had set before the call must survive a construction
+     * failure that carries no interrupt of its own.
+     */
+    @Test
+    void constructorKeepsAnInterruptSetBeforeTheCallWhenTheCleanupClearsIt() {
+        final RuntimeException failure = new IllegalStateException("second shard failed");
+        ctorIntercept.close();
+        try {
+            ctorIntercept = Mockito.mockConstruction(RedisClient.class, (client, ctx) -> {
+                if (ctx.getCount() == 1) {
+                    doAnswer(JRedisTest::clearInterrupt).when(client).close();
+                    return;
+                }
+
+                throw failure;
+            });
+            Thread.interrupted();
+            Thread.currentThread().interrupt();
+
+            final RuntimeException thrown = assertThrows(RuntimeException.class, () -> new JRedis<>("127.0.0.1:6379,127.0.0.1:6380", 1000));
+            assertSame(failure, thrown.getCause());
+            assertTrue(Thread.currentThread().isInterrupted(), "the caller's interrupt must survive closing the first shard");
+            Mockito.verify(ctorIntercept.constructed().get(0)).close();
+        } finally {
+            Thread.interrupted();
+            ctorIntercept.close();
+            ctorIntercept = Mockito.mockConstruction(RedisClient.class, (poolMock, context) -> shards.add(poolMock));
+        }
+    }
+
     @ParameterizedTest
     @ValueSource(strings = { "WARN", "OFF" })
     @ResourceLock(LogCapture.RESOURCE)
@@ -704,6 +765,12 @@ class JRedisTest {
         additionalCaches.add(sharded);
         assertEquals(serverUrl.split(",").length, shards.size());
         return sharded;
+    }
+
+    /** A {@code close()} answer that clears the interrupt status, as commons-pool2's swallowed evictor wait does. */
+    private static Object clearInterrupt(final org.mockito.invocation.InvocationOnMock invocation) {
+        Thread.interrupted();
+        return null;
     }
 
     private static int invocationCount(final Object mock, final String methodName) {

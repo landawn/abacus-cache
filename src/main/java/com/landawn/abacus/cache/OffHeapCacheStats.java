@@ -103,7 +103,8 @@ import com.landawn.abacus.util.N;
  *                 ({@code size - sizeOnDisk}) approaches this value. It does not bound {@code size},
  *                 which also counts disk-spilled entries.
  * @param size the current number of mapped entries in the cache, counting both memory-resident and disk-spilled
- *             entries (including expired entries not yet removed by an access or maintenance sweep). To compute
+ *             entries (including expired entries not yet removed by an access or maintenance sweep), capped at
+ *             {@link Integer#MAX_VALUE} (unlike the {@code long} {@code sizeOnDisk}). To compute
  *             the memory-only entry count safely under concurrent updates, use
  *             {@code Math.max(0L, stats.size() - stats.sizeOnDisk())}.
  * @param sizeOnDisk the current number of mapped entries whose value bytes are stored on disk via the configured
@@ -135,7 +136,10 @@ import com.landawn.abacus.util.N;
  * @param missCount the number of failed get operations where the entry was not found in either memory or
  *                  disk. This can occur when the key never existed, was explicitly removed, has expired, or
  *                  still had a cache mapping whose backing-store bytes were missing. A lookup that finds an
- *                  entry just as a concurrent operation removes or replaces it also counts as a miss.
+ *                  entry just as a concurrent operation removes it also counts as a miss. One racing a
+ *                  same-key replacement or promotion is not a miss: it returns either the value it found
+ *                  (if it copied that value's bytes before the replacement) or the replacement, and both
+ *                  count as hits.
  * @param evictionCount the total number of entries removed because they expired (lazily on access or by
  *                      the periodic maintenance sweep) or were reclaimed by the memory-pressure vacate
  *                      pass. Explicit {@code remove()} / {@code clear()} calls and {@code put()}
@@ -161,7 +165,9 @@ import com.landawn.abacus.util.N;
  *                             average time in milliseconds. The measured window is the store write
  *                             ({@code OffHeapStore.put()}) itself, excluding serialization, the preceding
  *                             failed in-memory slot search, and the entry installation - the write
- *                             counterpart of {@code readFromDiskTimeStats}. Timing observations are recorded
+ *                             counterpart of {@code readFromDiskTimeStats}. Each observation is truncated to
+ *                             whole milliseconds, so a store write faster than 1 ms records {@code 0}; only
+ *                             the average can be fractional. Timing observations are recorded
  *                             only when the cache is built with {@code statsTimeOnDisk(true)} (it defaults to
  *                             {@code false}); when disabled, no observations are ever recorded and all three
  *                             values stay {@code 0.0}.
@@ -170,8 +176,9 @@ import com.landawn.abacus.util.N;
  *                              measured window is the store read ({@code OffHeapStore.get()}) itself;
  *                              lookups that never reach the store (entry already removed or replaced
  *                              concurrently), throwing store reads, and corrupt-length results are not
- *                              recorded. Confirmed store misses are recorded. Timing observations are recorded only when
- *                              the cache is built with {@code statsTimeOnDisk(true)} (it defaults to
+ *                              recorded. Confirmed store misses are recorded. Observations are truncated to
+ *                              whole milliseconds, as for {@code writeToDiskTimeStats}. Timing observations
+ *                              are recorded only when the cache is built with {@code statsTimeOnDisk(true)} (it defaults to
  *                              {@code false}); when disabled, no observations are ever recorded and all
  *                              three values stay {@code 0.0}. This helps monitor disk read performance
  *                              and cache hit efficiency.
@@ -255,12 +262,21 @@ public record OffHeapCacheStats(int capacity, int size, long sizeOnDisk, long pu
      *         {@code null} key, nested map, segment index, or occupied-slot count
      */
     public OffHeapCacheStats {
-        N.checkArgument(capacity >= 0 && size >= 0 && sizeOnDisk >= 0 && putCount >= 0 && putCountToDisk >= 0 && getCount >= 0 && hitCount >= 0
-                && hitCountFromDisk >= 0 && missCount >= 0 && evictionCount >= 0 && evictionCountFromDisk >= 0 && allocatedMemory >= 0 && occupiedMemory >= 0
-                && dataSize >= 0 && dataSizeOnDisk >= 0, "OffHeapCacheStats numeric components must all be non-negative");
+        // The message lists every value, as CacheStats does, so a counter that overflowed (the
+        // documented cause of this failure in AbstractOffHeapCache#stats()) can be identified.
+        if (capacity < 0 || size < 0 || sizeOnDisk < 0 || putCount < 0 || putCountToDisk < 0 || getCount < 0 || hitCount < 0 || hitCountFromDisk < 0
+                || missCount < 0 || evictionCount < 0 || evictionCountFromDisk < 0 || allocatedMemory < 0 || occupiedMemory < 0 || dataSize < 0
+                || dataSizeOnDisk < 0) {
+            throw new IllegalArgumentException("OffHeapCacheStats numeric components must all be non-negative; got capacity=" + capacity + ", size=" + size
+                    + ", sizeOnDisk=" + sizeOnDisk + ", putCount=" + putCount + ", putCountToDisk=" + putCountToDisk + ", getCount=" + getCount + ", hitCount="
+                    + hitCount + ", hitCountFromDisk=" + hitCountFromDisk + ", missCount=" + missCount + ", evictionCount=" + evictionCount
+                    + ", evictionCountFromDisk=" + evictionCountFromDisk + ", allocatedMemory=" + allocatedMemory + ", occupiedMemory=" + occupiedMemory
+                    + ", dataSize=" + dataSize + ", dataSizeOnDisk=" + dataSizeOnDisk);
+        }
+
         Objects.requireNonNull(writeToDiskTimeStats, "writeToDiskTimeStats cannot be null");
         Objects.requireNonNull(readFromDiskTimeStats, "readFromDiskTimeStats cannot be null");
-        N.checkArgument(segmentSize >= 0, "OffHeapCacheStats numeric components must all be non-negative");
+        N.checkArgument(segmentSize >= 0, "OffHeapCacheStats segmentSize must be non-negative, but was: {}", segmentSize);
         occupiedSlots = immutableCopyOf(Objects.requireNonNull(occupiedSlots, "occupiedSlots cannot be null"));
     }
 

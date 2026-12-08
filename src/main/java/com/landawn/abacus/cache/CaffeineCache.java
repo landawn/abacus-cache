@@ -38,11 +38,13 @@ import com.landawn.abacus.util.N;
  * Configure expiration settings when building the Caffeine cache instance instead.
  *
  * <p>
- * Caffeine features exposed through this wrapper:
+ * Caffeine features available through the wrapped instance (statistics are surfaced directly by
+ * {@link #stats()} and {@link #caffeineStats()}; the remaining capabilities are configured on the
+ * {@code Caffeine} builder that created the instance you pass in):
  * <ul>
- * <li>Automatic eviction based on size, time, or references</li>
+ * <li>Automatic eviction based on size, weight, time, or references</li>
  * <li>Concurrent performance close to ConcurrentHashMap</li>
- * <li>Comprehensive statistics collection via {@link #stats()}</li>
+ * <li>Statistics collection when the instance is built with {@code recordStats()}</li>
  * <li>Window TinyLFU eviction policy for near-optimal hit rate</li>
  * </ul>
  *
@@ -126,8 +128,10 @@ public class CaffeineCache<K, V> extends AbstractCache<K, V> {
      * Delegates to Caffeine's {@code getIfPresent}, which never loads an absent entry. On a
      * {@code LoadingCache} built with {@code refreshAfterWrite}, however, a hit on an entry that is
      * due for refresh may still trigger Caffeine's asynchronous reload of that entry.
-     * The operation may update the entry's access time depending on the eviction policy
-     * configured when the Caffeine cache was built.
+     * Unlike {@link #containsKey(Object)}, this is a recorded read: a hit refreshes the entry's
+     * access time (extending an {@code expireAfterAccess} deadline, or applying a variable
+     * {@code expireAfterRead}) and informs size-based eviction, and with {@code recordStats()}
+     * every call counts as a hit or a miss.
      *
      * <p><b>Thread Safety:</b> This method is thread-safe and can be called concurrently
      * from multiple threads.

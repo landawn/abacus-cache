@@ -64,11 +64,17 @@ public interface Cache<K, V> {
 
     /**
      * Default time-to-live for cache entries: 3 hours (in milliseconds).
+     * It is the default of {@link AbstractCache}'s no-argument constructor and of the constructors
+     * that take no explicit expiration defaults, such as {@link LocalCache#LocalCache(int, long)}. It is
+     * not universal: the off-heap cache builders default to no expiration, and {@link CaffeineCache}
+     * and {@link Ehcache} ignore per-entry expiration altogether.
      */
     long DEFAULT_LIVE_TIME = 3 * 60 * 60 * 1000L;
 
     /**
      * Default maximum idle time for cache entries: 30 minutes (in milliseconds).
+     * Applied in the same places as {@link #DEFAULT_LIVE_TIME}; implementations that ignore
+     * {@code maxIdleTime} (such as {@link DistributedCache}) ignore it too.
      */
     long DEFAULT_MAX_IDLE_TIME = 30 * 60 * 1000L;
 
@@ -176,6 +182,11 @@ public interface Cache<K, V> {
      * <li>A successful write resets the implementation's applicable expiration counters</li>
      * <li>May trigger eviction of other entries if cache capacity is reached</li>
      * <li>May return {@code false} when storage is rejected; backend failures may also throw</li>
+     * <li>Whether a rejected write keeps a previous mapping for the key is implementation-defined:
+     *     {@link LocalCache} can drop it (its pool detaches the old entry before admitting the new
+     *     one), while the off-heap caches such as {@link OffHeapCache} leave it in place. That covers
+     *     the write itself only: a write rejected for lack of memory also schedules an eviction pass,
+     *     which may then evict the previous mapping like any other entry</li>
      * </ul>
      *
      * <p><b>Usage Examples:</b>
@@ -226,7 +237,9 @@ public interface Cache<K, V> {
 
     /**
      * Stores a key-value pair in the cache with custom expiration settings.
-     * If the key already exists, its value and expiration settings are replaced.
+     * If the write succeeds and the key already exists, its value and expiration settings are
+     * replaced; whether a rejected write keeps the previous mapping is implementation-defined, as
+     * described for {@link #put(Object, Object)}.
      * The entry is evicted when either the TTL elapses (measured from insertion)
      * or the idle time is exceeded (measured from last access), whichever happens first.
      *
@@ -617,8 +630,12 @@ public interface Cache<K, V> {
      *
      * <p>After shutdown, the cache cannot be reopened; subsequent data operations throw
      * {@link IllegalStateException} as documented on each method (a custom implementation may
-     * instead behave as if empty). This method is expected to be idempotent — calling it more than
-     * once has no additional effect.
+     * instead behave as if empty). An operation the implementation does not support at all, such as
+     * {@link #keySet()} or {@link #size()} on {@link Ehcache}, keeps throwing
+     * {@link UnsupportedOperationException} after shutdown. The asynchronous operations of
+     * implementations based on {@link AbstractCache} report the closed state through their returned
+     * future instead of throwing. This method is expected to be idempotent —
+     * calling it more than once has no additional effect.
      *
      * <p><b>Typical resource cleanup:</b>
      * <ul>

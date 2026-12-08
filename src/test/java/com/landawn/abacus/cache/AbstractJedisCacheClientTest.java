@@ -23,6 +23,8 @@ import static org.mockito.Mockito.withSettings;
 
 import java.lang.management.ManagementFactory;
 import java.lang.reflect.Field;
+import java.net.InetAddress;
+import java.net.ServerSocket;
 import java.nio.charset.StandardCharsets;
 import java.sql.Timestamp;
 import java.util.AbstractCollection;
@@ -720,6 +722,36 @@ class AbstractJedisCacheClientTest {
             assertFalse(Thread.currentThread().isInterrupted());
         } finally {
             Thread.interrupted();
+        }
+    }
+
+    /**
+     * Regression, with real Jedis clients and pools (nothing listens on the port, so each client's
+     * construction probe fails at once): closing the JVM's last commons-pool2 pool cancels the shared
+     * evictor, and {@code EvictionTimer.cancel} swallows the {@link InterruptedException} its
+     * termination wait throws on an interrupted thread, so {@code disconnect()} returned with the
+     * caller's interrupt status cleared. That reproduces only while no other pool with an evictor is
+     * open in the JVM (as when this class runs on its own); the assertion must hold either way.
+     */
+    @Test
+    void disconnectOnAnInterruptedThreadKeepsTheStatusWhenClosingARealPool() throws Exception {
+        final int unusedPort;
+
+        try (ServerSocket reserved = new ServerSocket(0, 1, InetAddress.getLoopbackAddress())) {
+            unusedPort = reserved.getLocalPort();
+        }
+
+        for (int round = 0; round < 3; round++) {
+            final JRedis<Object> real = new JRedis<>("127.0.0.1:" + unusedPort, 1_000);
+            Thread.interrupted();
+
+            try {
+                Thread.currentThread().interrupt();
+                real.disconnect();
+                assertTrue(Thread.currentThread().isInterrupted(), "disconnect() must not clear the caller's interrupt status, round " + round);
+            } finally {
+                Thread.interrupted();
+            }
         }
     }
 

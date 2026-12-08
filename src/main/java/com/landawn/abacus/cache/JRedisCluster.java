@@ -60,7 +60,8 @@ import redis.clients.jedis.exceptions.JedisException;
  * {@link RedisClusterClient} maintains an internal connection pool per node and transparently borrows
  * and returns connections per command, so it may be freely shared across threads. If Jedis consumes
  * the calling thread's interrupt status during a pool wait or retry backoff, this client restores the
- * interrupt flag before propagating the exception.
+ * interrupt flag before propagating the exception, and {@link #disconnect()} keeps a status that was set
+ * when it was called although closing the node pools can clear it.
  * Instances are intended to be long-lived and application-scoped; optionally call
  * {@link #disconnect()} once during application shutdown rather than around each cache use.
  *
@@ -209,7 +210,8 @@ public class JRedisCluster<T> extends AbstractJedisCacheClient<T> {
      * The public constructors build the cluster client themselves (which eagerly discovers the cluster
      * topology); this constructor takes a ready client instead, so it does not open any connection on
      * its own. It is used to inject a client in tests, and could back a "bring your own client"
-     * overload. This instance takes ownership of {@code cluster} and closes it on {@link #disconnect()}.
+     * overload. This instance takes ownership of {@code cluster} and closes it on {@link #disconnect()};
+     * if this constructor throws, the caller keeps ownership and must close {@code cluster} itself.
      *
      * @param serverUrl the seed node URL(s) to report via {@link #serverUrl()}; must not be {@code null}, empty, or blank
      * @param cluster the pre-built cluster client to use; must not be {@code null}
@@ -265,7 +267,8 @@ public class JRedisCluster<T> extends AbstractJedisCacheClient<T> {
     /**
      * Closes the underlying {@link RedisClusterClient}, shutting down the connection pools for every
      * cluster node. Best-effort: a failure is logged at WARN level. Invoked once by the idempotent
-     * {@link #disconnect()} template.
+     * {@link #disconnect()} template. (Jedis 8's {@code UnifiedJedis.close()} itself swallows every
+     * {@link Exception} raised while closing the node pools, so normally only an {@link Error} escapes it.)
      *
      * @throws Error if closing the underlying cluster client raises an error
      */

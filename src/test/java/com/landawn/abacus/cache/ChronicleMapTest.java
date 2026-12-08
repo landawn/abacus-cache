@@ -16,7 +16,8 @@ import org.junit.jupiter.api.Test;
  * Covers the deprecated {@link ChronicleMap} compatibility shim. It delegates to
  * {@link LocalCache}, so we exercise each constructor and confirm round-trip semantics.
  */
-@SuppressWarnings("deprecation")
+// ChronicleMap is deprecated for removal, which javac reports under "removal", not "deprecation".
+@SuppressWarnings("removal")
 class ChronicleMapTest {
 
     // Construction
@@ -62,6 +63,7 @@ class ChronicleMapTest {
 
         try {
             assertNotNull(map);
+            assertEquals(1024, map.stats().capacity(), "documented default capacity");
             assertTrue(map.put("k", "v"));
             assertEquals("v", map.getOrNull("k"));
         } finally {

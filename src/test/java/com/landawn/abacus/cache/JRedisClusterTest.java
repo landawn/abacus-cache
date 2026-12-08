@@ -328,6 +328,30 @@ class JRedisClusterTest {
         verify(mockCluster, never()).get(utf8("during-close"));
     }
 
+    /**
+     * Closing the cluster client closes every node's pool; closing the JVM's last commons-pool2 pool
+     * clears an interrupted caller's status (its evictor shutdown swallows the InterruptedException).
+     * The close below clears the status the same way; disconnect() must re-assert it.
+     */
+    @Test
+    void disconnectKeepsTheCallersInterruptStatusWhenClosingTheClusterClearsIt() {
+        doAnswer(invocation -> {
+            Thread.interrupted();
+            return null;
+        }).when(mockCluster).close();
+        Thread.interrupted();
+
+        try {
+            Thread.currentThread().interrupt();
+            cache.disconnect();
+            assertTrue(Thread.currentThread().isInterrupted(), "disconnect() must not clear the caller's interrupt status");
+        } finally {
+            Thread.interrupted();
+        }
+
+        verify(mockCluster).close();
+    }
+
     @ParameterizedTest
     @ValueSource(strings = { "WARN", "OFF" })
     @ResourceLock(LogCapture.RESOURCE)

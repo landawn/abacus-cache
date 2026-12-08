@@ -217,11 +217,12 @@ public final class CacheFactory {
     }
 
     /**
-     * Creates a new {@link OffHeapCache} with the specified off-heap capacity, using default
-     * eviction delay and the framework default TTL ({@link Cache#DEFAULT_LIVE_TIME}) and idle time
+     * Creates a new {@link OffHeapCache} with the specified off-heap capacity, using the default
+     * eviction delay (3000 ms) and the framework default TTL ({@link Cache#DEFAULT_LIVE_TIME}) and idle time
      * ({@link Cache#DEFAULT_MAX_IDLE_TIME}). The cache stores values in native (off-heap) memory using
-     * {@code sun.misc.Unsafe}; for the {@code java.lang.foreign} (Foreign Function &amp; Memory) backend,
-     * use {@link ForeignMemoryOffHeapCache#builder()} directly.
+     * {@code sun.misc.Unsafe}, so on JDK 24+ run it with {@code --sun-misc-unsafe-memory-access=allow}
+     * (see {@link OffHeapCache}); for the {@code java.lang.foreign} (Foreign Function &amp; Memory) backend,
+     * which needs no such flag, use {@link ForeignMemoryOffHeapCache#builder()} directly.
      *
      * <p><b>Usage Examples:</b>
      * <pre>{@code
@@ -234,7 +235,8 @@ public final class CacheFactory {
      * @param capacityInMB the total off-heap memory to allocate, in megabytes (must be positive)
      * @return a new OffHeapCache instance with the specified capacity
      * @throws IllegalArgumentException if {@code capacityInMB} is not positive
-     * @throws OutOfMemoryError if the native allocation cannot be reserved
+     * @throws OutOfMemoryError if the native allocation cannot be reserved, or if the Java heap cannot
+     *         hold the per-megabyte segment bookkeeping
      * @throws RejectedExecutionException if the maintenance scheduler rejects the eviction task (this
      *         overload always schedules one, using the default eviction delay)
      * @throws IllegalStateException if shutdown-hook registration is attempted during JVM shutdown
@@ -265,7 +267,8 @@ public final class CacheFactory {
      *                   value disables periodic eviction
      * @return a new OffHeapCache instance with the specified configuration
      * @throws IllegalArgumentException if {@code capacityInMB} is not positive
-     * @throws OutOfMemoryError if the native allocation cannot be reserved
+     * @throws OutOfMemoryError if the native allocation cannot be reserved, or if the Java heap cannot
+     *         hold the per-megabyte segment bookkeeping
      * @throws RejectedExecutionException if {@code evictDelay} is positive and the maintenance
      *         scheduler rejects its task
      * @throws IllegalStateException if shutdown-hook registration is attempted during JVM shutdown
@@ -296,7 +299,8 @@ public final class CacheFactory {
      * @param defaultMaxIdleTime the default maximum idle time in milliseconds for entries added without explicit idle time (0 or negative for no idle timeout)
      * @return a new OffHeapCache instance with the specified configuration
      * @throws IllegalArgumentException if {@code capacityInMB} is not positive
-     * @throws OutOfMemoryError if the native allocation cannot be reserved
+     * @throws OutOfMemoryError if the native allocation cannot be reserved, or if the Java heap cannot
+     *         hold the per-megabyte segment bookkeeping
      * @throws RejectedExecutionException if {@code evictDelay} is positive and the maintenance
      *         scheduler rejects its task
      * @throws IllegalStateException if shutdown-hook registration is attempted during JVM shutdown
@@ -311,7 +315,7 @@ public final class CacheFactory {
     /**
      * Wraps a pre-configured Caffeine cache as a framework {@link Cache} via {@link CaffeineCache}.
      * Configure size limits, expiration, and {@code recordStats()} on the Caffeine instance before
-     * passing it in.
+     * passing it in: the wrapper ignores the per-entry {@code liveTime}/{@code maxIdleTime} arguments.
      *
      * <p><b>&#9888;&#65039; Shared-instance impact:</b> Closing the returned {@link CaffeineCache}
      * invalidates every entry in {@code caffeineCache}.
@@ -337,7 +341,11 @@ public final class CacheFactory {
     /**
      * Wraps a pre-configured Ehcache 3.x cache as a framework {@link Cache} via {@link Ehcache}.
      * Configure tiers, expiration, and loaders/writers on the Ehcache instance (and its
-     * {@code CacheManager}) before passing it in.
+     * {@code CacheManager}) before passing it in: the wrapper ignores the per-entry
+     * {@code liveTime}/{@code maxIdleTime} arguments.
+     *
+     * <p><b>Shared-instance impact:</b> unlike {@link #createCaffeineCache}, closing the returned
+     * wrapper neither clears nor closes {@code ehcache}; its lifecycle stays with its {@code CacheManager}.
      *
      * <p><b>Usage Examples:</b>
      * <pre>{@code
@@ -404,6 +412,10 @@ public final class CacheFactory {
      * to separate applications or modules sharing the same cache server. Uses default circuit breaker configuration
      * (max 100 consecutive failures, 1000ms retry delay).
      *
+     * <p><b>&#9888;&#65039; Ownership transfer:</b> The returned {@link DistributedCache} takes ownership
+     * of {@code client}; calling {@link Cache#close()} disconnects it. If this method throws (for example,
+     * for a rejected {@code keyPrefix}), {@code client} is left connected and stays owned by the caller.
+     *
      * <p>Key prefixing is useful for:
      * <ul>
      * <li>Multi-tenant applications sharing a cache server</li>
@@ -463,6 +475,11 @@ public final class CacheFactory {
      *     accordingly if the backend is sensitive to retry bursts)</li>
      * <li>Successful reads reset the failure counter and close the circuit; writes do not alter it</li>
      * </ul>
+     *
+     * <p><b>&#9888;&#65039; Ownership transfer:</b> The returned {@link DistributedCache} takes ownership
+     * of {@code client}; calling {@link Cache#close()} disconnects it. If this method throws (for example,
+     * for a rejected {@code keyPrefix} or a negative circuit-breaker argument), {@code client} is left
+     * connected and stays owned by the caller.
      *
      * <p><b>Usage Examples:</b>
      * <pre>{@code
@@ -535,7 +552,10 @@ public final class CacheFactory {
      * <li>{@code RedisCluster(serverUrl,keyPrefix,timeout)} - With key prefix and custom timeout in milliseconds</li>
      * <li>{@code com.example.CustomCache(params...)} - Custom implementation with fully qualified class name
      *     (a nested class may be named by its binary name, {@code com.example.Outer$CustomCache}, or its
-     *     canonical name, {@code com.example.Outer.CustomCache})</li>
+     *     canonical name, {@code com.example.Outer.CustomCache}). The class is instantiated through a
+     *     constructor taking one {@code String} per parameter, or else a single {@code String[]}; generic type
+     *     parameters, if given (e.g. {@code CustomCache<String,User>(host)}), are passed as additional leading
+     *     {@code String} arguments, as {@link TypeAttrParser} does</li>
      * </ul>
      *
      * <p><b>Numeric second parameter (Memcached/Redis):</b> in the two-parameter forms, an all-digit
@@ -608,8 +628,8 @@ public final class CacheFactory {
      *         specifies a timeout that is not an optional sign followed by decimal digits, does not fit in a
      *         {@code long}, or is not positive, if the client constructor rejects the server URL (no valid
      *         server address or, for Memcached, a hostname that cannot be resolved) or the timeout (a Redis/RedisCluster
-     *         timeout above {@link Integer#MAX_VALUE}), or if the key prefix contains a non-printable-ASCII character, a space, or a control character (the
-     *         already-constructed client is disconnected first); for custom classes, also if the class cannot
+     *         timeout above {@link Integer#MAX_VALUE}), or if the key prefix contains a non-printable-ASCII character, a space, or a control character (checked
+     *         before any client is built, so no connection is opened); for custom classes, also if the class cannot
      *         be found under the given name (checked against this library's classloader, then the thread
      *         context classloader; this includes a {@link NoClassDefFoundError} raised while loading it,
      *         e.g. for a name differing only in letter case on a case-insensitive file system, which is kept
@@ -695,10 +715,11 @@ public final class CacheFactory {
             } else {
                 final RedisClusterParameters redisClusterParameters = parseRedisClusterParameters(parameters);
 
-                // A null keyPrefix already means "no prefix" to the DistributedCache constructor,
-                // so the no-prefix case needs no separate branch.
-                return newDistributedCacheOrDisconnect(new JRedisCluster<>(redisClusterParameters.serverUrl(), redisClusterParameters.timeout()),
-                        redisClusterParameters.keyPrefix());
+                // A null keyPrefix means "no prefix", so the no-prefix case needs no separate branch.
+                // The prefix is checked before cluster topology discovery starts.
+                final String keyPrefix = DistributedCache.checkKeyPrefix(redisClusterParameters.keyPrefix());
+
+                return newDistributedCacheOrDisconnect(new JRedisCluster<>(redisClusterParameters.serverUrl(), redisClusterParameters.timeout()), keyPrefix);
             }
         } else {
             final Class<?> cls = loadCustomCacheClass(className);
@@ -834,12 +855,13 @@ public final class CacheFactory {
      * Wraps a client created by this factory and disconnects it if wrapper construction fails. The
      * clients are constructed eagerly ({@code SpyMemcached} spawns its IO thread,
      * {@code JRedisCluster} discovers cluster topology), so any constructor failure after that point
-     * must not leave a live client thread/socket behind. The most common failure is a rejected key
-     * prefix (for example, one containing a space), but the cleanup applies equally to failures in
-     * the no-prefix wrapper path.
+     * must not leave a live client thread/socket behind. Callers validate the key prefix with
+     * {@link DistributedCache#checkKeyPrefix(String)} before building the client, so this cleanup is a
+     * safeguard for unexpected failures (for example, an {@link Error}). It leaves the caller's
+     * interrupt status as it found it.
      *
      * @param client the freshly constructed client to wrap
-     * @param keyPrefix the key prefix, or {@code null} for no prefix
+     * @param keyPrefix the key prefix, already validated, or {@code null} for no prefix
      * @return the wrapping {@link DistributedCache}
      * @throws IllegalArgumentException if {@code client} is {@code null}, or if {@code keyPrefix} contains a
      *         non-printable-ASCII character, a space, or a control character (the client is disconnected first)
@@ -850,6 +872,12 @@ public final class CacheFactory {
             return new DistributedCache<>(client, keyPrefix);
         } catch (final RuntimeException | Error e) {
             if (client != null) {
+                // A pending interrupt must survive this cleanup. Disconnecting a Jedis client closes its
+                // connection pools; closing the JVM's last commons-pool2 pool cancels the shared evictor,
+                // whose EvictionTimer.cancel swallows the InterruptedException of its termination wait
+                // and so clears the caller's interrupt status.
+                final boolean interrupted = Thread.currentThread().isInterrupted();
+
                 try {
                     client.disconnect();
                 } catch (final RuntimeException | Error disconnectFailure) {
@@ -858,6 +886,10 @@ public final class CacheFactory {
                     // construction failure with IllegalArgumentException.
                     if (disconnectFailure != e) {
                         e.addSuppressed(disconnectFailure);
+                    }
+                } finally {
+                    if (interrupted) {
+                        Thread.currentThread().interrupt();
                     }
                 }
             }
@@ -877,7 +909,8 @@ public final class CacheFactory {
      * @return the wrapping {@link DistributedCache}
      * @throws IllegalArgumentException if more than three parameters are given, if the timeout token is
      *         invalid (see {@link #parseTimeoutParameter(String)}), if {@code clientFactory} rejects the server
-     *         URL or timeout, or if the key prefix is rejected by the {@link DistributedCache} constructor
+     *         URL or timeout, or if the key prefix is rejected by {@link DistributedCache#checkKeyPrefix(String)}
+     *         (checked, like the timeout token, before {@code clientFactory} runs)
      * @throws UncheckedIOException if the Memcached client factory cannot create its selector or sockets
      * @throws RuntimeException if {@code clientFactory} fails to construct the client for any other reason
      */
@@ -894,9 +927,15 @@ public final class CacheFactory {
                 return newDistributedCacheOrDisconnect(clientFactory.apply(parseTimeoutParameter(parameters[1])), null);
             }
 
-            return newDistributedCacheOrDisconnect(clientFactory.apply(DEFAULT_TIMEOUT), parameters[1]);
+            final String keyPrefix = DistributedCache.checkKeyPrefix(parameters[1]);
+
+            return newDistributedCacheOrDisconnect(clientFactory.apply(DEFAULT_TIMEOUT), keyPrefix);
         } else if (parameters.length == 3) {
-            return newDistributedCacheOrDisconnect(clientFactory.apply(parseTimeoutParameter(parameters[2])), parameters[1]);
+            // Both the prefix and the timeout are checked before the client opens connections.
+            final String keyPrefix = DistributedCache.checkKeyPrefix(parameters[1]);
+            final long timeout = parseTimeoutParameter(parameters[2]);
+
+            return newDistributedCacheOrDisconnect(clientFactory.apply(timeout), keyPrefix);
         } else {
             throw new IllegalArgumentException("Unsupported parameters for " + provider + ": " + Strings.join(parameters) + ". Expected " + provider
                     + "(serverUrl[,keyPrefix[,timeout]])");
@@ -1090,8 +1129,8 @@ public final class CacheFactory {
                 value = -1;
                 digits = 0;
             } else if (ch >= '0' && ch <= '9') {
-                // Bug fix: bound the octet's length and reject leading zeros; tracking only its value
-                // accepted arbitrarily long zero-prefixed octets such as 000000000000001.
+                // Bound the octet's length and reject leading zeros: the value check alone would let
+                // an arbitrarily long zero-prefixed octet such as 000000000000001 through.
                 if (++digits > 3 || value == 0) {
                     return false;
                 }
@@ -1150,9 +1189,8 @@ public final class CacheFactory {
                 return false;
             }
 
-            // Bug fix: validate the literal properly. Counting colons alone accepted incomplete
-            // addresses such as [a:b:c], silently turning a token meant as the key prefix into a
-            // seed node and dropping the namespace.
+            // Only a complete IPv6 literal makes a seed node. A merely colon-bearing token such as
+            // [a:b:c] is a key prefix; classifying it as a seed would silently drop the namespace.
             final String literal = host.substring(1, host.length() - 1);
             final int zoneIndex = literal.indexOf('%');
 

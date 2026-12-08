@@ -5,6 +5,7 @@
 package com.landawn.abacus.cache;
 
 import static com.landawn.abacus.TestSupport.awaitCondition;
+import static org.junit.jupiter.api.Assertions.assertAll;
 import static org.junit.jupiter.api.Assertions.assertArrayEquals;
 import static org.junit.jupiter.api.Assertions.assertDoesNotThrow;
 import static org.junit.jupiter.api.Assertions.assertEquals;
@@ -48,6 +49,8 @@ import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
 import java.util.concurrent.Future;
+import java.util.concurrent.ScheduledExecutorService;
+import java.util.concurrent.ScheduledThreadPoolExecutor;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.TimeoutException;
 import java.util.concurrent.atomic.AtomicBoolean;
@@ -72,6 +75,7 @@ import com.landawn.abacus.logging.LoggerFactory;
 import com.landawn.abacus.pool.ActivityPrint;
 import com.landawn.abacus.type.ByteBufferType;
 import com.landawn.abacus.type.Type;
+import com.landawn.abacus.util.MoreExecutors;
 import com.landawn.abacus.util.N;
 
 class AbstractOffHeapCacheTest {
@@ -120,6 +124,28 @@ class AbstractOffHeapCacheTest {
                 assertNull(cache.storeSelector);
             } finally {
                 cache.close();
+            }
+        }
+
+        /**
+         * Loading this class during JVM shutdown must not fail its static initialization: the maintenance
+         * scheduler falls back to daemon threads without the exit hook, as AbstractCache's executor does.
+         */
+        @Test
+        void maintenanceExecutorFallsBackToDaemonThreadsDuringJvmShutdown() throws Exception {
+            final ScheduledExecutorService executor;
+
+            try (MockedStatic<MoreExecutors> moreExecutors = Mockito.mockStatic(MoreExecutors.class)) {
+                moreExecutors.when(() -> MoreExecutors.getExitingScheduledExecutorService(any(ScheduledThreadPoolExecutor.class)))
+                        .thenThrow(new IllegalStateException("Shutdown in progress"));
+
+                executor = AbstractOffHeapCache.createMaintenanceExecutor();
+            }
+
+            try {
+                assertTrue(executor.schedule(() -> Thread.currentThread().isDaemon(), 1, TimeUnit.MILLISECONDS).get(5, TimeUnit.SECONDS));
+            } finally {
+                executor.shutdownNow();
             }
         }
 
@@ -5175,6 +5201,43 @@ class AbstractOffHeapCacheTest {
         return failing;
     }
 
+    /** A LongAdder whose next decrease, once armed, parks the calling thread until released. */
+    private static final class ParkingLongAdder extends java.util.concurrent.atomic.LongAdder {
+        private static final long serialVersionUID = 1L;
+
+        final CountDownLatch parked = new CountDownLatch(1);
+        final CountDownLatch release = new CountDownLatch(1);
+        private volatile boolean armed;
+
+        void parkNextDecrease() {
+            armed = true;
+        }
+
+        @Override
+        public void add(final long x) {
+            if (armed && x < 0) {
+                armed = false;
+                parked.countDown();
+                try {
+                    assertTrue(release.await(5, TimeUnit.SECONDS));
+                } catch (final InterruptedException e) {
+                    Thread.currentThread().interrupt();
+                }
+            }
+            super.add(x);
+        }
+    }
+
+    /** Replaces one of the cache's final LongAdder counters with a {@link ParkingLongAdder} holding the same value. */
+    private static ParkingLongAdder installParkingLongAdder(final AbstractOffHeapCache<?, ?> cache, final String name) throws ReflectiveOperationException {
+        final Field field = AbstractOffHeapCache.class.getDeclaredField(name);
+        field.setAccessible(true);
+        final ParkingLongAdder parking = new ParkingLongAdder();
+        parking.add(((java.util.concurrent.atomic.LongAdder) field.get(cache)).sum());
+        field.set(cache, parking);
+        return parking;
+    }
+
     private static AtomicBoolean vacatingGateOf(final AbstractOffHeapCache<?, ?> cache) throws ReflectiveOperationException {
         final Field vacatingField = AbstractOffHeapCache.class.getDeclaredField("vacating");
         vacatingField.setAccessible(true);
@@ -5416,6 +5479,65 @@ class AbstractOffHeapCacheTest {
     }
 
     /**
+     * The vacate pass evicts exactly the vacatingFactor share of least-recently-accessed memory
+     * entries: with 128 entries accessed at distinct times, the 25 oldest go and no other.
+     */
+    @Test
+    void vacateEvictsExactlyTheLeastRecentlyAccessedShare() throws Exception {
+        final OffHeapCache<String, byte[]> cache = OffHeapCache.<String, byte[]> builder().capacityInMB(1).evictDelay(0).vacatingFactor(0.2f).build();
+        try {
+            // 128 8192-byte entries fill the 1 MB segment; 20% of 128 is 25. Entry i was last read
+            // (128 - i) seconds ago, and the order of the puts is the reverse of the access order.
+            final long now = System.currentTimeMillis();
+            for (int i = 127; i >= 0; i--) {
+                assertTrue(cache.put("k" + i, new byte[8192]));
+                setActivityTime(entriesOf(cache).get("k" + i).activityPrint, "lastAccessTime", now - (128 - i) * 1_000L);
+            }
+
+            assertFalse(cache.put("trigger", new byte[8192]), "the segment is full: this put fails and schedules a vacate");
+            final AtomicBoolean vacating = vacatingGateOf(cache);
+            awaitCondition("vacate pass finished", () -> !vacating.get());
+
+            assertEquals(25L, cache.stats().evictionCount());
+            for (int i = 0; i < 128; i++) {
+                assertEquals(i >= 25, cache.containsKey("k" + i), "k" + i);
+            }
+        } finally {
+            cache.close();
+        }
+    }
+
+    /**
+     * Ties at the selection threshold: with every entry last accessed in the same millisecond, the
+     * pass still evicts exactly the share, not every entry at the threshold.
+     */
+    @Test
+    void vacateEvictsExactlyTheShareWhenAccessTimesTie() throws Exception {
+        final OffHeapCache<String, byte[]> cache = OffHeapCache.<String, byte[]> builder().capacityInMB(1).evictDelay(0).vacatingFactor(0.2f).build();
+        try {
+            final long sameMillisecond = System.currentTimeMillis() - 5_000L;
+            for (int i = 0; i < 128; i++) {
+                assertTrue(cache.put("k" + i, new byte[8192]));
+                setActivityTime(entriesOf(cache).get("k" + i).activityPrint, "lastAccessTime", sameMillisecond);
+            }
+            // Two entries older than the rest are always among the victims.
+            setActivityTime(entriesOf(cache).get("k7").activityPrint, "lastAccessTime", sameMillisecond - 2_000L);
+            setActivityTime(entriesOf(cache).get("k70").activityPrint, "lastAccessTime", sameMillisecond - 1_000L);
+
+            assertFalse(cache.put("trigger", new byte[8192]), "the segment is full: this put fails and schedules a vacate");
+            final AtomicBoolean vacating = vacatingGateOf(cache);
+            awaitCondition("vacate pass finished", () -> !vacating.get());
+
+            assertEquals(25L, cache.stats().evictionCount());
+            assertEquals(103, cache.size());
+            assertFalse(cache.containsKey("k7"));
+            assertFalse(cache.containsKey("k70"));
+        } finally {
+            cache.close();
+        }
+    }
+
+    /**
      * Regression: when the vacate pass's expiry sweep freed part of the vacatingFactor share but not
      * all of it, the pass still evicted a full share of the entries left, ignoring what the sweep
      * freed: with 25 expired entries of 128, it swept those 25 and then evicted 20 live ones. The
@@ -5469,26 +5591,25 @@ class AbstractOffHeapCacheTest {
         orders.put("random", i -> random.nextInt(1_000_000));
 
         for (final Map.Entry<String, java.util.function.IntToLongFunction> order : orders.entrySet()) {
-            @SuppressWarnings("unchecked")
-            final AbstractOffHeapCache.EvictCandidate<String, byte[]>[] candidates = new AbstractOffHeapCache.EvictCandidate[n];
-            final long[] sorted = new long[n];
+            final long[] accessTimes = new long[n];
             for (int i = 0; i < n; i++) {
-                sorted[i] = order.getValue().applyAsLong(i);
-                candidates[i] = new AbstractOffHeapCache.EvictCandidate<>(sorted[i], null, null);
+                accessTimes[i] = order.getValue().applyAsLong(i);
             }
+            final long[] sorted = accessTimes.clone();
             java.util.Arrays.sort(sorted);
 
             org.junit.jupiter.api.Assertions.assertTimeoutPreemptively(java.time.Duration.ofSeconds(5),
-                    () -> AbstractOffHeapCache.selectSmallestByAccessTime(candidates, n, k), order.getKey());
+                    () -> AbstractOffHeapCache.selectSmallest(accessTimes, n, k), order.getKey());
 
-            long selectedMax = Long.MIN_VALUE;
+            assertEquals(sorted[k - 1], accessTimes[k - 1], () -> order.getKey() + ": the k-th smallest must end up at index k - 1");
             for (int i = 0; i < k; i++) {
-                selectedMax = Math.max(selectedMax, candidates[i].lastAccessTime);
+                assertTrue(accessTimes[i] <= accessTimes[k - 1], order.getKey());
             }
-            assertEquals(sorted[k - 1], selectedMax, order.getKey());
             for (int i = k; i < n; i++) {
-                assertTrue(candidates[i].lastAccessTime >= selectedMax, order.getKey());
+                assertTrue(accessTimes[i] >= accessTimes[k - 1], order.getKey());
             }
+            java.util.Arrays.sort(accessTimes);
+            assertArrayEquals(sorted, accessTimes, () -> order.getKey() + ": the selection must only permute the values");
         }
     }
 
@@ -5661,5 +5782,424 @@ class AbstractOffHeapCacheTest {
             pool.shutdownNow();
             cache.close();
         }
+    }
+
+    /**
+     * A read that finds an entry a concurrent same-key mutation is retiring must follow the mapping
+     * to the replacement instead of reporting a miss for a key that stays mapped throughout. Each
+     * test parks the retiring thread inside its key's compute while it holds the old entry's monitor
+     * (and the old entry is already, or about to be, marked freed), so the reader deterministically
+     * observes the retired entry first.
+     */
+    @Nested
+    class ReadsDuringReplacement {
+
+        /**
+         * Memory-to-memory replacement: the writer is parked inside its compute right after it has
+         * freed the old entry (in the counter update that follows the slot release), so the key
+         * still maps to the freed entry and no monitor is held. A read and a {@code containsKey}
+         * probe arriving in that window must wait for the compute and resolve to the replacement.
+         */
+        @Test
+        void readAndContainsKeyDuringMemoryReplacementSeeTheReplacement() throws Exception {
+            final AbstractOffHeapCache<String, byte[]> cache = OffHeapCache.<String, byte[]> builder().capacityInMB(1).evictDelay(0).build();
+            final ExecutorService pool = Executors.newFixedThreadPool(3);
+            ParkingLongAdder occupied = null;
+
+            try {
+                final byte[] oldValue = { 1 };
+                final byte[] newValue = { 2, 2 };
+                assertTrue(cache.put("k", oldValue));
+                final AbstractOffHeapCache.Entry<byte[]> oldEntry = entriesOf(cache).get("k");
+                occupied = installParkingLongAdder(cache, "totalOccupiedMemorySize");
+                occupied.parkNextDecrease();
+
+                final Future<Boolean> writer = pool.submit(() -> cache.put("k", newValue));
+                assertTrue(occupied.parked.await(5, TimeUnit.SECONDS), "the writer must park while retiring the old entry");
+                assertTrue(oldEntry.freed);
+                assertSame(oldEntry, entriesOf(cache).get("k"), "the replacement is not published before the writer's compute returns");
+
+                final AtomicReference<Thread> readerThread = new AtomicReference<>();
+                final AtomicReference<Thread> probeThread = new AtomicReference<>();
+                final Future<byte[]> reader = pool.submit(() -> {
+                    readerThread.set(Thread.currentThread());
+                    return cache.getOrNull("k");
+                });
+                final Future<Boolean> probe = pool.submit(() -> {
+                    probeThread.set(Thread.currentThread());
+                    return cache.containsKey("k");
+                });
+                // Each either answers at once (from the retired entry) or waits for the key's compute.
+                awaitCondition("reader to answer or wait for the writer",
+                        () -> reader.isDone() || readerThread.get() != null && readerThread.get().getState() == Thread.State.BLOCKED);
+                awaitCondition("probe to answer or wait for the writer",
+                        () -> probe.isDone() || probeThread.get() != null && probeThread.get().getState() == Thread.State.BLOCKED);
+                occupied.release.countDown();
+
+                assertTrue(writer.get(5, TimeUnit.SECONDS));
+                final byte[] read = reader.get(5, TimeUnit.SECONDS);
+                final boolean contained = probe.get(5, TimeUnit.SECONDS);
+                assertAll(() -> assertArrayEquals(newValue, read, "a key mapped throughout must not read as a miss"),
+                        () -> assertTrue(contained, "a key mapped throughout must not probe as absent"));
+                assertEquals(1L, cache.stats().hitCount());
+                assertEquals(0L, cache.stats().missCount());
+            } finally {
+                if (occupied != null) {
+                    occupied.release.countDown();
+                }
+                pool.shutdownNow();
+                pool.awaitTermination(5, TimeUnit.SECONDS);
+                cache.close();
+            }
+        }
+
+        /**
+         * Disk-to-disk replacement: the writer holds the old disk entry's monitor across its store
+         * write and the entry's retirement, so a reader blocked on that monitor acquires it only once
+         * the old entry is freed.
+         */
+        @Test
+        void readBlockedOnAReplacedDiskEntryReturnsTheReplacement() throws Exception {
+            final Map<String, byte[]> backing = new ConcurrentHashMap<>();
+            final AtomicBoolean parkNextPut = new AtomicBoolean();
+            final CountDownLatch putEntered = new CountDownLatch(1);
+            final CountDownLatch releasePut = new CountDownLatch(1);
+            final OffHeapStore<String> store = new OffHeapStore<>() {
+                @Override
+                public boolean put(final String key, final byte[] value) {
+                    if (parkNextPut.compareAndSet(true, false)) {
+                        putEntered.countDown();
+                        try {
+                            assertTrue(releasePut.await(5, TimeUnit.SECONDS));
+                        } catch (final InterruptedException e) {
+                            Thread.currentThread().interrupt();
+                        }
+                    }
+                    backing.put(key, value);
+                    return true;
+                }
+
+                @Override
+                public byte[] get(final String key) {
+                    return backing.get(key);
+                }
+
+                @Override
+                public boolean remove(final String key) {
+                    return backing.remove(key) != null;
+                }
+            };
+            final AbstractOffHeapCache<String, byte[]> cache = OffHeapCache.<String, byte[]> builder()
+                    .capacityInMB(1)
+                    .evictDelay(0)
+                    .offHeapStore(store)
+                    .storeSelector((k, v, size) -> 2)
+                    .build();
+            final ExecutorService pool = Executors.newFixedThreadPool(2);
+
+            try {
+                final byte[] newValue = { 2, 2 };
+                assertTrue(cache.put("k", new byte[] { 1 }));
+                parkNextPut.set(true);
+
+                final Future<Boolean> writer = pool.submit(() -> cache.put("k", newValue));
+                assertTrue(putEntered.await(5, TimeUnit.SECONDS));
+
+                final AtomicReference<Thread> readerThread = new AtomicReference<>();
+                final Future<byte[]> reader = pool.submit(() -> {
+                    readerThread.set(Thread.currentThread());
+                    return cache.getOrNull("k");
+                });
+                awaitCondition("reader to block on the old disk entry's monitor",
+                        () -> readerThread.get() != null && readerThread.get().getState() == Thread.State.BLOCKED);
+                releasePut.countDown();
+
+                assertTrue(writer.get(5, TimeUnit.SECONDS));
+                assertArrayEquals(newValue, reader.get(5, TimeUnit.SECONDS), "a key mapped throughout must not read as a miss");
+                assertEquals(0L, cache.stats().missCount());
+                assertEquals(1L, cache.stats().hitCountFromDisk());
+            } finally {
+                releasePut.countDown();
+                pool.shutdownNow();
+                pool.awaitTermination(5, TimeUnit.SECONDS);
+                cache.close();
+            }
+        }
+
+        /**
+         * Promotion is an internal optimization: a reader that finds the disk entry another reader is
+         * promoting must read the promoted copy, not report a miss. The promoting reader holds the disk
+         * entry's monitor while it removes the entry's store bytes, so the second reader acquires it
+         * only after the disk entry is freed, before the map publishes the memory entry.
+         */
+        @Test
+        void readBlockedOnAnEntryBeingPromotedReturnsThePromotedValue() throws Exception {
+            final Map<String, byte[]> backing = new ConcurrentHashMap<>();
+            final AtomicBoolean parkNextRemove = new AtomicBoolean();
+            final CountDownLatch removeEntered = new CountDownLatch(1);
+            final CountDownLatch releaseRemove = new CountDownLatch(1);
+            final OffHeapStore<String> store = new OffHeapStore<>() {
+                @Override
+                public boolean put(final String key, final byte[] value) {
+                    backing.put(key, value);
+                    return true;
+                }
+
+                @Override
+                public byte[] get(final String key) {
+                    return backing.get(key);
+                }
+
+                @Override
+                public boolean remove(final String key) {
+                    if (parkNextRemove.compareAndSet(true, false)) {
+                        removeEntered.countDown();
+                        try {
+                            assertTrue(releaseRemove.await(5, TimeUnit.SECONDS));
+                        } catch (final InterruptedException e) {
+                            Thread.currentThread().interrupt();
+                        }
+                    }
+                    return backing.remove(key) != null;
+                }
+            };
+            final AbstractOffHeapCache<String, byte[]> cache = OffHeapCache.<String, byte[]> builder()
+                    .capacityInMB(1)
+                    .evictDelay(0)
+                    .offHeapStore(store)
+                    .storeSelector((k, v, size) -> 2)
+                    .testerForLoadingItemFromDiskToMemory((activity, size, readMillis) -> true)
+                    .build();
+            final ExecutorService pool = Executors.newFixedThreadPool(2);
+
+            try {
+                final byte[] value = { 1, 2, 3 };
+                assertTrue(cache.put("hot", value));
+                markSpilled(cache, "hot"); // promotable like a default-routed spill
+                parkNextRemove.set(true);
+
+                final Future<byte[]> promoter = pool.submit(() -> cache.getOrNull("hot"));
+                assertTrue(removeEntered.await(5, TimeUnit.SECONDS), "the promotion must retire the disk entry's store bytes");
+
+                final AtomicReference<Thread> readerThread = new AtomicReference<>();
+                final Future<byte[]> reader = pool.submit(() -> {
+                    readerThread.set(Thread.currentThread());
+                    return cache.getOrNull("hot");
+                });
+                awaitCondition("reader to block on the disk entry's monitor",
+                        () -> readerThread.get() != null && readerThread.get().getState() == Thread.State.BLOCKED);
+                releaseRemove.countDown();
+
+                assertArrayEquals(value, promoter.get(5, TimeUnit.SECONDS));
+                assertArrayEquals(value, reader.get(5, TimeUnit.SECONDS), "a read concurrent with a promotion must not miss");
+                assertEquals(0L, cache.stats().sizeOnDisk(), "the value must now be memory-resident");
+                assertEquals(0L, cache.stats().missCount());
+                assertEquals(2L, cache.stats().hitCount());
+            } finally {
+                releaseRemove.countDown();
+                pool.shutdownNow();
+                pool.awaitTermination(5, TimeUnit.SECONDS);
+                cache.close();
+            }
+        }
+
+        /**
+         * A freed entry that stays mapped (its slot release failed during a removal) is a miss, not a
+         * retry loop: the read must return {@code null} once the mapping still holds the same entry.
+         */
+        @Test
+        void freedEntryThatStaysMappedReadsAsAMissWithoutLooping() throws Exception {
+            final AbstractOffHeapCache<String, byte[]> cache = OffHeapCache.<String, byte[]> builder().capacityInMB(1).evictDelay(0).build();
+
+            try {
+                assertTrue(cache.put("k", new byte[] { 1 }));
+                entriesOf(cache).get("k").freed = true; // as left behind by a failed slot release
+
+                assertNull(cache.getOrNull("k"));
+                assertFalse(cache.containsKey("k"));
+                assertEquals(1L, cache.stats().missCount());
+            } finally {
+                cache.close();
+            }
+        }
+
+        /**
+         * containsKey reads the freed flag and the expiry without the entry's monitor. A probe paused
+         * between them while a same-key put retires the still-live entry, and resumed once the retired
+         * entry's TTL has elapsed, must not report the key absent: it had a live value throughout.
+         */
+        @Test
+        void containsKeyPausedWhileALiveEntryIsReplacedAndThenExpiresSeesTheReplacement() throws Exception {
+            final AbstractOffHeapCache<String, byte[]> cache = OffHeapCache.<String, byte[]> builder().capacityInMB(1).evictDelay(0).build();
+            final ExecutorService pool = Executors.newSingleThreadExecutor();
+            final CountDownLatch parked = new CountDownLatch(1);
+            final CountDownLatch release = new CountDownLatch(1);
+
+            try {
+                assertTrue(cache.put("k", new byte[] { 1 }, 60_000, 0));
+                final AbstractOffHeapCache.Entry<byte[]> oldEntry = entriesOf(cache).get("k");
+                final AtomicReference<Thread> probeThread = new AtomicReference<>();
+                // The probe's expiry check parks, then answers as if the old entry's TTL elapsed meanwhile.
+                final ActivityPrint pausing = Mockito.spy(oldEntry.activityPrint);
+                Mockito.doAnswer(invocation -> {
+                    if (Thread.currentThread() != probeThread.get()) {
+                        return invocation.callRealMethod();
+                    }
+                    parked.countDown();
+                    assertTrue(release.await(5, TimeUnit.SECONDS));
+                    return true;
+                }).when(pausing).isExpired();
+                setEntryActivityPrint(oldEntry, pausing);
+
+                final Future<Boolean> probe = pool.submit(() -> {
+                    probeThread.set(Thread.currentThread());
+                    return cache.containsKey("k");
+                });
+                assertTrue(parked.await(5, TimeUnit.SECONDS), "the probe must pass the freed check of the still-live entry");
+                assertTrue(cache.put("k", new byte[] { 2 }));
+                assertTrue(oldEntry.freed);
+                release.countDown();
+
+                assertTrue(probe.get(5, TimeUnit.SECONDS), "a key with a live value throughout must not probe as absent");
+            } finally {
+                release.countDown();
+                pool.shutdownNow();
+                pool.awaitTermination(5, TimeUnit.SECONDS);
+                cache.close();
+            }
+        }
+    }
+
+    /**
+     * Races between the vacate pass's second (eviction) pass and concurrent reads and writes. The pass
+     * iterates the index in bin order, so {@link HashedKey}s with small fixed hash codes fix the order in
+     * which it reaches them, and a key can park the pass inside its removal, between the pass's access-time
+     * check and the key's lock.
+     */
+    @Nested
+    class EvictionRaces {
+
+        @Test
+        void anEntryReadJustBeforeThePassEvictsItIsSpared() throws Exception {
+            final OffHeapCache<HashedKey, byte[]> cache = OffHeapCache.<HashedKey, byte[]> builder().capacityInMB(1).evictDelay(0).vacatingFactor(0.2f).build();
+            final HashedKey first = new HashedKey(0);
+
+            try {
+                // 128 8192-byte entries fill the 1 MB segment; 20% of 128 is 25. Key i was last read (128 - i)
+                // seconds ago, so the least recently accessed key is also the first one the pass reaches.
+                final long now = System.currentTimeMillis();
+                for (int i = 0; i < 128; i++) {
+                    final HashedKey key = i == 0 ? first : new HashedKey(i);
+                    assertTrue(cache.put(key, new byte[8192]));
+                    setActivityTime(entriesOf(cache).get(key).activityPrint, "lastAccessTime", now - (128 - i) * 1_000L);
+                }
+
+                first.parkNextHashByAThreadOtherThan(Thread.currentThread());
+                assertFalse(cache.put(new HashedKey(1_000), new byte[8192]), "the segment is full: this put fails and schedules a vacate");
+                assertTrue(first.parked.await(5, TimeUnit.SECONDS), "the pass must reach its first victim");
+                assertNotNull(cache.getOrNull(first), "the victim is still readable before the pass takes its lock");
+                first.release.countDown();
+
+                final AtomicBoolean vacating = vacatingGateOf(cache);
+                awaitCondition("vacate pass finished", () -> !vacating.get());
+                assertTrue(cache.containsKey(first), "an entry read before its eviction took effect must be spared");
+                assertEquals(24L, cache.stats().evictionCount(), "the spared victim is not replaced by a more recently accessed entry");
+            } finally {
+                first.release.countDown();
+                cache.close();
+            }
+        }
+
+        /**
+         * With vacatingFactor 1 every candidate is a victim. A same-key replacement installed after the
+         * first pass is not a candidate and must survive the second.
+         */
+        @Test
+        void aReplacementWrittenAfterTheFirstPassIsNotEvicted() throws Exception {
+            final OffHeapCache<HashedKey, byte[]> cache = OffHeapCache.<HashedKey, byte[]> builder().capacityInMB(1).evictDelay(0).vacatingFactor(1f).build();
+            final HashedKey first = new HashedKey(0);
+
+            try {
+                final HashedKey[] keys = new HashedKey[128];
+                final long longAgo = System.currentTimeMillis() - 10_000L;
+                for (int i = 0; i < 128; i++) {
+                    keys[i] = i == 0 ? first : new HashedKey(i);
+                    assertTrue(cache.put(keys[i], new byte[8192]));
+                    setActivityTime(entriesOf(cache).get(keys[i]).activityPrint, "lastAccessTime", longAgo);
+                }
+
+                first.parkNextHashByAThreadOtherThan(Thread.currentThread());
+                assertFalse(cache.put(new HashedKey(1_000), new byte[8192]), "the segment is full: this put fails and schedules a vacate");
+                assertTrue(first.parked.await(5, TimeUnit.SECONDS), "the pass must finish its first pass and reach its first victim");
+
+                cache.remove(keys[50]); // makes room for the replacement
+                final byte[] replacement = new byte[8192];
+                replacement[0] = 42;
+                assertTrue(cache.put(keys[100], replacement));
+                first.release.countDown();
+
+                final AtomicBoolean vacating = vacatingGateOf(cache);
+                awaitCondition("vacate pass finished", () -> !vacating.get());
+                assertArrayEquals(replacement, cache.getOrNull(keys[100]), "a value written after the pass selected its victims must survive it");
+                assertFalse(cache.containsKey(keys[99]), "the candidates themselves are all evicted");
+            } finally {
+                first.release.countDown();
+                cache.close();
+            }
+        }
+    }
+
+    /**
+     * A key with a fixed hash code, so the index iterates such keys in hash order, that can park the next
+     * hash computed on any thread other than a given one (a removal hashes its key before locking it).
+     */
+    private static final class HashedKey {
+        final int hash;
+        final CountDownLatch parked = new CountDownLatch(1);
+        final CountDownLatch release = new CountDownLatch(1);
+        private volatile Thread exempt;
+
+        HashedKey(final int hash) {
+            this.hash = hash;
+        }
+
+        void parkNextHashByAThreadOtherThan(final Thread thread) {
+            exempt = thread;
+        }
+
+        @Override
+        public int hashCode() {
+            final Thread thread = exempt;
+
+            if (thread != null && Thread.currentThread() != thread) {
+                exempt = null;
+                parked.countDown();
+                try {
+                    release.await(5, TimeUnit.SECONDS);
+                } catch (final InterruptedException e) {
+                    Thread.currentThread().interrupt();
+                }
+            }
+
+            return hash;
+        }
+
+        @Override
+        public boolean equals(final Object obj) {
+            return obj instanceof final HashedKey other && other.hash == hash;
+        }
+
+        @Override
+        public String toString() {
+            return "HashedKey(" + hash + ")";
+        }
+    }
+
+    /** Replaces an entry's final {@code activityPrint}, e.g. with a spy that pauses inside {@code isExpired()}. */
+    private static void setEntryActivityPrint(final AbstractOffHeapCache.Entry<?> entry, final ActivityPrint activityPrint)
+            throws ReflectiveOperationException {
+        final Field field = AbstractOffHeapCache.Entry.class.getDeclaredField("activityPrint");
+        field.setAccessible(true);
+        field.set(entry, activityPrint);
     }
 }

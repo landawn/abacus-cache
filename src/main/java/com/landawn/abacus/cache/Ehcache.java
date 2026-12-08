@@ -140,7 +140,10 @@ public class Ehcache<K, V> extends AbstractCache<K, V> {
      * }</pre>
      *
      * @param key the cache key whose associated value is to be returned (must not be {@code null})
-     * @return the value associated with the specified key, or {@code null} if not found, expired, or evicted
+     * @return the value associated with the specified key, or {@code null} if not found, expired, or evicted.
+     *         Without a cache loader, Ehcache's default (robust) resilience strategy also turns an internal
+     *         store failure ({@code StoreAccessException}) into {@code null} instead of throwing; with a
+     *         loader, that strategy answers from the loader instead
      * @throws IllegalStateException if the cache has been closed, or if the underlying Ehcache instance is not
      *         available (for example, it was removed from or closed with its {@code CacheManager})
      * @throws IllegalArgumentException if {@code key} is {@code null}
@@ -273,7 +276,8 @@ public class Ehcache<K, V> extends AbstractCache<K, V> {
      * @return {@code true} if the cache currently has a live (non-expired) mapping for the specified
      *         key; {@code false} otherwise. An entry that has passed its expiry is reported as absent,
      *         and the check does not count as an access for time-to-idle purposes, so it does not
-     *         extend the entry's lifetime.
+     *         extend the entry's lifetime. It never consults a cache loader, and an internal store
+     *         failure handled by Ehcache's default resilience strategy is also reported as {@code false}.
      * @throws IllegalStateException if the cache has been closed, or if the underlying Ehcache instance is not
      *         available (for example, it was removed from or closed with its {@code CacheManager})
      * @throws IllegalArgumentException if {@code key} is {@code null}
@@ -647,8 +651,9 @@ public class Ehcache<K, V> extends AbstractCache<K, V> {
     /**
      * Closes this wrapper and releases its reference to the underlying Ehcache instance.
      * The underlying Ehcache instance is NOT cleared or disposed
-     * because its lifecycle is owned by the {@code CacheManager} that created it —
-     * multiple wrappers may share the same Ehcache instance, and the manager is free to
+     * because its lifecycle is owned by the {@code CacheManager} that created it (or, for a
+     * {@code UserManagedCache}, by the code that built it) —
+     * multiple wrappers may share the same Ehcache instance, and its owner is free to
      * keep using it directly after this wrapper is closed. After closing, supported entry
      * operations reject calls with {@link IllegalStateException}; {@link #isClosed()} remains
      * available, while {@link #keySet()} and {@link #size()} remain unsupported.

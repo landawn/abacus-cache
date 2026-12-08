@@ -144,8 +144,9 @@ public class MemcachedLock<K, V> implements AutoCloseable {
      * @param serverUrl one or more {@code host:port} addresses separated by commas, whitespace,
      *                  or both; must not be {@code null}, empty, or blank
      * @throws IllegalArgumentException if {@code serverUrl} is {@code null}, empty, or blank, contains
-     *         no valid {@code host:port} addresses (e.g., a missing or out-of-range port), or names a host
-     *         that cannot be resolved (rejected before any client connection resources are created)
+     *         no valid {@code host:port} addresses (e.g., a missing or out-of-range port), contains an
+     *         address with port {@code 0}, or names a host that cannot be resolved (rejected before any
+     *         client connection resources are created)
      * @throws UncheckedIOException if creating the local client selector or sockets fails. Because connections
      *         are established asynchronously by the underlying SpyMemcached IO thread, a resolvable but unreachable or down server
      *         does <b>not</b> fail construction; operations against it fail later with timeouts.
@@ -981,6 +982,9 @@ public class MemcachedLock<K, V> implements AutoCloseable {
      * <li>Absent eviction, restart, failover, or a global flush, leases remain until they expire
      *     or are explicitly unlocked</li>
      * <li>Always unlock resources before closing the lock instance</li>
+     * <li>The client shuts down immediately, without waiting for operations in flight on other threads:
+     *     a release that has not completed when {@code close()} runs may never reach the server, leaving
+     *     that lease held until it expires</li>
      * <li>After close(), acquisition/status/value/release operations throw
      *     {@link IllegalStateException}; {@link #unlockQuietly(Object)} returns {@code false}</li>
      * </ul>

@@ -59,6 +59,7 @@ import com.landawn.abacus.annotation.MayReturnNull;
  * @param <T> the type of objects to be cached
  * @see SpyMemcached
  * @see JRedis
+ * @see JRedisCluster
  * @see DistributedCache
  */
 public interface DistributedCacheClient<T> {

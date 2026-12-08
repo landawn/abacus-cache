@@ -51,6 +51,10 @@ import com.landawn.abacus.util.N;
  * ({@link System#currentTimeMillis()}, via the pool's {@code ActivityPrint}), so stepping the system
  * clock forward can expire entries early, and stepping it back delays their expiration by the same amount.
  *
+ * <p><b>Concurrency:</b> the default pool guards its entries with a single lock, so every entry
+ * operation, reads included, is serialized and throughput does not grow with the number of threads.
+ * For read-heavy workloads under high concurrency, prefer {@link CaffeineCache}.
+ *
  * <p>Example of an application-wide cache:
  * <pre>{@code
  * // Create cache with 1000 max entries, 60 second eviction delay

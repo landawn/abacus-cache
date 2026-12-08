@@ -121,8 +121,10 @@ import lombok.experimental.Accessors;
  * <p><b>Thread Safety:</b> This cache is thread-safe for concurrent reads, writes, removals, and
  * statistics queries. {@link #close()} coordinates with in-flight operations and cannot be called
  * reentrantly from a cache callback (serializer, deserializer, store selector, promotion predicate,
- * or {@link OffHeapStore} method), which throws {@link IllegalStateException}. (For the builder's
- * own thread safety, see {@link Builder}.)
+ * or {@link OffHeapStore} method), which throws {@link IllegalStateException}. Only in the store
+ * calls that {@code close()} itself makes (removing disk-backed entries, closing the store) does
+ * such a call return at once instead, the cache already being closed. (For the builder's own thread
+ * safety, see {@link Builder}.)
  *
  * @param <K> the type of keys used to identify cache entries
  * @param <V> the type of values stored in the cache
@@ -553,11 +555,13 @@ public class ForeignMemoryOffHeapCache<K, V> extends AbstractOffHeapCache<K, V> 
      * <p><b>&#9888;&#65039; Store ownership:</b> A built cache assumes ownership of its configured
      * {@link OffHeapStore} and closes it during explicit early shutdown or from the cache's JVM
      * shutdown hook. If {@link #build()} fails after the native memory was allocated (a
-     * {@link RejectedExecutionException} or {@link IllegalStateException}), the store is closed as
-     * part of that cleanup; a failure before or during the allocation (an invalid argument or an
-     * {@link OutOfMemoryError}) leaves it open and owned by the caller. Give a store to one cache
-     * only: calling {@code build()} again on a builder that holds a store hands the same store to a
-     * second owner, which shares its key namespace and closes it independently.
+     * {@link RejectedExecutionException} from scheduling maintenance, an {@link IllegalStateException}
+     * from registering the shutdown hook, or an {@link Error} raised in between), the store is closed
+     * as part of that cleanup; a failure before or during the allocation (an invalid argument, or an
+     * {@link OutOfMemoryError} sizing the segment table or allocating the native region) leaves it
+     * open and owned by the caller. Give a store to one cache only: calling {@code build()} again on
+     * a builder that holds a store hands the same store to a second owner, which shares its key
+     * namespace and closes it independently.
      *
      * <p><b>Default Values:</b>
      * <ul>

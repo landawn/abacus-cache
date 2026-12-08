@@ -17,12 +17,15 @@ import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.times;
 import static org.mockito.Mockito.verify;
 import static org.mockito.Mockito.verifyNoInteractions;
+import static org.mockito.Mockito.verifyNoMoreInteractions;
 import static org.mockito.Mockito.when;
 
 import java.nio.charset.StandardCharsets;
 import java.util.Base64;
 import java.util.List;
 import java.util.Optional;
+import java.util.concurrent.ExecutionException;
+import java.util.concurrent.TimeUnit;
 
 import org.apache.logging.log4j.Level;
 import org.junit.jupiter.api.Test;
@@ -53,6 +56,18 @@ class DistributedCacheTest {
         final DistributedCacheClient<String> client = newClient();
         assertThrows(IllegalArgumentException.class, () -> new DistributedCache<>(client, prefix));
         verifyNoInteractions(client);
+    }
+
+    /** The shared prefix rule CacheFactory applies before building a client: null normalizes to "", valid prefixes pass through. */
+    @Test
+    void checkKeyPrefixNormalizesNullAndReportsTheOffendingIndex() {
+        assertEquals("", DistributedCache.checkKeyPrefix(null));
+        assertEquals("", DistributedCache.checkKeyPrefix(""));
+        final String prefix = "tenant:1:";
+        assertSame(prefix, DistributedCache.checkKeyPrefix(prefix));
+
+        final IllegalArgumentException failure = assertThrows(IllegalArgumentException.class, () -> DistributedCache.checkKeyPrefix("ab c"));
+        assertTrue(failure.getMessage().contains("found char 32 at index 2"), failure.getMessage());
     }
 
     // Key encoding and validation
@@ -358,6 +373,29 @@ class DistributedCacheTest {
         assertThrows(IllegalStateException.class, () -> cache.put("k", "v", 0, 0));
         assertThrows(IllegalStateException.class, () -> cache.remove("k"));
         assertThrows(IllegalStateException.class, cache::clear);
+    }
+
+    /**
+     * The lifecycle check runs before argument validation, so a closed cache reports its closed state
+     * even for an invalid key, and the asynchronous wrappers return a future that fails with that
+     * {@link IllegalStateException} instead of throwing at the call site (as close() documents).
+     */
+    @Test
+    void closedStateIsReportedBeforeArgumentValidationAndThroughAsyncFutures() throws Exception {
+        final DistributedCacheClient<String> client = newClient();
+        final DistributedCache<String, String> cache = new DistributedCache<>(client);
+        cache.close();
+
+        assertThrows(IllegalStateException.class, () -> cache.getOrNull(null));
+        assertThrows(IllegalStateException.class, () -> cache.containsKey(null));
+        assertThrows(IllegalStateException.class, () -> cache.put(null, "v", 0, 0));
+        assertThrows(IllegalStateException.class, () -> cache.remove(null));
+
+        final ExecutionException asyncFailure = assertThrows(ExecutionException.class, () -> cache.asyncGetOrNull("k").get(5, TimeUnit.SECONDS));
+        assertTrue(asyncFailure.getCause() instanceof IllegalStateException, () -> "unexpected cause: " + asyncFailure.getCause());
+
+        verify(client).disconnect();
+        verifyNoMoreInteractions(client);
     }
 
     @SuppressWarnings("unchecked")

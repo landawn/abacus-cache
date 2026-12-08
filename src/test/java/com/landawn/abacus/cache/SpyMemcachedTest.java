@@ -1145,6 +1145,39 @@ class SpyMemcachedTest {
     }
 
     /**
+     * Interleaved repetitions are dropped in place: the dispatched keys keep their first-occurrence
+     * order, the caller's array and list are left untouched, and a key without repetitions is
+     * dispatched from the unmodified private copy.
+     */
+    @Test
+    @SuppressWarnings("unchecked")
+    void bulkReadsCompactInterleavedDuplicatesInFirstOccurrenceOrder() throws Exception {
+        final MemcachedClient delegate = mock(MemcachedClient.class);
+        final SpyMemcached<Object> client = clientWithDelegate(delegate);
+        final BulkFuture<Map<String, Object>> future = mock(BulkFuture.class);
+        when(future.get(25L, TimeUnit.MILLISECONDS)).thenReturn(Map.of());
+        when(delegate.asyncGetBulk(Mockito.<Collection<String>> any())).thenReturn(future);
+        when(delegate.asyncGetBulk(any(String[].class))).thenReturn(future);
+
+        final String[] array = { "a", "b", "a", "c", "b", "b", "d", "a" };
+        client.getBulk(array);
+        final List<String> list = new ArrayList<>(Arrays.asList(array));
+        client.getBulk(list);
+        client.getBulk("x", "y", "z");
+
+        final ArgumentCaptor<String[]> arrays = ArgumentCaptor.forClass(String[].class);
+        verify(delegate, times(2)).asyncGetBulk(arrays.capture());
+        assertArrayEquals(new String[] { "a", "b", "c", "d" }, arrays.getAllValues().get(0));
+        assertArrayEquals(new String[] { "x", "y", "z" }, arrays.getAllValues().get(1));
+        final ArgumentCaptor<Collection<String>> collections = ArgumentCaptor.forClass(Collection.class);
+        verify(delegate).asyncGetBulk(collections.capture());
+        assertEquals(List.of("a", "b", "c", "d"), new ArrayList<>(collections.getValue()));
+
+        assertArrayEquals(new String[] { "a", "b", "a", "c", "b", "b", "d", "a" }, array, "the caller's array is not modified");
+        assertEquals(Arrays.asList("a", "b", "a", "c", "b", "b", "d", "a"), list, "the caller's list is not modified");
+    }
+
+    /**
      * A {@link java.util.Set} of keys skips deduplication (it cannot repeat a key) but every element is
      * still validated, and its copy is dispatched in iteration order.
      */

@@ -120,7 +120,7 @@ class MemcachedLockIT {
      * existing callers keep working until the aliases are removed.
      */
     @Test
-    @SuppressWarnings("deprecation")
+    @SuppressWarnings("removal") // the aliases are deprecated for removal; "deprecation" does not cover that warning
     void deprecatedAliasesDelegateToNewNames() {
         assertTrue(lock.lock("dep", 10_000), "deprecated lock() should still acquire");
         assertTrue(lock.isLocked("dep"));

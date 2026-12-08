@@ -100,8 +100,10 @@ public abstract class AbstractCache<K, V> implements Cache<K, V> {
      * handle asynchronous cache operations without overwhelming the system.
      * Core pool size is {@code max(64, CPU_CORES * 8)} and the configured maximum is
      * {@code max(128, CPU_CORES * 16)}; because the work queue is unbounded, the pool never
-     * grows beyond the core size (the maximum is effectively unused). Idle threads are reclaimed
-     * after 180 seconds. Worker threads are daemon threads and the pool is shut down
+     * grows beyond the core size (the maximum is effectively unused). Below the core size every
+     * submission starts a new thread even when others are idle, so strictly sequential asynchronous
+     * calls can also grow the pool to that size. Idle threads are reclaimed after 180 seconds.
+     * Worker threads are daemon threads and the pool is shut down
      * by a JVM exit hook, so an application that only used async cache operations can
      * still exit normally. That hook stops accepting new tasks and then waits up to 120 seconds
      * for queued and running ones to finish, so a backlog of slow backend calls can delay JVM

@@ -19,8 +19,10 @@ import static org.mockito.Mockito.mock;
 
 import java.lang.reflect.Field;
 import java.nio.charset.StandardCharsets;
+import java.util.List;
 import java.util.Map;
 import java.util.concurrent.ConcurrentHashMap;
+import java.util.concurrent.CopyOnWriteArrayList;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
@@ -28,6 +30,7 @@ import java.util.concurrent.Future;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicLong;
+import java.util.concurrent.atomic.AtomicReference;
 
 import org.junit.jupiter.api.Test;
 import org.mockito.MockedStatic;
@@ -161,17 +164,9 @@ class OffHeapCacheTest {
     }
 
     /**
-     * Regression test for the "no expiration" contract bug in AbstractOffHeapCache.put().
-     *
-     * <p>The OffHeapCache Builder javadoc documents {@code defaultLiveTime}/{@code defaultMaxIdleTime}
-     * of {@code 0} (the Builder default) as "no TTL expiration" / "no idle timeout". But
-     * {@code put(key, value)} forwards those defaults to {@code put(key, value, 0, 0)}, which built a
-     * Wrapper whose underlying {@code ActivityPrint} throws {@code IllegalArgumentException} for any
-     * value {@code <= 0}.
-     *
-     * <p>Before the fix: a default-built cache threw {@code IllegalArgumentException} on the simple
-     * {@code put(key, value)} call. After the fix: non-positive live/idle times are treated as
-     * "no expiration" and the entry is stored and retrievable.
+     * The Builder's default {@code defaultLiveTime}/{@code defaultMaxIdleTime} of {@code 0}, and any
+     * explicit non-positive live/idle time, mean "no expiration": the put stores a retrievable entry
+     * even though the underlying {@code ActivityPrint} itself rejects values {@code <= 0}.
      */
     @Test
     void putWithDefaultZeroExpirationDoesNotThrow() {
@@ -205,6 +200,10 @@ class OffHeapCacheTest {
 
     @Test
     void constructorFailureAfterAllocateDeallocatesNativeMemoryWithoutNpe() {
+        // Initialize the shared scheduler before Runtime is mocked: its static initializer registers
+        // a shutdown hook through Runtime too, and would fail inside the mocked scope.
+        assertNotNull(AbstractOffHeapCache.SCHEDULED_EXECUTOR);
+
         final Runtime runtime = mock(Runtime.class);
         final IllegalStateException shutdownFailure = new IllegalStateException("JVM shutting down");
         doThrow(shutdownFailure).when(runtime).addShutdownHook(any(Thread.class));
@@ -277,6 +276,12 @@ class OffHeapCacheTest {
         assertThrows(IllegalStateException.class, () -> cache.copyToMemory(cache.baseAddress, new byte[1], 0, 1));
         assertThrows(IllegalStateException.class, () -> cache.copyFromMemory(cache.baseAddress, new byte[1], 0, 1));
         assertThrows(IllegalStateException.class, cache::deallocate);
+
+        // Bounds are checked before deallocation, the precedence ForeignMemoryOffHeapCache's
+        // MemorySegment.copy applies: an out-of-range copy reports IndexOutOfBoundsException on both.
+        assertThrows(IndexOutOfBoundsException.class, () -> cache.copyToMemory(end, new byte[1], 0, 1));
+        assertThrows(IndexOutOfBoundsException.class, () -> cache.copyFromMemory(end, new byte[1], 0, 1));
+        assertThrows(IndexOutOfBoundsException.class, () -> cache.copyToMemory(cache.baseAddress, new byte[1], -1, 1));
     }
 
     /**
@@ -416,16 +421,11 @@ class OffHeapCacheTest {
     }
 
     /**
-     * Regression coverage for the pooled-buffer handling on the serialization-failure path in
-     * {@code AbstractOffHeapCache.put()}. The pooled {@code ByteArrayOutputStream} is obtained
-     * before the main try/finally that recycles it, so a serializer that throws used to skip
-     * {@code Objectory.recycle(os)} and leak the pooled buffer. The fix recycles the buffer on the
-     * failure path and nulls the reference so the outer finally cannot double-recycle it.
-     *
-     * <p>This test drives many serialization failures interleaved with successful puts/gets: the
-     * serializer exception must propagate cleanly, and—critically—the shared Objectory buffer pool
-     * must not be corrupted (a double-recycle could hand a still-referenced buffer to a later
-     * successful put), so every interleaved normal put/get must round-trip correctly.
+     * A throwing serializer propagates its exception out of {@code put()}, and the pooled
+     * serialization buffer is recycled exactly once on that path: many serialization failures
+     * interleaved with successful puts/gets must leave the shared buffer pool intact (a leaked or
+     * doubly recycled buffer could hand a still-referenced array to a later put), so every
+     * interleaved normal put/get round-trips.
      */
     @Test
     void putSerializerThrowsPropagatesAndCacheStaysUsable() {
@@ -453,13 +453,9 @@ class OffHeapCacheTest {
     }
 
     /**
-     * Regression test for the array-retention hazard on the disk-spill path.
-     *
-     * <p>When the serialized size exactly matched the buffer length (always true for {@code byte[]}
-     * values), {@code putToDisk()} handed the CALLER'S OWN array to {@code OffHeapStore.put}. The
-     * OffHeapStore contract leaves defensive copying implementation-specific, so a store that
-     * retains the array (like this in-memory one) saw its cached bytes silently change when the
-     * caller later mutated the array. The fix always passes a private copy.
+     * The disk-spill path always hands the store a private copy, never the caller's own
+     * {@code byte[]}: the OffHeapStore contract lets a store retain the array it receives (as this
+     * in-memory one does), so a later mutation of the caller's array must not change the cached bytes.
      */
     @Test
     void putToDiskHandsStoreAPrivateCopy() {
@@ -609,7 +605,7 @@ class OffHeapCacheTest {
     }
 
     @Test
-    void missingDiskBytesNotCountedAsDiskHitAndStaleWrapperRemoved() {
+    void missingDiskBytesNotCountedAsDiskHitAndStaleMappingRemoved() {
         final Map<String, byte[]> memStore = new ConcurrentHashMap<>();
 
         final OffHeapStore<String> inMemoryStore = new OffHeapStore<>() {
@@ -652,9 +648,9 @@ class OffHeapCacheTest {
             assertNull(diskCache.get(key).orElse(null));
 
             final var stats = diskCache.stats();
-            assertFalse(diskCache.containsKey(key), "the stale pool wrapper must be removed after the store reports missing bytes");
+            assertFalse(diskCache.containsKey(key), "the stale mapping must be removed after the store reports missing bytes");
             assertEquals(1L, stats.getCount());
-            assertEquals(0L, stats.hitCount(), "a get that returned no value must not remain classified as a pool-level hit");
+            assertEquals(0L, stats.hitCount(), "a get that returned no value must not be classified as a hit");
             assertEquals(1L, stats.missCount(), "a confirmed backing-store miss must be reflected in cache miss statistics");
             assertEquals(0L, stats.hitCountFromDisk());
             assertEquals(0L, stats.sizeOnDisk());
@@ -666,19 +662,10 @@ class OffHeapCacheTest {
     }
 
     /**
-     * Regression coverage for the "return inside finally" exception-swallowing bug in
-     * {@code AbstractOffHeapCache.put()}. The put body's {@code finally} block ended with a bare
-     * {@code return false} whenever no wrapper was produced. A {@code return} executed in a
-     * {@code finally} silently discards any exception propagating out of the {@code try}, so an
-     * {@code offHeapStore.put()} that threw (or any copy/allocation failure inside the try) was
-     * converted into a silent {@code put == false} instead of surfacing the real error — the value
-     * was dropped with no signal that the disk store was broken.
-     *
-     * <p>After the fix the "could not store" handling (vacate + {@code return false}) was moved out
-     * of the {@code finally}, so a genuine exception now propagates while the {@code finally} still
-     * releases any allocated slots. This test forces the disk-only path with a store that throws for
-     * "BOOM" keys and succeeds for "ok" keys: the throw must propagate out of {@code put()}, and the
-     * cache must stay fully usable (every interleaved normal put/get round-trips).
+     * A throwing {@code OffHeapStore.put()} propagates out of {@code put()} instead of being reported
+     * as a plain {@code false}, which would hide a broken store. The disk-only path is forced with a
+     * store that throws for "BOOM" keys and succeeds for "ok" keys: every throw must propagate, and
+     * the cache must stay fully usable (every interleaved normal put/get round-trips).
      */
     @Test
     void putOffHeapStoreThrowsPropagatesAndCacheStaysUsable() {
@@ -718,8 +705,7 @@ class OffHeapCacheTest {
             for (int i = 0; i < 200; i++) {
                 final int n = i;
                 final byte[] boom = new byte[128];
-                // A throwing offHeapStore.put must propagate out of put() (it used to be silently
-                // swallowed as `return false` by the return-in-finally).
+                // A throwing offHeapStore.put must propagate out of put(), not become `false`.
                 assertThrows(IllegalStateException.class, () -> c.put("BOOM" + n, boom));
                 // ...and the cache must stay usable: a normal disk-only put/get round-trips.
                 final byte[] ok = ("value" + n).getBytes(StandardCharsets.UTF_8);
@@ -792,12 +778,9 @@ class OffHeapCacheTest {
     }
 
     /**
-     * Regression test for disk-byte ownership across same-key replacements.
-     *
-     * <p>The offHeapStore is keyed by the cache key alone, so when a put replaces an existing
-     * disk-spilled entry, the replaced wrapper must not delete the store bytes that now belong to
-     * the replacing wrapper. Ownership is now tracked per key: replacement transfers it, reads of
-     * the current entry succeed, and removing the entry deletes the store bytes exactly once.
+     * Disk-byte ownership across same-key replacements: the store is keyed by the cache key alone,
+     * so retiring a replaced disk entry must not delete the bytes the replacing entry just wrote under
+     * that key. Reads of the current entry succeed, and removing it deletes the store bytes.
      */
     @Test
     void putToDiskReplacementKeepsCurrentBytesAndRemoveDeletesThem() {
@@ -904,6 +887,75 @@ class OffHeapCacheTest {
         }
     }
 
+    /**
+     * Documented reentrancy rule: a store method that calls {@code cache.close()} gets an
+     * {@link IllegalStateException} when an ordinary operation (here {@code remove}) invoked it, but
+     * the store calls made by {@code close()} itself see such a call return at once.
+     */
+    @Test
+    void storeCallingCloseFailsDuringOperationsButReturnsDuringClose() {
+        final Map<String, byte[]> memStore = new ConcurrentHashMap<>();
+        final AtomicReference<OffHeapCache<String, byte[]>> cacheRef = new AtomicReference<>();
+        final List<Object> removeOutcomes = new CopyOnWriteArrayList<>();
+        final List<Object> closeOutcomes = new CopyOnWriteArrayList<>();
+        final OffHeapStore<String> reentrantStore = new OffHeapStore<>() {
+            @Override
+            public boolean put(final String key, final byte[] value) {
+                memStore.put(key, value);
+                return true;
+            }
+
+            @Override
+            public byte[] get(final String key) {
+                return memStore.get(key);
+            }
+
+            @Override
+            public boolean remove(final String key) {
+                removeOutcomes.add(closeOutcome());
+                return memStore.remove(key) != null;
+            }
+
+            @Override
+            public void close() {
+                closeOutcomes.add(closeOutcome());
+            }
+
+            private Object closeOutcome() {
+                try {
+                    cacheRef.get().close();
+                    return "returned";
+                } catch (final RuntimeException e) {
+                    return e;
+                }
+            }
+        };
+
+        final OffHeapCache<String, byte[]> cache = OffHeapCache.<String, byte[]> builder()
+                .capacityInMB(1)
+                .evictDelay(0)
+                .offHeapStore(reentrantStore)
+                .storeSelector((k, v, size) -> 2)
+                .build();
+        cacheRef.set(cache);
+
+        try {
+            assertTrue(cache.put("removed", new byte[] { 1 }));
+            cache.remove("removed");
+            assertEquals(1, removeOutcomes.size());
+            assertTrue(removeOutcomes.get(0) instanceof IllegalStateException, String.valueOf(removeOutcomes.get(0)));
+            assertFalse(cache.isClosed());
+
+            assertTrue(cache.put("closed", new byte[] { 2 }));
+        } finally {
+            cache.close();
+        }
+
+        assertEquals(List.of("returned", "returned"), List.of(removeOutcomes.get(1), closeOutcomes.get(0)));
+        assertTrue(cache.isClosed());
+        assertTrue(memStore.isEmpty());
+    }
+
     // Memory replacement
 
     /**
@@ -946,16 +998,9 @@ class OffHeapCacheTest {
     // Statistics and concurrency
 
     /**
-     * Regression test for the totalDataSize double-counting bug in AbstractOffHeapCache.put().
-     *
-     * <p>StoreWrapper's constructor already accounts for totalDataSize, but put() also added it
-     * unconditionally for every wrapper type, while StoreWrapper.destroy() only subtracts it once.
-     * As a result, for every disk-stored entry the reported dataSize was double the real value and
-     * never reconciled (it leaked permanently).
-     *
-     * <p>Before the fix: after a single disk-only put, stats().dataSize() == 2 * dataSizeOnDisk(),
-     * and after removing the entry dataSize() stays non-zero. After the fix dataSize() ==
-     * dataSizeOnDisk() and returns to 0 once the entry is removed.
+     * A disk-stored entry is counted exactly once in {@code dataSize} (which covers both tiers):
+     * after a single disk-only put {@code dataSize() == dataSizeOnDisk()}, and both return to 0 once
+     * the entry is removed.
      */
     @Test
     void diskEntriesAreCountedOnceInDataSize() {
@@ -1014,17 +1059,10 @@ class OffHeapCacheTest {
     }
 
     /**
-     * Regression test for the LongSummaryStatistics race in
-     * {@link com.landawn.abacus.cache.AbstractOffHeapCache#stats}.
-     *
-     * <p>Before the fix, {@code stats()} read {@code totalWriteToDiskTimeStats} /
-     * {@code totalReadFromDiskTimeStats} without synchronization while concurrent puts/gets
-     * were calling {@code accept(...)} under the same monitor. Because
-     * {@code LongSummaryStatistics} is not thread-safe, the reader could observe a torn
-     * snapshot — e.g. {@code count > 0} but {@code min == Long.MAX_VALUE} (so the produced
-     * {@code MinMaxAvg.min} would be a wildly wrong, huge double). After the fix the reader
-     * snapshots under the same monitor, so {@code min}, {@code max}, and {@code average} are
-     * all consistent with a non-zero count.
+     * Disk-timing statistics sampled by {@link com.landawn.abacus.cache.AbstractOffHeapCache#stats}
+     * while puts record new observations concurrently are always valid: once a write was counted,
+     * {@code min}, {@code max}, and {@code avg} are finite and ordered (a torn sample, such as a
+     * positive count with an unset minimum, must never surface).
      */
     @Test
     void statisticsRemainValidDuringConcurrentDiskWrites() throws Exception {
@@ -1054,7 +1092,7 @@ class OffHeapCacheTest {
                 .defaultLiveTime(1000_000)
                 .defaultMaxIdleTime(1000_000)
                 .offHeapStore(inMemoryStore)
-                .storeSelector((k, v, size) -> 2) // disk only — exercises totalWriteToDiskTimeStats
+                .storeSelector((k, v, size) -> 2) // disk only: every put records a store-write time
                 .statsTimeOnDisk(true)
                 .build();
 

@@ -103,7 +103,8 @@ import redis.clients.jedis.params.SetParams;
  * followed by a successful attempt on another node (the random-node fallback or a slot-cache
  * refresh), Jedis discards that failure, and the command completes with the interrupt lost. A
  * socket read on a platform thread is not interruptible; on a virtual thread, an interrupt closes
- * the connection and the command fails with the interrupt status still set.
+ * the connection and the command fails with the interrupt status still set. {@link #disconnect()}
+ * likewise keeps an interrupt status that was set when it was called (see that method).
  *
  * @param <T> the type of objects to be cached
  * @see JRedis
@@ -413,9 +414,9 @@ abstract class AbstractJedisCacheClient<T> extends AbstractDistributedCacheClien
 
     /**
      * Fetches each distinct key from an already validated and encoded snapshot, one {@code GET} per
-     * key (the Redis Cluster client keeps this: its keys rarely share a hash slot, and Jedis would
-     * split a multi-slot {@code MGET} into per-node commands anyway). Package-private: only
-     * {@link JRedis} overrides it.
+     * key (the Redis Cluster client keeps this: its keys rarely share a hash slot, and Jedis splits a
+     * multi-slot {@code MGET} into one command per run of consecutive same-slot keys anyway).
+     * Package-private: only {@link JRedis} overrides it.
      *
      * @param keyBytesByKey the private, validated snapshot mapping distinct keys to encoded key bytes
      * @return the found non-null values, indexed by key
@@ -494,17 +495,15 @@ abstract class AbstractJedisCacheClient<T> extends AbstractDistributedCacheClien
         final byte[] keyBytes = getKeyBytes(key);
         final byte[] valueBytes = encode(value);
 
-        // Bug fix: clientFor runs inside runCommand, like every other operation's, so a routing
-        // override that fails with a Jedis exception carrying a consumed interrupt gets the
-        // caller's interrupt flag restored.
+        // As in every operation, clientFor runs inside runCommand, so a routing override that fails
+        // with a Jedis exception carrying a consumed interrupt gets the caller's interrupt restored.
         if (liveTime <= 0) {
             // liveTime <= 0 means no expiration, use a plain SET.
             return "OK".equals(runCommand(() -> clientFor(keyBytes).set(keyBytes, valueBytes)));
         }
 
         // SET ... PX atomically sets the value and a millisecond-precision expiration, honoring the
-        // requested liveTime exactly. The previous SET ... EX (seconds) silently rounded sub-second
-        // TTLs up to a full second - 10x or more longer than requested for short-lived entries.
+        // requested liveTime exactly (SET ... EX would round a sub-second TTL up to a whole second).
         return "OK".equals(runCommand(() -> clientFor(keyBytes).set(keyBytes, valueBytes, SetParams.setParams().px(liveTime))));
     }
 
@@ -741,6 +740,12 @@ abstract class AbstractJedisCacheClient<T> extends AbstractDistributedCacheClien
      * Redis clients are intended to be long-lived and shared; this terminal operation is appropriate
      * for optional component or application shutdown, not routine per-request cleanup.
      *
+     * <p><b>Interruption:</b> closing the JVM's last commons-pool2 pool waits (up to 10 seconds by
+     * default) for the shared idle-eviction thread to stop, and commons-pool2 swallows the
+     * {@link InterruptedException} that ends that wait. A caller whose interrupt status is set on
+     * entry therefore skips the wait and still has the status set on return; an interrupt that
+     * arrives while this method is waiting ends the wait but is lost.
+     *
      * <p><b>Thread Safety:</b> This method is thread-safe, but once called, no other operations should be
      * attempted on this client instance from any thread.
      *
@@ -758,7 +763,19 @@ abstract class AbstractJedisCacheClient<T> extends AbstractDistributedCacheClien
         // Publish shutdown before closing potentially slow pools. Operations already in flight are
         // not forcibly cancelled, but no operation beginning after this write may enter a client.
         isShutdown = true;
-        closeClients();
+
+        // Closing the last pool cancels commons-pool2's shared evictor, and EvictionTimer.cancel
+        // swallows the InterruptedException its termination wait throws, clearing the status of an
+        // interrupted caller. Re-assert a status that was set on entry once the clients are closed.
+        final boolean interrupted = Thread.currentThread().isInterrupted();
+
+        try {
+            closeClients();
+        } finally {
+            if (interrupted) {
+                Thread.currentThread().interrupt();
+            }
+        }
     }
 
     /**
@@ -933,8 +950,11 @@ abstract class AbstractJedisCacheClient<T> extends AbstractDistributedCacheClien
      * <p>A payload that is not Kryo data, such as the ASCII digits of a counter written by
      * {@code incr}/{@code decr}, fails with a {@code KryoException}. Kryo data carries no format
      * marker, so other foreign bytes (for example, text written by another Redis client) are not
-     * always detected: they usually fail the same way, but some short strings decode into an
-     * unrelated object (such as an empty {@code OptionalInt}). Some foreign payloads make
+     * always detected: they usually fail the same way, occasionally with another runtime exception
+     * (such as a {@link ClassCastException}), and some short strings decode into an unrelated object
+     * (such as an empty {@code OptionalInt}). Arbitrary binary data can also carry a garbage length
+     * prefix that makes Kryo allocate a huge array, failing with an {@link OutOfMemoryError}, which
+     * is not converted: the stored bytes are trusted input to this client. Some foreign payloads make
      * decoding fail with an {@link IncompatibleClassChangeError}: when the leading bytes resolve to
      * an abstract registered class (the digits {@code '6'} and {@code '9'} map to
      * {@code InputStream}/{@code OutputStream}), Kryo's generated constructor accessor raises an
@@ -954,8 +974,8 @@ abstract class AbstractJedisCacheClient<T> extends AbstractDistributedCacheClien
      *
      * @param bytes the byte array to decode. May be {@code null} or empty.
      * @return the deserialized object, or {@code null} if the byte array is {@code null} or empty
-     * @throws RuntimeException if deserialization fails (a {@code KryoException} for invalid or
-     *         incompatible payloads)
+     * @throws RuntimeException if deserialization fails (usually a {@code KryoException} for invalid
+     *         or incompatible payloads)
      * @see #encode(Object)
      */
     @MayReturnNull

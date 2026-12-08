@@ -199,6 +199,21 @@ class CacheFactoryTest {
             assertThrows(IllegalArgumentException.class, () -> CacheFactory.createDistributedCache((DistributedCacheClient<Object>) null, "p:", 50, 2000));
         }
 
+        /**
+         * Ownership of a caller-supplied client transfers only on success: unlike the createCache DSL,
+         * which disconnects the client it built itself, a rejected argument leaves the caller's client untouched.
+         */
+        @Test
+        void rejectedArgumentsLeaveTheCallersClientConnected() {
+            @SuppressWarnings("unchecked")
+            final DistributedCacheClient<Object> client = Mockito.mock(DistributedCacheClient.class);
+
+            assertThrows(IllegalArgumentException.class, () -> CacheFactory.createDistributedCache(client, "bad prefix"));
+            assertThrows(IllegalArgumentException.class, () -> CacheFactory.createDistributedCache(client, "p:", -1, 2000));
+            assertThrows(IllegalArgumentException.class, () -> CacheFactory.createDistributedCache(client, "p:", 50, -1));
+            Mockito.verifyNoInteractions(client);
+        }
+
         /** A null key prefix means "no prefix" (null-as-default), identical to an empty prefix. */
         @Test
         void createDistributedCacheNullKeyPrefixMeansNoPrefix() {
@@ -286,16 +301,31 @@ class CacheFactoryTest {
                 if (cleanupFails) {
                     Mockito.doThrow(cleanupFailure).when(client).disconnect();
                 }
-            })) {
-                final IllegalArgumentException failure = assertThrows(IllegalArgumentException.class,
-                        () -> CacheFactory.createCache("Memcached(127.0.0.1:11211,bad prefix)"));
-                assertTrue(failure.getMessage().contains("keyPrefix"));
+            });
+                 MockedConstruction<DistributedCache> wrappers = failingWrapperConstruction()) {
+                final RuntimeException failure = assertThrows(RuntimeException.class, () -> CacheFactory.createCache("Memcached(127.0.0.1:11211,prefix:)"));
+                assertSame(WRAPPER_FAILURE, rootCause(failure));
                 assertEquals(1, clients.constructed().size());
                 Mockito.verify(clients.constructed().get(0)).disconnect();
                 assertEquals(cleanupFails ? 1 : 0, failure.getSuppressed().length);
                 if (cleanupFails) {
                     assertSame(cleanupFailure, failure.getSuppressed()[0]);
                 }
+            }
+        }
+
+        /**
+         * An invalid key prefix is rejected before the client is built, so no connection, I/O thread, or
+         * DNS lookup is started for a specification that can never yield a cache.
+         */
+        @ParameterizedTest
+        @ValueSource(strings = { "Memcached(127.0.0.1:11211,bad prefix)", "Memcached(127.0.0.1:11211,bad prefix,1000)",
+                "Memcached(127.0.0.1:11211,\"café:\",1000)" })
+        void invalidKeyPrefixIsRejectedBeforeTheClientIsBuilt(final String spec) {
+            try (MockedConstruction<SpyMemcached> clients = Mockito.mockConstruction(SpyMemcached.class)) {
+                final IllegalArgumentException failure = assertThrows(IllegalArgumentException.class, () -> CacheFactory.createCache(spec));
+                assertTrue(failure.getMessage().contains("keyPrefix"), failure.getMessage());
+                assertEquals(0, clients.constructed().size());
             }
         }
 
@@ -355,6 +385,39 @@ class CacheFactoryTest {
                     assertNotNull(cache);
                 } finally {
                     cache.close();
+                }
+            }
+        }
+
+        /**
+         * A wrapper-construction failure makes the factory disconnect the client it just built. Disconnecting a
+         * Jedis client closes its connection pools, and closing the JVM's last commons-pool2 pool clears a
+         * pending interrupt (EvictionTimer.cancel swallows the InterruptedException of its termination
+         * wait); the mocked disconnect consumes the interrupt the same way. The caller must get its
+         * interrupt status back unchanged, and a caller that was not interrupted must not become so.
+         */
+        @ParameterizedTest
+        @ValueSource(strings = { "Redis", "RedisCluster" })
+        void failedWrapperCleanupPreservesTheCallersInterruptStatus(final String provider) {
+            try (MockedConstruction<JRedis> redis = Mockito.mockConstruction(JRedis.class, CacheFactoryTest::consumeInterruptOnDisconnect);
+                 MockedConstruction<JRedisCluster> cluster = Mockito.mockConstruction(JRedisCluster.class, CacheFactoryTest::consumeInterruptOnDisconnect);
+                 MockedConstruction<DistributedCache> wrappers = failingWrapperConstruction()) {
+                final String spec = provider + "(127.0.0.1:7000,prefix:)";
+
+                Thread.currentThread().interrupt();
+                try {
+                    assertSame(WRAPPER_FAILURE, rootCause(assertThrows(RuntimeException.class, () -> CacheFactory.createCache(spec))));
+                } finally {
+                    assertTrue(Thread.interrupted(), "the caller's interrupt status must survive the failed-wrapper cleanup");
+                }
+
+                assertSame(WRAPPER_FAILURE, rootCause(assertThrows(RuntimeException.class, () -> CacheFactory.createCache(spec))));
+                assertFalse(Thread.currentThread().isInterrupted(), "the cleanup must not interrupt a caller that was not interrupted");
+
+                final MockedConstruction<?> built = "Redis".equals(provider) ? redis : cluster;
+                assertEquals(2, built.constructed().size());
+                for (final Object client : built.constructed()) {
+                    Mockito.verify((DistributedCacheClient<?>) client).disconnect();
                 }
             }
         }
@@ -703,8 +766,11 @@ class CacheFactoryTest {
         @ValueSource(strings = { " ", "[a b]:7002" })
         void rejectsWhitespacePrefixesAfterClassifyingMalformedEndpoints(final String token) {
             try (MockedConstruction<JRedisCluster> clients = Mockito.mockConstruction(JRedisCluster.class)) {
-                assertThrows(IllegalArgumentException.class, () -> CacheFactory.createCache("RedisCluster(seed:7000,\"" + token + "\")"));
-                Mockito.verify(clients.constructed().get(0)).disconnect();
+                final IllegalArgumentException failure = assertThrows(IllegalArgumentException.class,
+                        () -> CacheFactory.createCache("RedisCluster(seed:7000,\"" + token + "\")"));
+                assertTrue(failure.getMessage().contains("keyPrefix"), failure.getMessage());
+                // The prefix is rejected before topology discovery: no cluster client is built.
+                assertEquals(0, clients.constructed().size());
             }
         }
 
@@ -1246,6 +1312,37 @@ class CacheFactoryTest {
         static {
             nonCacheProviderInitialized = true;
         }
+    }
+
+    /** The failure thrown by {@link #failingWrapperConstruction()}. */
+    private static final IllegalStateException WRAPPER_FAILURE = new IllegalStateException("wrapper construction failed");
+
+    /**
+     * Makes every {@code DistributedCache} construction fail. Key prefixes are now validated before a client is built,
+     * so this is how a test reaches the factory's cleanup of a client whose wrapper could not be constructed. Mockito
+     * reports the initializer's failure as a RuntimeException caused by {@link #WRAPPER_FAILURE}.
+     */
+    @SuppressWarnings("rawtypes")
+    private static MockedConstruction<DistributedCache> failingWrapperConstruction() {
+        return Mockito.mockConstruction(DistributedCache.class, (wrapper, context) -> {
+            throw WRAPPER_FAILURE;
+        });
+    }
+
+    private static Throwable rootCause(final Throwable failure) {
+        Throwable cause = failure;
+        while (cause.getCause() != null && cause.getCause() != cause) {
+            cause = cause.getCause();
+        }
+        return cause;
+    }
+
+    /** Stubs a mocked client's disconnect to clear the caller's interrupt status, as closing the last Jedis pool does. */
+    private static void consumeInterruptOnDisconnect(final DistributedCacheClient<?> client, final MockedConstruction.Context context) {
+        Mockito.doAnswer(invocation -> {
+            Thread.interrupted();
+            return null;
+        }).when(client).disconnect();
     }
 
     @SuppressWarnings("unchecked")

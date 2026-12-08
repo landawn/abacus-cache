@@ -216,8 +216,11 @@ public class KryoTranscoder<T> implements Transcoder<T> {
      * and a caller-supplied {@link KryoParser}.
      * Use this constructor to control Kryo configuration - most importantly pre-registering classes,
      * which can make the serialized form more compact. For wire-format stability, use explicit,
-     * stable registration IDs. Registrations without explicit IDs can receive process-dependent
-     * assignments; calling registration methods in the same order does not guarantee identical IDs.
+     * stable registration IDs. An ID assigned without an explicit one depends on the whole registration
+     * sequence: this parser's registration calls and their order, the global registrations made through
+     * {@link ParserFactory#registerKryo}, and the abacus-common version. Every process that reads or
+     * writes the same entries must agree on all three, so only explicit IDs stay stable across
+     * deployments that register classes differently or upgrade the library.
      *
      * <p><b>Thread Safety:</b> The supplied {@link KryoParser} must be safe for concurrent use; the
      * bundled parsers pool Kryo/Output/Input instances internally. Complete all registrations and
@@ -537,10 +540,10 @@ public class KryoTranscoder<T> implements Transcoder<T> {
 
             // Throw a distinct instance on subsequent writes (e.g. FilterOutputStream.close() flushing
             // in try-with-resources) so primaryException.addSuppressed(closeException) never
-            // self-suppresses. Bug fix: it carries the rejection as its cause, so encode recognizes it
-            // as a repeat of that rejection; without a cause, a write after a serializer swallowed the
-            // rejection (KryoParser's final flush always writes) attached a copy of the rejection to
-            // the rejection as a suppressed exception.
+            // self-suppresses. It must carry the rejection as its cause: that is how encode recognizes
+            // it as a repeat of the rejection (KryoParser's final flush always writes, even after a
+            // serializer swallowed the rejection) instead of attaching a copy of the rejection to the
+            // rejection itself as a suppressed failure.
             throw new IllegalArgumentException(sizeFailure.getMessage(), sizeFailure);
         }
 

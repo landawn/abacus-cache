@@ -27,25 +27,29 @@
  * <li>{@link com.landawn.abacus.util.MemcachedLock} — a cross-JVM lock built on Memcached's atomic
  *     {@code add} operation, using {@link com.landawn.abacus.cache.SpyMemcached} as its client. Each
  *     lock is an expiring lease: the TTL bounds how long a crashed holder can block others, and
- *     acquisition makes exactly one server attempt without polling or queuing.</li>
+ *     acquisition makes exactly one server attempt, without polling, retrying, or waiting for the
+ *     current holder.</li>
  * </ul>
  *
  * <p><b>&#9888;&#65039; Lease safety.</b> {@code MemcachedLock} is best-effort, not a
  * correctness-grade distributed lock. Release deletes the key without proving ownership, and
- * eviction, restart, failover, a global flush, or a holder pausing past the TTL can all put two
- * clients in the critical section at once. Use it for advisory coordination — deduplicating work,
- * damping stampedes — and choose a lock service with fencing tokens and atomic conditional release
- * where overlap could corrupt data.
+ * eviction, restart, failover, a global flush, a holder pausing past the TTL, or (with several
+ * servers) a client redirecting the key to another server while it considers the key's server
+ * unreachable can all put two clients in the critical section at once. Use it for advisory
+ * coordination — deduplicating work, damping stampedes — and choose a lock service with fencing
+ * tokens and atomic conditional release where overlap could corrupt data.
  *
  * <p>Lock keys share the underlying Memcached keyspace with ordinary cache entries. The default
  * key mapping adds no namespace; override {@code MemcachedLock.toKey(Object)}
  * with a deterministic lock-specific prefix when other cache data uses the same servers. All
  * participants coordinating the same target must use the same mapping and value encoding.
  *
- * <p>Using this package requires {@code abacus-common} and the {@code provided}-scope SpyMemcached
- * dependency on your runtime classpath (plus the optional {@code com.esotericsoftware:kryo}
- * dependency when non-{@link java.io.Serializable} lock values or consistent Kryo value encoding across
- * participants are used).
+ * <p>{@code abacus-common} and spymemcached ({@code net.spy:spymemcached}) are {@code provided}-scope
+ * dependencies of this library, so both must be on your runtime classpath. Kryo
+ * ({@code com.esotericsoftware:kryo}, also {@code provided}) is optional: when it is present, lock
+ * values are Kryo-encoded; without it, spymemcached's Java-serialization transcoder is used, which
+ * requires {@link java.io.Serializable} values. Participants that read each other's lock values must
+ * make the same choice, because values written with one encoding are misread or rejected by the other.
  *
  * @see com.landawn.abacus.util.MemcachedLock
  * @see com.landawn.abacus.cache.SpyMemcached

@@ -23,7 +23,7 @@ import com.landawn.abacus.util.N;
  * Abstract base class for distributed cache client implementations.
  * This class provides common functionality and default implementations for methods
  * that are not universally supported across all distributed cache systems.
- * Concrete implementations like SpyMemcached and JRedis extend this class.
+ * The bundled clients ({@link SpyMemcached}, {@link JRedis}, and {@link JRedisCluster}) extend this class.
  *
  * <p>This abstract class serves as a foundation for distributed cache clients,
  * providing server URL management, default implementations for optional bulk
@@ -128,6 +128,7 @@ import com.landawn.abacus.util.N;
  * @see DistributedCacheClient
  * @see SpyMemcached
  * @see JRedis
+ * @see JRedisCluster
  */
 public abstract class AbstractDistributedCacheClient<T> implements DistributedCacheClient<T> {
 

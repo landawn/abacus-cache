@@ -153,17 +153,18 @@ class MemcachedLockTest {
     }
 
     /**
-     * A genuine communication failure — here, the underlying client has been shut down, which makes
-     * every operation throw {@code IllegalStateException("Shutting down")} — is swallowed and
-     * reported as {@code false}, so releasing in a {@code finally} block cannot mask the exception
-     * thrown by the guarded critical section.
+     * On a closed lock the quiet release reports {@code false} instead of throwing, so releasing in a
+     * {@code finally} block cannot mask the exception thrown by the guarded critical section, and it
+     * never reaches the disconnected client. (Communication failures of an open lock are covered by
+     * {@link #clientFailuresArePropagatedWrappedOrSwallowedAsDocumented()}.)
      */
     @Test
-    void tryUnlockQuietlySwallowsCommunicationErrorReturnsFalse() {
+    void unlockQuietlyOnAClosedLockReturnsFalseWithoutContactingTheClient() {
         final MemcachedLock<String, Long> local = new MemcachedLock<>(SERVER_URL);
         local.close();
 
         assertFalse(local.unlockQuietly("k"));
+        verify(construction.constructed().get(0), never()).remove(any());
     }
 
     /**

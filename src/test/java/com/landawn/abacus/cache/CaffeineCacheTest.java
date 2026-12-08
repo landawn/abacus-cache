@@ -25,6 +25,7 @@ import java.util.concurrent.Executors;
 import java.util.concurrent.Future;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicInteger;
+import java.util.concurrent.atomic.AtomicLong;
 import java.util.concurrent.atomic.AtomicReference;
 import java.util.function.Supplier;
 
@@ -71,6 +72,67 @@ class CaffeineCacheTest {
 
         try {
             assertThrows(IllegalArgumentException.class, () -> cache.getOrNull(null));
+        } finally {
+            cache.close();
+        }
+    }
+
+    /**
+     * Pins the documented read semantics: getOrNull is a recorded read (it counts a hit or miss and
+     * extends an expireAfterAccess deadline), whereas containsKey is a quiet probe that does neither.
+     */
+    @Test
+    void getOrNullIsARecordedReadButContainsKeyIsQuiet() {
+        final AtomicLong nanos = new AtomicLong(TimeUnit.HOURS.toNanos(1));
+        final com.github.benmanes.caffeine.cache.Cache<String, String> delegate = Caffeine.newBuilder()
+                .ticker(nanos::get)
+                .executor(Runnable::run)
+                .expireAfterAccess(10, TimeUnit.SECONDS)
+                .recordStats()
+                .<String, String> build();
+        final CaffeineCache<String, String> cache = new CaffeineCache<>(delegate);
+
+        try {
+            cache.put("probed", "v", 0, 0);
+            cache.put("read", "v", 0, 0);
+
+            nanos.addAndGet(TimeUnit.SECONDS.toNanos(6));
+            assertTrue(cache.containsKey("probed"));
+            assertEquals("v", cache.getOrNull("read"));
+
+            // 12s after the writes: only the entry read through getOrNull had its 10s idle deadline extended.
+            nanos.addAndGet(TimeUnit.SECONDS.toNanos(6));
+            assertFalse(cache.containsKey("probed"), "containsKey must not extend expireAfterAccess");
+            assertTrue(cache.containsKey("read"), "getOrNull must extend expireAfterAccess");
+
+            final CacheStats stats = cache.stats();
+            assertEquals(1L, stats.getCount(), "only getOrNull records a request; containsKey does not");
+            assertEquals(1L, stats.hitCount());
+            assertEquals(0L, stats.missCount());
+        } finally {
+            cache.close();
+        }
+    }
+
+    /** getOrNull delegates to getIfPresent and containsKey to the asMap view: neither loads through a LoadingCache. */
+    @Test
+    void getOrNullAndContainsKeyNeverLoadThroughLoadingCache() {
+        final AtomicInteger loads = new AtomicInteger();
+        final com.github.benmanes.caffeine.cache.LoadingCache<String, String> delegate = Caffeine.newBuilder().recordStats().build(key -> {
+            loads.incrementAndGet();
+            return "loaded-" + key;
+        });
+        final CaffeineCache<String, String> cache = new CaffeineCache<>(delegate);
+
+        try {
+            assertNull(cache.getOrNull("absent"));
+            assertFalse(cache.containsKey("absent"));
+            assertFalse(cache.get("absent").isPresent());
+            assertEquals(0, loads.get(), "the wrapper's reads must not invoke the CacheLoader");
+
+            assertEquals("loaded-direct", delegate.get("direct")); // the caller-owned delegate still loads
+            assertEquals("loaded-direct", cache.getOrNull("direct"));
+            assertEquals(1, loads.get());
         } finally {
             cache.close();
         }
@@ -198,13 +260,14 @@ class CaffeineCacheTest {
         final CaffeineCache<String, String> cache = newCache();
 
         try {
+            assertEquals(0, cache.size());
             cache.put("a", "1", 0, 0);
             cache.put("b", "2", 0, 0);
-            // Caffeine performs maintenance lazily; force pending writes to drain so size is reliable.
-            // We just check it's between 0 and the maximum.
-            final int size = cache.size();
-            assertTrue(size >= 0);
-            assertTrue(size <= 2);
+            // estimatedSize() is the backing map's mapping count, which a put updates synchronously;
+            // only eviction and expiration are deferred to maintenance (neither applies below the bound).
+            assertEquals(2, cache.size());
+            cache.remove("a");
+            assertEquals(1, cache.size());
         } finally {
             cache.close();
         }
@@ -292,6 +355,35 @@ class CaffeineCacheTest {
         assertThrows(IllegalStateException.class, () -> cache.containsKey("k"));
         assertThrows(IllegalStateException.class, cache::size);
         assertThrows(IllegalStateException.class, cache::clear);
+    }
+
+    /**
+     * Pins the documented close contract: close invalidates the caller-supplied delegate without
+     * retiring it, statistics stay readable, and keySet stays unsupported rather than reporting closure.
+     */
+    @Test
+    void closeInvalidatesDelegateButKeepsStatisticsAvailable() {
+        final com.github.benmanes.caffeine.cache.Cache<String, String> delegate = Caffeine.newBuilder().maximumSize(10).recordStats().build();
+        final CaffeineCache<String, String> cache = new CaffeineCache<>(delegate);
+
+        cache.put("k", "v", 0, 0);
+        assertEquals("v", cache.getOrNull("k"));
+        cache.close();
+
+        assertTrue(cache.isClosed());
+        assertFalse(delegate.asMap().containsKey("k"), "close invalidates the caller-supplied delegate");
+        assertThrows(UnsupportedOperationException.class, cache::keySet, "keySet stays unsupported after close");
+
+        final CacheStats stats = cache.stats();
+        assertEquals(10, stats.capacity());
+        assertEquals(0, stats.size());
+        assertEquals(1L, stats.putCount());
+        assertEquals(1L, stats.hitCount());
+        assertEquals(1L, cache.caffeineStats().hitCount());
+
+        delegate.put("direct", "d"); // the delegate itself is not retired
+        assertEquals("d", delegate.asMap().get("direct"));
+        assertThrows(IllegalStateException.class, () -> cache.getOrNull("direct"));
     }
 
     // Concurrency
@@ -664,7 +756,7 @@ class CaffeineCacheTest {
         }
     }
 
-    /** Argument validation must not wait for a delegate callback holding the lifecycle lock. */
+    /** Argument validation must not wait for an in-flight destructive delegate call (the wrapper holds no lifecycle lock). */
     @Test
     @SuppressWarnings("unchecked")
     void removeRejectsNullBeforeWaitingForDestructiveOperation() throws Exception {
@@ -804,6 +896,7 @@ class CaffeineCacheTest {
 
             assertEquals(0L, real.stats().loadSuccessCount(), "cleanup must not record a synthetic load success");
             assertEquals(0L, real.stats().loadFailureCount(), "cleanup must not record a synthetic load failure");
+            assertEquals(0L, cache.stats().putCount(), "a put that ends in IllegalStateException is not a successful put");
         } finally {
             allowPutToFinish.countDown();
             putThread.join(5_000L);

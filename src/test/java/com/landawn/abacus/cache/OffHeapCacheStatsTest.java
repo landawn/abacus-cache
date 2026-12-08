@@ -29,7 +29,7 @@ class OffHeapCacheStatsTest {
 
     /**
      * {@link MinMaxAvg} tracks disk-I/O timings (milliseconds), which can never be negative, so the
-     * record now rejects a negative {@code min}, {@code max}, or {@code avg} with
+     * record rejects a negative {@code min}, {@code max}, or {@code avg} with
      * {@link IllegalArgumentException}.
      */
     @Test
@@ -50,11 +50,9 @@ class OffHeapCacheStatsTest {
     }
 
     /**
-     * Regression: {@link MinMaxAvg} documents its values as non-negative, finite milliseconds, but the
-     * previous {@code N.checkArgNotNegative} guard let {@code NaN} and {@code +Infinity} through —
-     * every comparison with {@code NaN} is {@code false}, so {@code NaN < 0} never fired. The compact
-     * constructor now rejects non-finite values with {@link IllegalArgumentException} so an invalid
-     * computed statistic fails fast instead of silently violating the invariant.
+     * {@link MinMaxAvg} values are non-negative, finite milliseconds: {@code NaN} and
+     * {@code +Infinity} are rejected with {@link IllegalArgumentException} too, although a plain
+     * {@code value < 0} test lets both through (every comparison with {@code NaN} is {@code false}).
      */
     @Test
     void minMaxAvgRejectsNonFiniteValues() {
@@ -77,13 +75,7 @@ class OffHeapCacheStatsTest {
         assertTrue(stats.occupiedSlots().isEmpty());
     }
 
-    /**
-     * Regression coverage for the missing non-negative validation on
-     * {@link OffHeapCacheStats}'s numeric components. The Javadoc has long stated that every
-     * counter, size, and memory metric must be non-negative, but the canonical constructor
-     * previously enforced this only for {@code writeToDiskTimeStats}, {@code readFromDiskTimeStats},
-     * and {@code occupiedSlots}. The compact constructor now rejects any negative numeric input.
-     */
+    /** Every numeric component of {@link OffHeapCacheStats} must be non-negative; each one is checked. */
     @Test
     void recordNegativeComponentRejected() {
         final MinMaxAvg z = new MinMaxAvg(0, 0, 0);
@@ -119,6 +111,28 @@ class OffHeapCacheStatsTest {
         assertThrows(IllegalArgumentException.class, () -> new OffHeapCacheStats(0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, z, z, -1, Map.of()));
         // dataSizeOnDisk negative
         assertThrows(IllegalArgumentException.class, () -> new OffHeapCacheStats(0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, -1, z, z, 0, Map.of()));
+    }
+
+    /**
+     * A rejected record names the offending values, as CacheStats does, so an overflowed counter
+     * reported by a cache's {@code stats()} can be identified from the exception alone.
+     */
+    @Test
+    void negativeComponentMessageNamesTheValues() {
+        final MinMaxAvg z = new MinMaxAvg(0, 0, 0);
+
+        final IllegalArgumentException overflowedPutCount = assertThrows(IllegalArgumentException.class,
+                () -> new OffHeapCacheStats(0, 0, 0, Long.MIN_VALUE, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, z, z, 0, Map.of()));
+        assertTrue(overflowedPutCount.getMessage().contains("putCount=" + Long.MIN_VALUE), overflowedPutCount.getMessage());
+        assertTrue(overflowedPutCount.getMessage().contains("putCountToDisk=0"), overflowedPutCount.getMessage());
+
+        final IllegalArgumentException negativeDiskData = assertThrows(IllegalArgumentException.class,
+                () -> new OffHeapCacheStats(0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, -7, z, z, 0, Map.of()));
+        assertTrue(negativeDiskData.getMessage().endsWith("dataSizeOnDisk=-7"), negativeDiskData.getMessage());
+
+        final IllegalArgumentException negativeSegmentSize = assertThrows(IllegalArgumentException.class,
+                () -> new OffHeapCacheStats(0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, z, z, -3, Map.of()));
+        assertEquals("OffHeapCacheStats segmentSize must be non-negative, but was: -3", negativeSegmentSize.getMessage());
     }
 
     /**

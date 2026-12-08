@@ -63,8 +63,14 @@ import com.landawn.abacus.annotation.MayReturnNull;
  *     {@code remove}, the entry's monitor around {@code get}, and the exclusive lifecycle write
  *     lock while the cache closes), so an implementation must not call back into that cache (in
  *     particular, calling {@code cache.close()} synchronously fails with
- *     {@link IllegalStateException}). A slow {@code put} or {@code remove} also delays concurrent
- *     reads on the same key and concurrent writes to other keys that share the same internal map bin.</li>
+ *     {@link IllegalStateException}, except from the calls the cache's own {@code close()} makes,
+ *     where it returns at once). A slow {@code put} or {@code remove} also delays concurrent
+ *     writes to the same key and to other keys that share its internal map bin. It delays reads of
+ *     the same key only when it overwrites or removes the bytes of an existing disk-backed entry
+ *     (the read waits for that entry's monitor); while a {@code put} spills a value for a key that
+ *     has no disk-backed entry yet, reads still see the previous in-memory value, or the key's absence.
+ *     A slow {@code get} delays concurrent writes and removals of the same key (and, while they
+ *     wait, other keys sharing their map bin), and every store call delays {@code close()}.</li>
  * </ul>
  *
  * <p><b>Usage Examples:</b>
@@ -197,7 +203,8 @@ public interface OffHeapStore<K> extends AutoCloseable {
      * {@code put(key, value)} — same content and same length. Any compression or encoding applied by
      * the implementation must be fully transparent (decoded before returning). The cache treats a
      * length mismatch between the returned array and the size it recorded at put time as data
-     * corruption and fails the read with an exception rather than a cache miss.
+     * corruption and fails the read with an {@link IllegalStateException} rather than a cache miss
+     * (the entry stays mapped).
      *
      * @param key the key whose associated value is to be retrieved; must not be {@code null}
      * @return the stored byte array, or {@code null} if the key is confirmed not to exist
@@ -286,12 +293,13 @@ public interface OffHeapStore<K> extends AutoCloseable {
      * <p>This {@code default} implementation does nothing, which is appropriate for stores that hold
      * no resources requiring explicit release. Implementations that open files, mmap regions, or
      * connections should override it. The method is expected to be idempotent (safe to call more
-     * than once). During normal cache shutdown an unchecked exception raised here propagates from
-     * the cache's {@code close()} (or is attached as a suppressed exception when an earlier cleanup
-     * step already failed); the cache's other cleanup steps still run. If cache construction fails
-     * after the cache's native memory was allocated, the cache closes the store during its cleanup
-     * and attaches a store-close failure to the construction failure as a suppressed exception; a
-     * construction failure before that point (such as an invalid argument) leaves the store open
+     * than once). During normal cache shutdown this is the cache's last cleanup step, so every other
+     * step has already run; an unchecked exception raised here propagates from the cache's
+     * {@code close()} (or is attached as a suppressed exception when an earlier cleanup step already
+     * failed). If cache construction fails after the cache's native memory was allocated, the cache
+     * closes the store during its cleanup and attaches a store-close failure to the construction
+     * failure as a suppressed exception; a construction failure before that point (such as an
+     * invalid argument) leaves the store open
      * and owned by the caller.
      *
      * @throws RuntimeException if an overriding implementation fails while releasing its backing resources

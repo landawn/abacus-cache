@@ -60,6 +60,8 @@ import com.landawn.abacus.util.Strings;
  * {@link CacheFactory#createDistributedCache(DistributedCacheClient, String, int, long)} and its overloads.
  * A wrapper takes ownership of the supplied client: {@link #close()} disconnects it. Do not reuse
  * that client afterward or share it among wrappers whose lifecycles are managed independently.
+ * Ownership passes only when construction succeeds: a constructor that rejects its arguments leaves
+ * the client connected and in the caller's hands.
  * Both the wrapper and its client are intended to be long-lived, application-scoped objects. Closing
  * is an optional terminal application/component lifecycle action, not routine per-operation cleanup.
  *
@@ -254,8 +256,8 @@ public class DistributedCache<K, V> extends AbstractCache<K, V> {
      *        breaker (must be non-negative): the failure that brings the count to this value opens it.
      *        {@code 0} behaves exactly like {@code 1} (only the internal failure counter, which stays at 0,
      *        differs): every recorded failure opens the circuit for {@code retryDelay} ms, and the
-     *        closed-to-open WARN is logged on the first failure and on each later failure that follows a
-     *        successful read
+     *        closed-to-open WARN is logged for the first failure recorded after construction or after a
+     *        successful read that cleared every recorded failure
      * @param retryDelay delay in milliseconds, measured from the most recent recorded failure, before an open circuit
      *        lets reads attempt the backend again (must be non-negative);
      *        {@code 0} disables fail-fast entirely, so every read attempts the backend (failures are still counted)
@@ -267,20 +269,7 @@ public class DistributedCache<K, V> extends AbstractCache<K, V> {
             throws IllegalArgumentException {
         N.checkArgNotNull(client, cs.client);
 
-        final String normalizedKeyPrefix = Strings.isEmpty(keyPrefix) ? Strings.EMPTY : keyPrefix;
-
-        // The prefix is prepended verbatim to generated keys (only the key part is Base64-encoded),
-        // so it must itself be key-safe for the backing store: printable ASCII without spaces or
-        // control characters. Reject an invalid prefix once here instead of failing every later
-        // operation when a backend with strict key rules, such as Memcached, validates the result.
-        for (int i = 0, len = normalizedKeyPrefix.length(); i < len; i++) {
-            final char ch = normalizedKeyPrefix.charAt(i);
-
-            if (ch <= ' ' || ch >= 127) {
-                throw new IllegalArgumentException("keyPrefix must contain only printable ASCII characters without spaces or control characters; found char "
-                        + (int) ch + " at index " + i);
-            }
-        }
+        final String normalizedKeyPrefix = checkKeyPrefix(keyPrefix);
 
         N.checkArgNotNegative(maxFailuresBeforeCircuitOpen, cs.maxFailuresBeforeCircuitOpen);
         N.checkArgNotNegative(retryDelay, cs.retryDelay);
@@ -293,6 +282,39 @@ public class DistributedCache<K, V> extends AbstractCache<K, V> {
         this.maxFailuresBeforeCircuitOpen = maxFailuresBeforeCircuitOpen;
         this.retryDelay = retryDelay;
         this.retryDelayNanos = TimeUnit.MILLISECONDS.toNanos(retryDelay);
+    }
+
+    /**
+     * Validates a key prefix and normalizes {@code null} to the empty string. This is the single
+     * definition of the prefix rule: the constructors apply it, and
+     * {@link CacheFactory#createCache(String)} applies it before it builds a network client, so a
+     * malformed DSL prefix is rejected without DNS lookups, I/O threads, or cluster discovery.
+     *
+     * <p>The prefix is prepended verbatim to generated keys (only the key part is Base64-encoded), so it
+     * must itself be key-safe for the backing store: printable ASCII without spaces or control
+     * characters. Rejecting it once here avoids failing every later operation when a backend with strict
+     * key rules, such as Memcached, validates the result.
+     *
+     * @param keyPrefix the key prefix to check; {@code null} or empty means no prefix
+     * @return {@code keyPrefix}, or the empty string if it is {@code null}
+     * @throws IllegalArgumentException if {@code keyPrefix} contains a non-printable-ASCII character, a
+     *         space, or a control character
+     */
+    static String checkKeyPrefix(final String keyPrefix) throws IllegalArgumentException {
+        if (Strings.isEmpty(keyPrefix)) {
+            return Strings.EMPTY;
+        }
+
+        for (int i = 0, len = keyPrefix.length(); i < len; i++) {
+            final char ch = keyPrefix.charAt(i);
+
+            if (ch <= ' ' || ch >= 127) {
+                throw new IllegalArgumentException("keyPrefix must contain only printable ASCII characters without spaces or control characters; found char "
+                        + (int) ch + " at index " + i);
+            }
+        }
+
+        return keyPrefix;
     }
 
     /**
@@ -323,10 +345,11 @@ public class DistributedCache<K, V> extends AbstractCache<K, V> {
      * <ul>
      * <li>Successful operation: Atomically resets the failure count to 0 and clears the recorded-failure marker
      *     (closes circuit), unless concurrent reads recorded failures after this read's request started. Such a
-     *     failure may be newer than the response, so it is never erased: if the circuit was closed when the
-     *     request started, the success leaves every failure recorded meanwhile untouched; otherwise the most
-     *     recent such failure is kept, with its timestamp, as a run of one consecutive failure, while the
-     *     failures counted before the request are discarded</li>
+     *     failure may be newer than the response, so it is never erased: if no failure was recorded when the
+     *     request started, the success leaves every failure recorded meanwhile untouched (the count, too, so
+     *     a circuit those failures opened stays open); otherwise the most recent such failure is kept, with
+     *     its timestamp, as a run of one consecutive failure, while the failures counted before the request
+     *     are discarded</li>
      * <li>Failed operation: Atomically increments the failure count (capped at the threshold) and records the failure
      *     time using a monotonic clock ({@code System.nanoTime()}), so wall-clock adjustments cannot affect the window</li>
      * <li>Local key conversion/validation runs before the circuit check, so an invalid application key
@@ -350,6 +373,11 @@ public class DistributedCache<K, V> extends AbstractCache<K, V> {
      *     that Jedis clears when an interrupt ends its connection-pool wait, so such a failure qualifies
      *     as well. An {@link Error} thrown by the
      *     client is not caught: it propagates and leaves the breaker state unchanged</li>
+     * <li>Only {@link IllegalArgumentException} is exempt among deterministic per-entry failures. A stored
+     *     value the client cannot decode (for example, the bundled clients' {@code KryoException} for an
+     *     {@code incr}/{@code decr} counter or a payload written by another client) or a Redis
+     *     {@code WRONGTYPE} reply is counted like an outage, so a hot key that keeps failing this way can
+     *     open the circuit for every key</li>
      * <li>A read that was already in flight when {@link #close()} began and then fails (typically
      *     because close disconnects the client) is reported as a miss without touching the breaker state</li>
      * <li>The closed-to-open transition is logged once at WARN level</li>
@@ -443,15 +471,15 @@ public class DistributedCache<K, V> extends AbstractCache<K, V> {
             return null;
         }
 
-        // Bug fix: order this read against concurrent failures by when the REQUEST started. Sampling
-        // the clock after the response let a reader preempted between its response and the state
-        // read look newer than a failure another reader recorded meanwhile, and reset a circuit that
-        // failure had just opened. A breaker closed before this request means every failure seen
-        // afterwards arrived during the request: leave those alone. Otherwise apply stateAfterSuccess
-        // against the request start: if every recorded failure is older, the circuit closes; if any is
-        // newer, the state cannot tell how many are, so it keeps only the newest one as a run of one
-        // (a deliberate lower bound - see that method for why erasing or keeping all would be worse).
-        // The steady state (closed before and after) reads no clock.
+        // A success is ordered against concurrent failures by when its REQUEST started, never by a
+        // clock sample taken after the response: a reader preempted between its response and such a
+        // sample would look newer than a failure recorded meanwhile and reset the circuit that failure
+        // had just opened. With no failure recorded before the request, every failure seen afterwards
+        // arrived during the request, so the success leaves them all alone. Otherwise stateAfterSuccess
+        // compares against the request start: if every recorded failure is older, the circuit closes;
+        // if any is newer, the state cannot tell how many are, so it keeps only the newest one as a run
+        // of one (a deliberate lower bound - see that method for why erasing or keeping all would be
+        // worse). The steady state (no failure recorded before or after) reads no clock.
         final boolean breakerClosedBeforeRequest = !breakerSnapshot.hasFailure;
         final long requestStartNanos = breakerClosedBeforeRequest ? 0L : System.nanoTime();
 
@@ -495,8 +523,8 @@ public class DistributedCache<K, V> extends AbstractCache<K, V> {
             return null;
         }
 
-        // Steady-state fast path: skip the atomic write when the circuit is still closed. Failures
-        // recorded while a request that started on a closed circuit was in flight are left alone.
+        // Steady-state fast path: no atomic write when no failure was recorded before the request
+        // (failures recorded while it was in flight are left alone) or none is recorded any more.
         if (!breakerClosedBeforeRequest && circuitBreaker.get() != CLOSED_CIRCUIT) {
             // Closes the circuit if every failure predates this request; otherwise keeps the newest
             // failure as a run of one (a lower bound; see stateAfterSuccess).
@@ -951,7 +979,8 @@ public class DistributedCache<K, V> extends AbstractCache<K, V> {
      * <p><b>Thread Safety:</b>
      * This method is synchronized to ensure thread-safe closure. Multiple threads calling {@code close()}
      * concurrently will be serialized, and only the first call will perform the actual disconnection.
-     * Subsequent calls return immediately without additional work.
+     * A call that arrives while that disconnection is still running waits for it to finish; once it has
+     * finished, later calls return at once without additional work.
      *
      * <p><b>Post-Close Behavior:</b>
      * Supported stateful operations <em>started</em> after closing (the data operations, which check
@@ -1105,11 +1134,11 @@ public class DistributedCache<K, V> extends AbstractCache<K, V> {
      * <li>Eliminates risk of key injection or parsing issues in cache protocols</li>
      * </ul>
      *
-     * <p><b>Length Expansion:</b> Base64 expands the UTF-8 bytes by a factor of 4/3 (plus the prefix
-     * length). With no prefix, Memcached's 250-byte key limit allows roughly 186 single-byte UTF-8
-     * characters; multibyte characters or a configured prefix lower that limit. This method does
-     * not enforce backend length limits: the Memcached client rejects an oversized generated key
-     * when a cache operation uses it. Redis has no comparable 250-byte limit.
+     * <p><b>Length Expansion:</b> Base64 turns every started group of 3 UTF-8 bytes into 4 characters
+     * (plus the prefix length). With no prefix, Memcached's 250-byte key limit therefore allows at most
+     * 186 single-byte UTF-8 characters; multibyte characters or a configured prefix lower that limit.
+     * This method does not enforce backend length limits: the Memcached client rejects an oversized
+     * generated key when a cache operation uses it. Redis has no comparable 250-byte limit.
      *
      * <p><b>Namespace Isolation:</b> a prefix containing at least one character outside the Base64
      * alphabet (such as {@code ':'}) guarantees prefixed and unprefixed key spaces can never collide;
@@ -1227,8 +1256,9 @@ public class DistributedCache<K, V> extends AbstractCache<K, V> {
 
     /**
      * Returns the breaker state that a successful read, whose request started at {@code requestStartNanos},
-     * publishes over {@code current}. Only reads that started on an already-failing circuit call this;
-     * a read that started on a closed circuit leaves every failure recorded during it untouched.
+     * publishes over {@code current}. Only reads that started while a failure was recorded call this
+     * (whether or not the circuit was open); a read that started with no failure recorded leaves every
+     * failure recorded during it untouched.
      *
      * <p>Failures recorded before the request started are superseded by its success, so the circuit
      * closes. Failures recorded after the request started may postdate the response, and erasing them
@@ -1274,9 +1304,11 @@ public class DistributedCache<K, V> extends AbstractCache<K, V> {
      * evidence. A cause-chain search is not enough: Jedis records a failed connect attempt, and a Redis
      * Cluster's random-node fallback ({@code ClusterConnectionProvider.getConnection()}) records each
      * node's failed (possibly interrupted) pool wait, only as suppressed exceptions of the exception it
-     * throws. This mirrors the graph {@code AbstractJedisCacheClient} searches when it restores the
-     * interrupt status Jedis consumed, so a failure whose interrupt was restored there is recognized
-     * here. Iterative, with identity-based tracking, so a graph that refers back to itself terminates.
+     * throws. These are the cause and suppressed edges {@code AbstractJedisCacheClient} follows when it
+     * restores the interrupt status Jedis consumed, so a failure whose interrupt was restored there is
+     * recognized here. (That search also follows cluster broadcast replies, which only a broadcast command
+     * such as {@code FLUSHALL} produces, never the single-key read this class guards.) Iterative, with
+     * identity-based tracking, so a graph that refers back to itself terminates.
      */
     private static boolean hasInterruptEvidence(final Throwable failure) {
         final Set<Throwable> visited = Collections.newSetFromMap(new IdentityHashMap<>());

@@ -403,6 +403,38 @@ class DistributedCacheCircuitBreakerTest {
         }
     }
 
+    /**
+     * A success whose request started with no failure recorded leaves every failure recorded while it
+     * was in flight untouched, the count included: here in-flight failures bring the count to the
+     * threshold of 3 and open the circuit, and the success must not close it again. (A read that
+     * started while a failure was recorded collapses such failures to a run of one instead; see
+     * {@link #successKeepsOnlyTheNewerFailureNotTheRunItInterrupted()}.)
+     */
+    @Test
+    void successThatStartedWithNoRecordedFailureLeavesEveryFailureRecordedWhileInFlight() throws Exception {
+        @SuppressWarnings("unchecked")
+        final DistributedCacheClient<String> client = mock(DistributedCacheClient.class);
+        final DistributedCache<String, String> cache = new DistributedCache<>(client, "", 3, 60_000L);
+        final java.util.concurrent.atomic.AtomicLong inFlightFailureTime = new java.util.concurrent.atomic.AtomicLong();
+        when(client.get(anyString())).thenAnswer(invocation -> {
+            inFlightFailureTime.set(System.nanoTime());
+            setBreakerState(cache, 3, inFlightFailureTime.get());
+            return "value";
+        });
+
+        try {
+            assertEquals("value", cache.getOrNull("key"));
+
+            final Object state = breakerState(cache);
+            assertEquals(3, intField(state, "failedCount"), "the success must not discard failures recorded while it was in flight");
+            assertEquals(inFlightFailureTime.get(), longField(state, "lastFailedTime"));
+            assertNull(cache.getOrNull("key"), "the circuit the in-flight failures opened must stay open");
+            verify(client, times(1)).get(anyString());
+        } finally {
+            cache.close();
+        }
+    }
+
     // Validation
 
     /**

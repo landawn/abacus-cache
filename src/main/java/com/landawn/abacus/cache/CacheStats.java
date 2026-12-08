@@ -94,12 +94,13 @@ package com.landawn.abacus.cache;
  *     System.out.println("Review capacity and expiration settings if the hit rate is too low");
  * }
  *
- * // Note: getCount() normally equals hitCount() + missCount(), and dataSize() normally does not
- * // exceed maxMemory(), but these relationships are NOT guaranteed at snapshot time: the underlying
- * // counters are sampled non-atomically and may be transiently inconsistent under concurrent load,
- * // so do not assert them.
- * double sampledRequestCount = (double) stats.hitCount() + stats.missCount();
- * System.out.printf("Requests (sampled): %.0f, reported: %d%n", sampledRequestCount, stats.getCount());
+ * // Note: this record does not enforce getCount() == hitCount() + missCount() or
+ * // dataSize() <= maxMemory(). LocalCache and CaffeineCache derive getCount() from the hit and miss
+ * // counts of the same snapshot (CaffeineCache saturating it at Long.MAX_VALUE), but a custom producer
+ * // may sample them independently, and under concurrent load the hit and miss counts are not read
+ * // atomically with size(), putCount(), or evictionCount(), so do not assert cross-counter relationships.
+ * double requestCount = (double) stats.hitCount() + stats.missCount();
+ * System.out.printf("Requests: %.0f, reported: %d%n", requestCount, stats.getCount());
  * }</pre>
  *
  * @param capacity the capacity reported by the cache adapter; depending on the backing cache this
@@ -109,14 +110,12 @@ package com.landawn.abacus.cache;
  *             may transiently include expired entries that have not yet been evicted. Must be non-negative.
  * @param putCount the cumulative put count reported by the adapter. Must be non-negative.
  * @param getCount the cumulative get count reported by the adapter. Must be non-negative.
- *                 Normally equals {@code hitCount + missCount}, but the relationship is not
- *                 enforced because the counters are sampled non-atomically.
+ *                 The built-in adapters report {@code hitCount + missCount} (saturated at
+ *                 {@link Long#MAX_VALUE} by {@link CaffeineCache}); the record does not enforce that relationship.
  * @param hitCount the number of get operations that successfully found and returned a cached value.
- *                 Must be non-negative. Under normal conditions this does not exceed {@code getCount},
- *                 but the relationship is not enforced because the counters are sampled non-atomically.
+ *                 Must be non-negative. Not checked against {@code getCount}.
  * @param missCount the number of get operations that did not find a cached value (cache miss).
- *                  Must be non-negative. Under normal conditions this does not exceed {@code getCount},
- *                  but the relationship is not enforced because the counters are sampled non-atomically.
+ *                  Must be non-negative. Not checked against {@code getCount}.
  * @param evictionCount the total number of entries that have been evicted from the cache due to
  *                      capacity constraints or expiration policies (TTL or idle timeout).
  *                      Must be non-negative.
@@ -138,9 +137,9 @@ public record CacheStats(int capacity, int size, long putCount, long getCount, l
      * Compact constructor that enforces the documented non-negative invariant on every component
      * except {@code maxMemory} and {@code dataSize}, which additionally allow {@code -1} as a
      * sentinel meaning "not tracked by the underlying cache implementation". The cross-component
-     * invariant {@code getCount == hitCount + missCount} is intentionally <em>not</em> enforced
-     * because the underlying counters are sampled non-atomically and may be transiently
-     * inconsistent under concurrent activity.
+     * relationship {@code getCount == hitCount + missCount} is intentionally <em>not</em> enforced:
+     * {@link CaffeineCache} saturates {@code getCount} at {@link Long#MAX_VALUE} once the sum would
+     * overflow, and a custom producer may sample the counters independently of each other.
      *
      * @throws IllegalArgumentException if any non-memory component is negative, or if
      *         {@code maxMemory} or {@code dataSize} is less than {@code -1}

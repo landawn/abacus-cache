@@ -30,16 +30,23 @@ class OffHeapCachePerformance {
     void putWithVariedPayloadsRoundTripsAndRemoves(final OffHeapBackend backend) {
         final AbstractOffHeapCache<String, Account> cache = backend.create(CAPACITY_MB, 0);
         try {
+            int stored = 0;
             for (int i = 0; i < ITERATIONS; i++) {
                 final Account value = account(i, i % 1_000);
                 final String key = value.getEmailAddress();
-                assertTrue(cache.put(key, value));
-                assertEquals(value, cache.getOrNull(key));
+                // Each payload size up to 8 KB rounds to its own 64-byte slot class, and every class
+                // needs a 1 MB segment of its own: once all CAPACITY_MB segments hold live entries
+                // of other classes, a put of a new class returns false (no store is configured).
+                if (cache.put(key, value)) {
+                    stored++;
+                    assertEquals(value, cache.getOrNull(key));
+                }
                 if (i % 3 == 0) {
                     cache.remove(key);
                     assertNull(cache.getOrNull(key));
                 }
             }
+            assertTrue(stored >= Math.min(ITERATIONS, CAPACITY_MB), "puts must succeed at least until every segment is dedicated");
             cache.clear();
             assertEquals(0, cache.size());
             assertEquals(0, cache.stats().dataSize());

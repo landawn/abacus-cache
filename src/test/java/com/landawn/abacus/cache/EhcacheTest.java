@@ -14,6 +14,7 @@ import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.verify;
 import static org.mockito.Mockito.when;
 
+import java.time.Duration;
 import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.Collections;
@@ -26,12 +27,15 @@ import java.util.Set;
 import java.util.concurrent.CopyOnWriteArrayList;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicLong;
 
 import org.ehcache.CacheManager;
 import org.ehcache.config.builders.CacheConfigurationBuilder;
 import org.ehcache.config.builders.CacheManagerBuilder;
+import org.ehcache.config.builders.ExpiryPolicyBuilder;
 import org.ehcache.config.builders.ResourcePoolsBuilder;
 import org.ehcache.config.builders.WriteBehindConfigurationBuilder;
+import org.ehcache.impl.internal.TimeSourceConfiguration;
 import org.ehcache.spi.loaderwriter.CacheLoaderWriter;
 import org.ehcache.spi.loaderwriter.CacheLoadingException;
 import org.junit.jupiter.api.Test;
@@ -120,6 +124,8 @@ class EhcacheTest {
             try {
                 assertFalse(underlying.containsKey("direct"));
                 assertFalse(underlying.containsKey("optional"));
+                // containsKey never consults the loader: the single load verified below comes from getOrNull.
+                assertFalse(wrapper.containsKey("direct"));
 
                 assertEquals("loaded-direct", wrapper.getOrNull("direct"));
                 assertEquals("loaded-optional", wrapper.get("optional").orElse(null));
@@ -575,6 +581,36 @@ class EhcacheTest {
         }
     }
 
+    /**
+     * Pins the documented containsKey semantics: the probe is not a time-to-idle access (so an idle
+     * entry still expires), whereas getOrNull is one.
+     */
+    @Test
+    void containsKeyDoesNotExtendTimeToIdleButGetOrNullDoes() {
+        final AtomicLong millis = new AtomicLong(1_000_000L);
+
+        try (CacheManager manager = CacheManagerBuilder.newCacheManagerBuilder().using(new TimeSourceConfiguration(millis::get)).build(true)) {
+            final Ehcache<String, String> wrapper = new Ehcache<>(
+                    manager.createCache("tti", heapConfig().withExpiry(ExpiryPolicyBuilder.timeToIdleExpiration(Duration.ofSeconds(10)))));
+
+            try {
+                wrapper.put("probed", "v", 0, 0);
+                wrapper.put("read", "v", 0, 0);
+
+                millis.addAndGet(6_000L);
+                assertTrue(wrapper.containsKey("probed"));
+                assertEquals("v", wrapper.getOrNull("read"));
+
+                // 12s after the writes: only the entry read through getOrNull had its 10s idle deadline extended.
+                millis.addAndGet(6_000L);
+                assertFalse(wrapper.containsKey("probed"), "containsKey must not count as a time-to-idle access");
+                assertTrue(wrapper.containsKey("read"), "getOrNull counts as an access and extends time-to-idle");
+            } finally {
+                wrapper.close();
+            }
+        }
+    }
+
     @Test
     void keySetUnsupported() {
         final CacheManager cm = CacheManagerBuilder.newCacheManagerBuilder().build(true);
@@ -647,6 +683,52 @@ class EhcacheTest {
             assertThrows(IllegalStateException.class, () -> wrapper.removeAll(new HashSet<>()));
         } finally {
             cm.close();
+        }
+    }
+
+    /** keySet and size are unsupported regardless of state, so closing does not turn them into IllegalStateException. */
+    @Test
+    void keySetAndSizeStayUnsupportedAfterClose() {
+        try (CacheManager manager = CacheManagerBuilder.newCacheManagerBuilder().build(true)) {
+            final Ehcache<String, String> wrapper = new Ehcache<>(newUnderlyingCache(manager));
+            wrapper.close();
+
+            assertThrows(UnsupportedOperationException.class, wrapper::keySet);
+            assertThrows(UnsupportedOperationException.class, wrapper::size);
+        }
+    }
+
+    /**
+     * isClosed reports only the wrapper's own state: once the CacheManager retires the delegate, the
+     * wrapper still reports open while its operations fail with Ehcache's IllegalStateException.
+     */
+    @Test
+    void delegateRemovedFromItsManagerFailsWithIllegalStateWhileWrapperStaysOpen() {
+        try (CacheManager manager = CacheManagerBuilder.newCacheManagerBuilder().build(true)) {
+            final Ehcache<String, String> wrapper = new Ehcache<>(manager.createCache("retired", heapConfig()));
+            manager.removeCache("retired");
+
+            assertFalse(wrapper.isClosed());
+            assertThrows(IllegalStateException.class, () -> wrapper.getOrNull("k"));
+            assertThrows(IllegalStateException.class, () -> wrapper.put("k", "v", 0, 0));
+            assertThrows(IllegalStateException.class, () -> wrapper.containsKey("k"));
+            assertThrows(IllegalStateException.class, wrapper::clear);
+        }
+    }
+
+    /** Pins the documented ClassCastException for a key or value that does not match the configured types. */
+    @Test
+    @SuppressWarnings({ "rawtypes", "unchecked" })
+    void mismatchedKeyOrValueTypeIsRejectedWithClassCastException() {
+        try (CacheManager manager = CacheManagerBuilder.newCacheManagerBuilder().build(true)) {
+            final Ehcache raw = new Ehcache(manager.createCache("typed", heapConfig()));
+
+            assertThrows(ClassCastException.class, () -> raw.put(1, "v", 0, 0));
+            assertThrows(ClassCastException.class, () -> raw.put("k", 1, 0, 0));
+            assertThrows(ClassCastException.class, () -> raw.getOrNull(1));
+            assertThrows(ClassCastException.class, () -> raw.containsKey(1));
+            assertThrows(ClassCastException.class, () -> raw.remove(1));
+            assertNull(raw.getOrNull("k"), "a rejected write stores nothing");
         }
     }
 

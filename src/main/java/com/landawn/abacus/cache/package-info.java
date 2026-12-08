@@ -47,11 +47,16 @@
  * <li>{@code AbstractOffHeapCache} — package-private shared machinery for caches that
  *     serialize values into native memory divided into 1 MB segments of equally sized slots,
  *     keeping large data sets out of reach of the garbage collector.</li>
- * <li>{@link com.landawn.abacus.cache.OffHeapCache} — {@code sun.misc.Unsafe}-based implementation.</li>
+ * <li>{@link com.landawn.abacus.cache.OffHeapCache} — {@code sun.misc.Unsafe}-based implementation; on
+ *     JDK 24+ run it with {@code --sun-misc-unsafe-memory-access=allow} (by default the JVM warns, and
+ *     with {@code --sun-misc-unsafe-memory-access=deny} the class fails to initialize).</li>
  * <li>{@link com.landawn.abacus.cache.ForeignMemoryOffHeapCache} — same design on the Foreign
- *     Function &amp; Memory API ({@code java.lang.foreign}), the preferred choice on modern JDKs.</li>
- * <li>{@link com.landawn.abacus.cache.OffHeapStore} — optional disk-backed spill-over for values
- *     that no longer fit in native memory.</li>
+ *     Function &amp; Memory API ({@code java.lang.foreign}), the preferred choice on modern JDKs: its own
+ *     memory access needs no JVM flag, but it zero-fills (and so commits) its whole native region at
+ *     construction.</li>
+ * <li>{@link com.landawn.abacus.cache.OffHeapStore} — the interface of an optional, application-supplied
+ *     secondary store (typically disk-backed) that receives values native memory cannot hold, or that a
+ *     store selector routes there; this package provides no implementation.</li>
  * </ul>
  *
  * <p><b>Third-party wrappers</b>
