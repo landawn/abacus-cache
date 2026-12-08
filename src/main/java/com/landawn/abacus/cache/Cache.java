@@ -185,8 +185,9 @@ public interface Cache<K, V> {
      * <li>Whether a rejected write keeps a previous mapping for the key is implementation-defined:
      *     {@link LocalCache} can drop it (its pool detaches the old entry before admitting the new
      *     one), while the off-heap caches such as {@link OffHeapCache} leave it in place. That covers
-     *     the write itself only: a write rejected for lack of memory also schedules an eviction pass,
-     *     which may then evict the previous mapping like any other entry</li>
+     *     the write itself only: a write rejected for lack of memory may also start an eviction pass
+     *     (unless one is running or finished moments ago), which may then evict the previous mapping
+     *     like any other entry</li>
      * </ul>
      *
      * <p><b>Usage Examples:</b>

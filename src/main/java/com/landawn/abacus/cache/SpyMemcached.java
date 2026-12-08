@@ -261,7 +261,8 @@ interface LegacySpyMemcachedAsyncApi<T> {
  * spymemcached's unchecked {@code RuntimeException} whose cause is a {@link TimeoutException}, a
  * flush future checks for a late reply before cancelling the per-server operations and rethrowing that
  * {@code RuntimeException} (see {@link #asyncFlushAll()}), and a bulk-get future cancels the
- * request and throws {@link ExecutionException} with a {@code TimeoutException} cause (see
+ * request and throws {@link ExecutionException} with a {@code TimeoutException} cause, unless the
+ * reply arrived after the wait expired, which it then returns (see
  * {@link #asyncGetBulk(String...)}). Value decoding runs after that wait and is not bounded by
  * it; synchronous retrieval methods have the same limitation. In particular, this class wraps
  * spymemcached's otherwise effectively-unbounded bulk-get {@code Future#get()} so a written
@@ -278,7 +279,9 @@ interface LegacySpyMemcachedAsyncApi<T> {
  * cancelled. A request that the client discards itself, as it does with every request awaiting a
  * reply when a connection is lost, completes a single-key or flush future as cancelled, but a
  * bulk-get future as failed with an {@link ExecutionException} whose cause is a
- * {@link CancellationException}.
+ * {@link CancellationException}; when only one server's part of a bulk read is discarded, the
+ * other parts are cancelled and the read fails the same way. Once {@code cancel} has cancelled a
+ * future, a reply or failure that completes the request meanwhile is discarded.
  *
  * <p><b>Subclassing:</b> the four bulk-get methods ({@link #getBulk(String...)},
  * {@link #getBulk(Collection)}, {@link #asyncGetBulk(String...)}, and
@@ -682,7 +685,8 @@ public class SpyMemcached<T> extends AbstractDistributedCacheClient<T> implement
      * future's map silently lacks that server's keys (see {@link #getBulk(String...)}).
      * A no-argument {@link Future#get()} is bounded by the configured operation timeout; if that
      * outer wait expires, the delegate is cancelled and {@link ExecutionException} is thrown with
-     * a {@link TimeoutException} cause. A caller-supplied timed {@code get} retains the standard
+     * a {@link TimeoutException} cause (a reply that arrived after the wait expired is returned
+     * instead, and the read is not cancelled). A caller-supplied timed {@code get} retains the standard
      * {@code TimeoutException} behavior.
      *
      * <p><b>Thread Safety:</b> This method is thread-safe and can be called concurrently from multiple threads.
@@ -981,21 +985,21 @@ public class SpyMemcached<T> extends AbstractDistributedCacheClient<T> implement
      * spymemcached's {@code cancel} marks even a completed operation cancelled (losing a result not
      * yet read), reruns the operation's completion callbacks on every call, and keeps answering
      * {@code true} for a request that was still queued for write.</li>
-     * <li>{@code cancel} returns {@code true} whenever it leaves the future cancelled. spymemcached
-     * answers {@code false} for a request already written to its server (it can no longer be
-     * stopped) but marks it cancelled all the same.</li>
-     * <li>{@code get} on a cancelled future throws the {@link CancellationException} itself rather
-     * than spymemcached's {@code ExecutionException(CancellationException)}. The wrapper is removed
-     * only when the future reports itself cancelled, so {@code get}, {@code isCancelled()} and
-     * {@code Future.state()} agree: a bulk read that the client discards itself (as its I/O thread
-     * does with every request awaiting a reply when a connection is lost) does not report itself
-     * cancelled, so it fails with that wrapper.</li>
-     * <li>A reply that completes the delegate while a cancellation is being applied is never both
-     * returned and reported cancelled: readers that see the cancellation claimed wait for it, and a
-     * result the cancellation then discards is replaced by a {@link CancellationException}.</li>
+     * <li>{@code cancel} returns {@code true} whenever it cancels the future. spymemcached answers
+     * {@code false} for a request already written to its server (it can no longer be stopped) but
+     * marks it cancelled all the same.</li>
+     * <li>Once {@code cancel} has decided to cancel, the future is cancelled whatever the delegate
+     * reports afterwards: a reply or a failure reply that completes the delegate while the
+     * cancellation is being applied is discarded, so {@code get}, {@code isCancelled()} and
+     * {@code Future.state()} agree. No reader waits for spymemcached's cancel itself.</li>
+     * <li>{@code get} on a future the delegate reports cancelled throws the
+     * {@link CancellationException} itself rather than spymemcached's
+     * {@code ExecutionException(CancellationException)}. A bulk read that the client discards itself
+     * (as its I/O thread does with every request awaiting a reply when a connection is lost) does not
+     * report itself cancelled, so it fails with that wrapper.</li>
      * <li>A bulk read whose wait ends with one node's request failed or discarded while another's is
-     * still pending can never succeed; its pending part is cancelled, as after a timed-out bounded
-     * wait, so the future completes instead of staying pending.</li>
+     * still pending can never succeed: it fails with that failure on every {@code get}, and its
+     * pending part is cancelled so nothing stays queued.</li>
      * </ul>
      * Everything else passes straight through. For a single-key operation, an expired timed
      * {@code get} is spymemcached's own operation timeout: it completes the future, after which
@@ -1005,89 +1009,128 @@ public class SpyMemcached<T> extends AbstractDistributedCacheClient<T> implement
      */
     private static class CancellationContractFuture<R> implements Future<R> {
 
+        /** {@link #decision}: no decision yet; the delegate's outcome is this future's outcome. */
+        static final int UNDECIDED = 0;
+        /** {@link #decision}: being decided under this object's monitor; readers wait for it there. */
+        static final int DECIDING = 1;
+        /** {@link #decision}: the delegate had completed first, so its own outcome stands. */
+        static final int DECLINED = 2;
+        /** {@link #decision}: this future is cancelled, whatever the delegate reports. */
+        static final int CANCELLED = 3;
+        /** {@link #decision}: this future failed with {@link #failure}, whatever the delegate reports. */
+        static final int FAILED = 4;
+
         final Future<R> delegate;
 
         /**
-         * Set, under this object's monitor, when the one cancellation of the delegate is claimed, and
-         * before that claim checks whether the delegate is done. Every reader that sees it set takes
-         * the monitor, so it waits for a cancellation in progress and then sees the delegate's final
-         * state, including the bulk future's unsynchronized cancelled flag written inside the cancel.
+         * The one decision to override the delegate's outcome, made by the first {@code cancel} or
+         * failed-wait cleanup. The decider publishes {@link #DECIDING} before it checks whether the
+         * delegate is done, so a reader that obtained the delegate's outcome and then sees
+         * {@link #UNDECIDED} knows the decision will be {@link #DECLINED}, and one that sees
+         * {@code DECIDING} waits on the monitor, which is held only for that check. spymemcached's
+         * cancel runs after the decision, outside the monitor.
          */
-        private volatile boolean cancelRequested;
+        private volatile int decision;
+
+        /** The failure of a {@link #FAILED} decision; written before the decision is published. */
+        private ExecutionException failure;
 
         CancellationContractFuture(final Future<R> delegate) {
             this.delegate = delegate;
         }
 
         /**
-         * Cancels the delegate operation unless it has already completed or been cancelled, or a
-         * cancellation has already been requested.
+         * Decides {@code outcome} unless a decision was already made or the delegate has completed
+         * (which decides {@link #DECLINED}).
          *
-         * @param mayInterruptIfRunning whether the delegate may interrupt work already in progress
-         * @return {@code true} if the operation is now cancelled (which does not prove that a request
-         *         already written to its server was stopped), or {@code false} if it had already
-         *         completed, was already cancelled, or is being cancelled by another call
-         * @throws RejectedExecutionException if the delegate's listener executor rejects a cancellation notification
+         * @param outcome {@link #CANCELLED} or {@link #FAILED}
+         * @param outcomeFailure the failure of a {@code FAILED} outcome, otherwise {@code null}
+         * @return {@code true} if {@code outcome} was decided, so the caller must cancel the delegate
          */
-        @Override
-        public synchronized boolean cancel(final boolean mayInterruptIfRunning) throws RejectedExecutionException {
-            if (cancelRequested) {
+        private synchronized boolean decide(final int outcome, final ExecutionException outcomeFailure) {
+            if (decision != UNDECIDED) {
                 return false;
             }
 
-            // Claim first, then check for completion. A reader that obtained a result checks the claim
-            // afterwards (see checkNotCancelled), so either it sees the claim and waits for this cancel's
-            // outcome, or this check sees the completion that produced its result and declines.
-            cancelRequested = true;
+            decision = DECIDING;
 
-            if (delegate.isDone() || delegate.isCancelled()) {
+            if (delegate.isDone()) {
+                decision = DECLINED;
                 return false;
             }
 
-            // spymemcached answers false for a request already written, yet marks it cancelled; the
-            // future is then cancelled, so report that rather than "could not be cancelled".
-            return delegate.cancel(mayInterruptIfRunning) | delegate.isCancelled();
+            failure = outcomeFailure;
+            decision = outcome;
+            return true;
         }
 
-        /**
-         * Cancels the delegate after a failed wait, unless a cancellation was already claimed: the
-         * bounded {@code get()}'s timeout, or a bulk read that failed while part of it is still pending.
-         * Unlike {@link #cancel(boolean)} it cancels even a delegate that has just completed, as the
-         * failure has already been reported to the waiting caller.
-         *
-         * @param failure the wait failure; a failure of the cancellation itself is suppressed onto it
-         */
-        final synchronized void cancelAfterWaitFailure(final Exception failure) {
-            if (!cancelRequested) {
-                cancelRequested = true;
-                cancelAfterFailure(delegate, failure);
-            }
-        }
+        /** Returns the decision, first waiting for one being made (only for its done check). */
+        final int decision() {
+            final int current = decision;
 
-        /**
-         * Reports whether the operation was cancelled. After a cancellation was claimed this waits for
-         * it to finish, so the answer is never ahead of {@link #get()}.
-         *
-         * @return {@code true} if the operation was cancelled
-         */
-        @Override
-        public boolean isCancelled() {
-            if (!cancelRequested) {
-                return delegate.isCancelled();
+            if (current != DECIDING) {
+                return current;
             }
 
             synchronized (this) {
-                return delegate.isCancelled();
+                return decision;
             }
+        }
+
+        /**
+         * Cancels the operation unless it has already completed, been cancelled, or failed.
+         *
+         * @param mayInterruptIfRunning whether the delegate may interrupt work already in progress
+         * @return {@code true} if this call cancelled the future (which does not prove that a request
+         *         already written to its server was stopped), or {@code false} if it had already
+         *         completed, been cancelled, or failed
+         * @throws RejectedExecutionException if the delegate's listener executor rejects a cancellation notification
+         */
+        @Override
+        public boolean cancel(final boolean mayInterruptIfRunning) throws RejectedExecutionException {
+            if (!decide(CANCELLED, null)) {
+                return false;
+            }
+
+            // spymemcached marks the operation cancelled even when it answers false (a request
+            // already written can no longer be stopped); the future is cancelled either way.
+            delegate.cancel(mayInterruptIfRunning);
+            return true;
+        }
+
+        /**
+         * Gives up on the delegate after a failed wait, unless it completed first or the outcome is
+         * already decided: decides {@code outcome} and cancels the delegate so nothing stays queued.
+         *
+         * @param outcome {@link #CANCELLED} or {@link #FAILED}
+         * @param outcomeFailure the failure of a {@code FAILED} outcome, otherwise {@code null}
+         * @param waitFailure the wait failure; a failure of the cancellation itself is suppressed onto it
+         * @return {@code true} if this call decided {@code outcome}
+         */
+        final boolean abandon(final int outcome, final ExecutionException outcomeFailure, final Exception waitFailure) {
+            if (!decide(outcome, outcomeFailure)) {
+                return false;
+            }
+
+            cancelAfterFailure(delegate, waitFailure);
+            return true;
+        }
+
+        @Override
+        public boolean isCancelled() {
+            final int current = decision();
+            return current == CANCELLED || (current != FAILED && delegate.isCancelled());
         }
 
         @Override
         public boolean isDone() {
-            return delegate.isDone();
+            return decision >= CANCELLED || delegate.isDone();
         }
 
         @Override
         public R get() throws InterruptedException, ExecutionException, CancellationException {
+            throwIfDecided();
+
             final R result;
 
             try {
@@ -1096,7 +1139,8 @@ public class SpyMemcached<T> extends AbstractDistributedCacheClient<T> implement
                 throw settleFailure(e);
             }
 
-            return checkNotCancelled(result);
+            throwIfDecided();
+            return result;
         }
 
         /**
@@ -1117,6 +1161,8 @@ public class SpyMemcached<T> extends AbstractDistributedCacheClient<T> implement
         @Override
         public R get(final long timeout, final TimeUnit unit)
                 throws NullPointerException, InterruptedException, ExecutionException, CancellationException, TimeoutException {
+            throwIfDecided();
+
             final R result;
 
             try {
@@ -1125,40 +1171,45 @@ public class SpyMemcached<T> extends AbstractDistributedCacheClient<T> implement
                 throw settleFailure(e);
             }
 
-            return checkNotCancelled(result);
+            throwIfDecided();
+            return result;
         }
 
         /**
-         * Returns {@code result} unless a cancellation claimed while the delegate was completing took
-         * effect, in which case the result is discarded, as {@link #isCancelled()} then reports.
+         * Throws the decided outcome, if any. Called before waiting, so a decided future answers at
+         * once, and after the delegate returned a result, which a decision made while the delegate was
+         * completing overrides.
          */
-        final R checkNotCancelled(final R result) throws CancellationException {
-            if (cancelRequested) {
-                synchronized (this) {
-                    if (delegate.isCancelled()) {
-                        throw new CancellationException("Cancelled");
-                    }
-                }
-            }
+        final void throwIfDecided() throws ExecutionException, CancellationException {
+            final int current = decision();
 
-            return result;
+            if (current == CANCELLED) {
+                throw new CancellationException("Cancelled");
+            } else if (current == FAILED) {
+                throw failure;
+            }
         }
 
         /**
          * Returns the exception to throw for a failed delegate {@code get}. spymemcached's bulk future
          * checks each node operation after its wait expires, so it can report one node's failure or
-         * discarded request while another node's request is still pending: that read can never succeed,
-         * so its pending part is cancelled rather than left queued (the future then completes, as after
-         * a timeout). A wrapped {@link CancellationException} is thrown bare when the future reports
-         * itself cancelled.
+         * discarded request while another node's request is still pending: that read can never
+         * succeed, so it is decided FAILED with this failure and its pending part is cancelled. A
+         * decided outcome overrides the delegate's failure; otherwise a wrapped
+         * {@link CancellationException} is thrown bare when the delegate reports itself cancelled.
          */
         final ExecutionException settleFailure(final ExecutionException e) throws CancellationException {
             if (!delegate.isDone()) {
-                cancelAfterWaitFailure(e);
-                return e;
+                abandon(FAILED, e, e);
             }
 
-            if (e.getCause() instanceof final CancellationException cancellation && isCancelled()) {
+            final int current = decision();
+
+            if (current == CANCELLED) {
+                throw e.getCause() instanceof final CancellationException cancellation ? cancellation : new CancellationException("Cancelled");
+            } else if (current == FAILED) {
+                return failure;
+            } else if (e.getCause() instanceof final CancellationException cancellation && delegate.isCancelled()) {
                 throw cancellation;
             }
 
@@ -1168,9 +1219,9 @@ public class SpyMemcached<T> extends AbstractDistributedCacheClient<T> implement
 
     /**
      * Delegating future that also bounds the no-argument {@code get()}: an expired default wait
-     * cancels the delegate (through the same single cancellation request as {@code cancel}, so
-     * callers timing out together cancel it once) and is reported as an {@link ExecutionException}.
-     * The caller-timed {@code get} passes straight through.
+     * cancels the delegate (once, sharing {@code cancel}'s single decision) and is reported as an
+     * {@link ExecutionException}, unless the reply arrived after the wait expired, which is then
+     * returned instead. The caller-timed {@code get} passes straight through.
      */
     private static final class DefaultTimeoutFuture<R> extends CancellationContractFuture<R> {
 
@@ -1201,6 +1252,8 @@ public class SpyMemcached<T> extends AbstractDistributedCacheClient<T> implement
          */
         @Override
         public R get() throws InterruptedException, ExecutionException, CancellationException {
+            throwIfDecided();
+
             final R result;
 
             try {
@@ -1210,11 +1263,38 @@ public class SpyMemcached<T> extends AbstractDistributedCacheClient<T> implement
             } catch (final TimeoutException e) {
                 // A timed-out bulk request is no longer useful to this caller. Cancellation also
                 // keeps reconnect queues from retaining work that may never receive a response.
-                cancelAfterWaitFailure(e);
-                throw new ExecutionException(e);
+                if (abandon(CANCELLED, null, e)) {
+                    throw new ExecutionException(e);
+                }
+
+                final int current = decision();
+
+                if (current == FAILED) {
+                    throwIfDecided(); // a failure decided by another call is this read's outcome
+                } else if (current != DECLINED) {
+                    throw new ExecutionException(e);
+                }
+
+                // The reply arrived after the wait expired; another caller may already hold it, so
+                // the read is not cancelled and this caller gets it too.
+                return lateOutcome(e);
             }
 
-            return checkNotCancelled(result);
+            throwIfDecided();
+            return result;
+        }
+
+        /** Returns the outcome of a delegate that completed after this caller's wait expired. */
+        private R lateOutcome(final TimeoutException waitTimeout) throws InterruptedException, ExecutionException, CancellationException {
+            try {
+                return delegate.get(timeoutMillis, TimeUnit.MILLISECONDS);
+            } catch (final ExecutionException e) {
+                throw settleFailure(e);
+            } catch (final TimeoutException unexpected) {
+                // Cannot happen (the delegate is done); report the original expiry if it does.
+                waitTimeout.addSuppressed(unexpected);
+                throw new ExecutionException(waitTimeout);
+            }
         }
     }
 

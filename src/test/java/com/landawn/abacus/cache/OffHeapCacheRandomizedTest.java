@@ -97,6 +97,8 @@ class OffHeapCacheRandomizedTest {
                         if (read == null) {
                             if (stored != null) {
                                 assertFalse(stored.onDisk(), () -> "seed " + currentSeed + ": disk entry " + key + " read as a miss");
+                                // Only this thread writes, so a key still mapped after the miss was mapped during it.
+                                assertFalse(isMapped(cache, key), () -> "seed " + currentSeed + ": live entry " + key + " read as a miss");
                                 assertTrue(cache.stats().evictionCount() > stored.evictionsBeforeWrite(),
                                         () -> "seed " + currentSeed + ": " + key + " read as a miss with no eviction since it was written");
                                 model.remove(key);
@@ -134,6 +136,19 @@ class OffHeapCacheRandomizedTest {
     @ParameterizedTest
     @EnumSource(OffHeapBackend.class)
     void concurrentRandomTrafficNeverReturnsATornValueAndKeepsAccountingConsistent(final OffHeapBackend backend) throws Exception {
+        // The payload check below can only catch another key's value if no two keys share a pattern
+        // (checked from 16 bytes up; a value of a few bytes cannot tell 30 keys apart).
+        for (final int size : new int[] { 16, 64, 8192 }) {
+            for (int a = 0; a < 30; a++) {
+                for (int b = a + 1; b < 30; b++) {
+                    final int keyA = a;
+                    final int keyB = b;
+                    assertFalse(java.util.stream.IntStream.range(0, size).allMatch(i -> patternByte(keyA, size, i) == patternByte(keyB, size, i)),
+                            () -> "keys " + keyA + " and " + keyB + " share a payload pattern at size " + size);
+                }
+            }
+        }
+
         for (int round = 0; round < 3; round++) {
             final Map<String, byte[]> backing = new ConcurrentHashMap<>();
             final OffHeapStore<String> store = store(backing, null);
@@ -327,10 +342,9 @@ class OffHeapCacheRandomizedTest {
                         actualSlotSizes.add(slotSizeOfSegment.get(segment));
                     }
 
-                    final List<Integer> expectedSlotSizes = expectedSlotSizes(entry.size, cache.maxBlockSize);
-                    actualSlotSizes.sort(null);
-                    expectedSlotSizes.sort(null);
-                    assertEquals(expectedSlotSizes, actualSlotSizes, () -> "slot sizes of " + mapping.getKey() + " (" + entry.size + " bytes)");
+                    // In chunk order: reads copy full blocks first and the short tail last.
+                    assertEquals(expectedSlotSizes(entry.size, cache.maxBlockSize), actualSlotSizes,
+                            () -> "slot sizes of " + mapping.getKey() + " (" + entry.size + " bytes), in chunk order");
                     occupiedMemory += occupiedMemoryOf(entry.size, cache.maxBlockSize);
                 } else {
                     diskEntries++;
@@ -346,6 +360,23 @@ class OffHeapCacheRandomizedTest {
             assertEquals(dataSizeOnDisk, stats.dataSizeOnDisk(), "dataSizeOnDisk");
             // Per segment, not just in total: a surplus in one segment cannot hide a deficit in another.
             assertEquals(reportedUsedPerSegment, ownedPerSegment, "occupied slots per segment");
+
+            // Every owned slot is allocated in its segment, and each segment allocates exactly its owned slots.
+            final AbstractOffHeapCache.Segment[] segments = (AbstractOffHeapCache.Segment[]) field("segments").get(cache);
+            for (final long slot : ownedSlots) {
+                final AbstractOffHeapCache.Segment segment = segments[(int) (slot >>> SLOT_INDEX_BITS)];
+                final int slotIndex = (int) (slot & ((1 << SLOT_INDEX_BITS) - 1));
+                assertTrue(slotIndex < segment.slotCount, () -> "slot " + slot + " is beyond its segment's " + segment.slotCount + " slots");
+                assertTrue(segment.slotBits.get(slotIndex), () -> "slot " + slot + " is owned but not allocated");
+            }
+            for (final AbstractOffHeapCache.Segment segment : segments) {
+                if (segment == null) {
+                    continue; // segments are created on first use
+                }
+
+                assertEquals(segment.used, segment.slotBits.cardinality(), () -> "allocation bits of segment " + segment.index);
+                assertEquals(ownedPerSegment.getOrDefault(segment.index, 0), segment.used, () -> "owned slots of segment " + segment.index);
+            }
 
             for (final String key : backing.keySet()) {
                 final AbstractOffHeapCache.Entry<byte[]> entry = entries.get(key);
@@ -375,8 +406,20 @@ class OffHeapCacheRandomizedTest {
 
     /** A byte that depends on the key, the value's length, and the position within the value. */
     private static byte patternByte(final int keyIndex, final int size, final int position) {
-        final int x = keyIndex * 0x9E3779B9 ^ size * 0x85EBCA6B ^ position * 0xC2B2AE35;
-        return (byte) (x ^ x >>> 15);
+        // A 64-bit finalizer (MurmurHash3's fmix64) over all three inputs: a weak mix let distinct keys
+        // produce identical patterns.
+        long z = keyIndex * 0x9E3779B97F4A7C15L + size * 0xC2B2AE3D27D4EB4FL + position * 0x165667B19E3779F9L;
+        z = (z ^ z >>> 33) * 0xFF51AFD7ED558CCDL;
+        z = (z ^ z >>> 33) * 0xC4CEB9FE1A85EC53L;
+        return (byte) (z ^ z >>> 33);
+    }
+
+    /** Whether {@code key} is mapped to any entry not yet freed. */
+    private static boolean isMapped(final AbstractOffHeapCache<String, byte[]> cache, final String key) throws ReflectiveOperationException {
+        @SuppressWarnings("unchecked")
+        final Map<String, AbstractOffHeapCache.Entry<byte[]>> entries = (Map<String, AbstractOffHeapCache.Entry<byte[]>>) field("entries").get(cache);
+        final AbstractOffHeapCache.Entry<byte[]> entry = entries.get(key);
+        return entry != null && !entry.freed;
     }
 
     /** Whether {@code key} currently maps to a live disk-backed entry. */

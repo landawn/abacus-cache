@@ -129,7 +129,8 @@ import com.landawn.abacus.util.function.TriPredicate;
  * falls back to the disk store when one is configured. If no store absorbs the value — because
  * none is configured, because the {@code storeSelector} restricted the value to memory, or
  * because the store write was rejected — the put returns {@code false} and
- * schedules an asynchronous, debounced vacate pass. The pass first removes the expired
+ * schedules an asynchronous vacate pass, unless one is already running or one finished within the
+ * last 3 seconds (a put rejected then schedules nothing). The pass first removes the expired
  * memory-resident entries, then evicts least-recently-accessed ones until about
  * {@code vacatingFactor} of the memory-resident entries present when it started are gone (expired
  * ones included), and reclaims the now-empty segments.
@@ -1124,8 +1125,8 @@ abstract class AbstractOffHeapCache<K, V> extends AbstractCache<K, V> {
      * doomed put schedules no vacate pass and leaves the in-memory cache contents untouched.
      *
      * <p><b>Replacement failure:</b> a failed replacement never loses the prior entry itself (though a
-     * replacement rejected for lack of memory schedules a vacate pass, which may evict the prior entry
-     * like any other least-recently-accessed one). The new
+     * replacement rejected for lack of memory may schedule a vacate pass, which may evict the prior
+     * entry like any other least-recently-accessed one). The new
      * entry is installed atomically with the retirement of the old one, and a failed or throwing
      * disk write leaves the prior mapping and its bytes unchanged per the {@link OffHeapStore#put}
      * contract. There are three exceptions to "a throwing put changed nothing". One is a failure of
@@ -2180,25 +2181,19 @@ abstract class AbstractOffHeapCache<K, V> extends AbstractCache<K, V> {
     }
 
     /**
-     * Evicts {@code entry} if the key still maps to it and it was not accessed after
-     * {@code threshold}, re-checking the access time under the entry's monitor: a read that the
-     * vacate pass's unlocked check missed (it completed between that check and this removal)
-     * refreshes the time under the same monitor, so the entry is spared.
-     *
-     * @return {@code false} if the entry was spared because it was accessed after
-     *         {@code threshold}; {@code true} if it was evicted or the key no longer maps to it
+     * Evicts {@code entry} if its key still maps to it and its access count is still
+     * {@code snapshotAccessCount}, as the vacate pass's snapshot read it. Every read touches the entry
+     * under its monitor, incrementing that count, so a read that completed before this removal takes
+     * the monitor spares the entry, whatever its timestamp.
      */
-    private boolean evictIfNotAccessedAfter(final K key, final Entry<V> entry, final long threshold) {
-        final boolean[] spared = { false };
-
+    private void evictIfUntouched(final K key, final Entry<V> entry, final int snapshotAccessCount) {
         entries.compute(key, (k, current) -> {
             if (current != entry) {
                 return current;
             }
 
             synchronized (entry) {
-                if (entry.activityPrint.getLastAccessTime() > threshold) {
-                    spared[0] = true;
+                if (entry.activityPrint.getAccessCount() != snapshotAccessCount) {
                     return current;
                 }
 
@@ -2206,8 +2201,6 @@ abstract class AbstractOffHeapCache<K, V> extends AbstractCache<K, V> {
                 return null;
             }
         });
-
-        return !spared[0];
     }
 
     /**
@@ -2603,40 +2596,62 @@ abstract class AbstractOffHeapCache<K, V> extends AbstractCache<K, V> {
      * entries are not candidates: evicting them frees no native memory, which is the only pressure a
      * vacate exists to relieve.
      *
-     * <p>Two passes over the index: the first freezes every candidate's access time into a primitive
-     * array and selects the target-th smallest as a threshold (the newest of them when every candidate
-     * is a victim); the second evicts the entries whose live access time is below it, plus as many at
-     * it as the target leaves room for. Only the times are kept between the passes (8 bytes per
-     * candidate, no per-candidate object, which matters because the pass runs when memory is short).
-     * The live access time is checked again under the entry's monitor at removal, so an entry read
-     * since the first pass, up to the moment its removal takes effect, is spared, and so is an entry
-     * written after the first pass (its access time is newer than the threshold unless it shares the
-     * threshold's millisecond).
+     * <p>The pass snapshots every candidate: its key, its entry, its access count, and its access time
+     * packed with its snapshot index into one {@code long} (about 20 bytes per candidate and no
+     * per-candidate object, which matters because the pass runs when memory is short). Selecting the
+     * target number of smallest packed values picks the least recently accessed candidates, ties
+     * broken by snapshot order, so exactly the target is chosen. A victim is evicted only if, under
+     * its monitor, its key still maps to the same entry and its access count is unchanged: an entry
+     * read since the snapshot, up to the moment its removal takes effect, is spared whatever the clock
+     * says (an access count saturated at {@link Integer#MAX_VALUE} no longer changes, so such an entry
+     * is judged by its age alone), and an entry written or promoted after the snapshot is never a
+     * victim. Spared victims are not replaced, so the pass may evict a little less than the target.
      * A victim whose removal fails (a throwing key method) is skipped, so the other victims are still
      * evicted; such failures are reported by one summary warning.
      */
+    @SuppressWarnings("unchecked")
     private void evictLeastRecentlyAccessed(final int alreadyFreed) {
-        // Frozen copies: selecting on the live (volatile, concurrently touched) times would make
-        // comparisons inconsistent mid-selection. Sized from the estimated memory entries rather than
-        // entries.size() so disk-heavy caches do not over-allocate.
-        final int estimatedMemoryEntries = (int) Math.min(MAX_CANDIDATE_ARRAY_LENGTH, Math.max(16L, entryCount.sum() - sizeOnDisk.sum()));
-        long[] accessTimes = new long[estimatedMemoryEntries];
+        // Sized from the estimated memory entries rather than entries.size() so disk-heavy caches do
+        // not over-allocate.
+        int capacity = (int) Math.min(MAX_CANDIDATE_ARRAY_LENGTH, Math.max(16L, entryCount.sum() - sizeOnDisk.sum()));
+        Object[] keys = new Object[capacity];
+        Object[] candidates = new Object[capacity];
+        int[] accessCounts = new int[capacity];
+        long[] packed = new long[capacity];
+        final long timeBase = System.currentTimeMillis() + PACKED_TIME_AHEAD_MILLIS - PACKED_TIME_SPAN_MILLIS;
         int candidateCount = 0;
 
-        for (final Entry<V> entry : entries.values()) {
-            if (entry.isMemory() && !entry.freed) {
-                if (candidateCount == accessTimes.length) {
-                    if (candidateCount == MAX_CANDIDATE_ARRAY_LENGTH) {
-                        // Only a region of over ~128 GiB (2^31 entries of at least 64 bytes) holds
-                        // this many memory entries: select among these.
-                        break;
-                    }
+        for (final Map.Entry<K, Entry<V>> mapping : entries.entrySet()) {
+            final Entry<V> entry = mapping.getValue();
 
-                    accessTimes = Arrays.copyOf(accessTimes, newCandidateArrayLength(candidateCount));
+            if (!entry.isMemory() || entry.freed) {
+                continue;
+            }
+
+            if (candidateCount == capacity) {
+                if (candidateCount == MAX_CANDIDATE_ARRAY_LENGTH) {
+                    // Only a region of over ~128 GiB (2^31 entries of at least 64 bytes) holds
+                    // this many memory entries: select among these.
+                    break;
                 }
 
-                accessTimes[candidateCount++] = entry.activityPrint.getLastAccessTime();
+                capacity = newCandidateArrayLength(candidateCount);
+                keys = Arrays.copyOf(keys, capacity);
+                candidates = Arrays.copyOf(candidates, capacity);
+                accessCounts = Arrays.copyOf(accessCounts, capacity);
+                packed = Arrays.copyOf(packed, capacity);
             }
+
+            // The count is read before the time: a read in between leaves the snapshot a lower count,
+            // which only spares the entry.
+            accessCounts[candidateCount] = entry.activityPrint.getAccessCount();
+            // Times are kept relative to the pass, saturating about 24.6 days before it and 4.6 hours
+            // after it (a clock stepped back); entries beyond either bound tie, broken by index.
+            final long relativeTime = Math.clamp(entry.activityPrint.getLastAccessTime() - timeBase, 0L, PACKED_TIME_SPAN_MILLIS);
+            packed[candidateCount] = relativeTime << 32 | candidateCount;
+            keys[candidateCount] = mapping.getKey();
+            candidates[candidateCount] = entry;
+            candidateCount++;
         }
 
         if (candidateCount == 0) {
@@ -2648,78 +2663,21 @@ abstract class AbstractOffHeapCache<K, V> extends AbstractCache<K, V> {
             return; // The sweep already freed the vacatingFactor share.
         }
 
-        final long threshold;
-        int victimsAtThreshold;
+        final int victimCount = Math.min(evictTargetCount, candidateCount);
 
-        if (evictTargetCount < candidateCount) {
-            // [0, evictTargetCount) now holds the smallest times, so every time below the threshold
-            // is there, and the threshold's own victims are its copies there.
-            selectSmallest(accessTimes, candidateCount, evictTargetCount);
-            threshold = accessTimes[evictTargetCount - 1];
-            victimsAtThreshold = 0;
-
-            for (int i = 0; i < evictTargetCount; i++) {
-                if (accessTimes[i] == threshold) {
-                    victimsAtThreshold++;
-                }
-            }
-        } else {
-            // Every candidate is a victim. The threshold is still the newest candidate time, not
-            // Long.MAX_VALUE, so that entries written after the first pass (not candidates) survive.
-            long newest = Long.MIN_VALUE;
-            int atNewest = 0;
-
-            for (int i = 0; i < candidateCount; i++) {
-                if (accessTimes[i] > newest) {
-                    newest = accessTimes[i];
-                    atNewest = 1;
-                } else if (accessTimes[i] == newest) {
-                    atNewest++;
-                }
-            }
-
-            threshold = newest;
-            victimsAtThreshold = atNewest;
+        if (victimCount < candidateCount) {
+            // [0, victimCount) now holds the smallest packed values: the victims.
+            selectSmallest(packed, candidateCount, victimCount);
         }
 
-        accessTimes = null; // not needed by the second pass
-
-        int selectedCount = 0;
         int failedCount = 0;
         Throwable firstFailure = null;
 
-        for (final Map.Entry<K, Entry<V>> mapEntry : entries.entrySet()) {
-            if (selectedCount == evictTargetCount) {
-                break;
-            }
-
-            final Entry<V> entry = mapEntry.getValue();
-
-            if (!entry.isMemory() || entry.freed) {
-                continue;
-            }
-
-            final long accessTime = entry.activityPrint.getLastAccessTime();
-
-            if (accessTime > threshold || accessTime == threshold && victimsAtThreshold == 0) {
-                continue;
-            }
-
-            if (accessTime == threshold) {
-                victimsAtThreshold--;
-            }
-
-            selectedCount++;
+        for (int i = 0; i < victimCount; i++) {
+            final int index = (int) packed[i];
 
             try {
-                if (!evictIfNotAccessedAfter(mapEntry.getKey(), entry, threshold)) {
-                    // Read after the check above: spared, so it does not use up a victim's place.
-                    selectedCount--;
-
-                    if (accessTime == threshold) {
-                        victimsAtThreshold++;
-                    }
-                }
+                evictIfUntouched((K) keys[index], (Entry<V>) candidates[index], accessCounts[index]);
             } catch (final Throwable e) {
                 // Throwable, as in the vacate task. A victim that cannot be removed is never accessed
                 // again (its lookups fail too), so it stays the least recently accessed entry: stopping
@@ -2734,7 +2692,7 @@ abstract class AbstractOffHeapCache<K, V> extends AbstractCache<K, V> {
 
         if (firstFailure != null) {
             logger.warn(
-                    failedCount + " of " + selectedCount
+                    failedCount + " of " + victimCount
                             + " off-heap cache entries selected by the vacate pass could not be evicted; a later put under memory pressure will retry",
                     firstFailure);
         }
@@ -2798,6 +2756,12 @@ abstract class AbstractOffHeapCache<K, V> extends AbstractCache<K, V> {
             }
         }
     }
+
+    /** Span of the access times a vacate pass orders exactly: the 31 bits above a candidate's index. */
+    private static final long PACKED_TIME_SPAN_MILLIS = (1L << 31) - 1;
+
+    /** How far past the pass's start (a clock stepped back) access times are still ordered exactly. */
+    private static final long PACKED_TIME_AHEAD_MILLIS = 1L << 24;
 
     /** The longest candidate array a vacate pass allocates (the usual VM array-length headroom). */
     private static final int MAX_CANDIDATE_ARRAY_LENGTH = Integer.MAX_VALUE - 8;

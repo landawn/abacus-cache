@@ -6147,6 +6147,81 @@ class AbstractOffHeapCacheTest {
                 cache.close();
             }
         }
+
+        /**
+         * A read that lands in the same millisecond as the victim's previous access leaves its access
+         * time unchanged; it must still spare the victim (the clock's resolution must not decide).
+         */
+        @Test
+        void aReadInTheSameMillisecondAsTheVictimsLastAccessStillSparesIt() throws Exception {
+            final OffHeapCache<HashedKey, byte[]> cache = OffHeapCache.<HashedKey, byte[]> builder().capacityInMB(1).evictDelay(0).vacatingFactor(0.2f).build();
+            final HashedKey victim = new HashedKey(0);
+
+            try {
+                final long now = System.currentTimeMillis();
+                final long victimAccessTime = now - 129_000L;
+                for (int i = 0; i < 128; i++) {
+                    final HashedKey key = i == 0 ? victim : new HashedKey(i);
+                    assertTrue(cache.put(key, new byte[8192]));
+                    setActivityTime(entriesOf(cache).get(key).activityPrint, "lastAccessTime", now - (128 - i) * 1_000L - (i == 0 ? 1_000L : 0L));
+                }
+
+                victim.parkNextHashByAThreadOtherThan(Thread.currentThread());
+                assertFalse(cache.put(new HashedKey(1_000), new byte[8192]), "the segment is full: this put fails and schedules a vacate");
+                assertTrue(victim.parked.await(5, TimeUnit.SECONDS), "the pass must reach the victim's removal");
+                assertNotNull(cache.getOrNull(victim));
+                // As if the read had landed in the millisecond of the victim's previous access.
+                setActivityTime(entriesOf(cache).get(victim).activityPrint, "lastAccessTime", victimAccessTime);
+                victim.release.countDown();
+
+                final AtomicBoolean vacating = vacatingGateOf(cache);
+                awaitCondition("vacate pass finished", () -> !vacating.get());
+                assertTrue(cache.containsKey(victim), "a victim read before its eviction took effect must be spared, whatever its timestamp");
+            } finally {
+                victim.release.countDown();
+                cache.close();
+            }
+        }
+
+        /**
+         * A put whose entry was created before the pass's snapshot but published after it carries an access
+         * time older than the cutoff. It is not one of the pass's candidates and must not be evicted.
+         */
+        @Test
+        void aReplacementPublishedAfterTheSnapshotWithAnOldTimestampIsNotEvicted() throws Exception {
+            final OffHeapCache<HashedKey, byte[]> cache = OffHeapCache.<HashedKey, byte[]> builder().capacityInMB(1).evictDelay(0).vacatingFactor(0.2f).build();
+            final HashedKey[] keys = new HashedKey[128];
+
+            try {
+                // Key i was last read (i + 1) seconds ago: the 25 oldest, keys 103..127, are the victims,
+                // and an index-order pass reaches key 103 first.
+                final long now = System.currentTimeMillis();
+                for (int i = 0; i < 128; i++) {
+                    keys[i] = new HashedKey(i);
+                    assertTrue(cache.put(keys[i], new byte[8192]));
+                    setActivityTime(entriesOf(cache).get(keys[i]).activityPrint, "lastAccessTime", now - (i + 1) * 1_000L);
+                }
+
+                keys[103].parkNextHashByAThreadOtherThan(Thread.currentThread());
+                assertFalse(cache.put(new HashedKey(1_000), new byte[8192]), "the segment is full: this put fails and schedules a vacate");
+                assertTrue(keys[103].parked.await(5, TimeUnit.SECONDS), "the pass must reach a victim's removal");
+
+                cache.remove(keys[0]); // makes room for the replacement
+                final byte[] replacement = new byte[8192];
+                replacement[0] = 42;
+                assertTrue(cache.put(keys[110], replacement));
+                // As if the replacement's entry had been created (and timestamped) before the snapshot.
+                setActivityTime(entriesOf(cache).get(keys[110]).activityPrint, "lastAccessTime", now - 500_000L);
+                keys[103].release.countDown();
+
+                final AtomicBoolean vacating = vacatingGateOf(cache);
+                awaitCondition("vacate pass finished", () -> !vacating.get());
+                assertArrayEquals(replacement, cache.getOrNull(keys[110]), "a value published after the snapshot is not a candidate");
+            } finally {
+                keys[103].release.countDown();
+                cache.close();
+            }
+        }
     }
 
     /**

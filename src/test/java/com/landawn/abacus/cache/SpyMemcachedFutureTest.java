@@ -1467,8 +1467,11 @@ class SpyMemcachedFutureTest {
         verify(bulk, times(1)).cancel(true);
         assertTrue(future.isCancelled());
         assertEquals(Future.State.CANCELLED, future.state());
-        assertSame(cancellation, assertThrows(CancellationException.class, future::get));
-        assertSame(cancellation, assertThrows(CancellationException.class, () -> future.get(1L, TimeUnit.SECONDS)));
+        // A cancelled future answers from its own decision, without waiting on the delegate.
+        assertThrows(CancellationException.class, future::get);
+        assertThrows(CancellationException.class, () -> future.get(1L, TimeUnit.SECONDS));
+        verify(bulk, never()).get();
+        verify(bulk, never()).get(anyLong(), any(TimeUnit.class));
     }
 
     /**
@@ -1565,13 +1568,131 @@ class SpyMemcachedFutureTest {
             assertEquals(2, operations.size(), "one operation per node");
             operations.get(0).cancel(); // the I/O thread discards one node's part on a lost connection
 
-            assertInstanceOf(CancellationException.class, assertThrows(ExecutionException.class, bulk::get).getCause());
+            final ExecutionException failure = assertThrows(ExecutionException.class, bulk::get);
+            assertInstanceOf(CancellationException.class, failure.getCause());
             assertTrue(operations.get(1).isCancelled(), "the pending part must not stay queued");
             assertTrue(bulk.isDone(), "the failed read must not keep reporting RUNNING");
+            // A client-discarded read is a failure, not a cancellation, even though cleaning it up
+            // cancelled its pending part; every later get reports that same failure.
+            assertFalse(bulk.isCancelled());
+            assertEquals(Future.State.FAILED, bulk.state());
+            assertSame(failure, assertThrows(ExecutionException.class, bulk::get));
+            assertSame(failure, assertThrows(ExecutionException.class, () -> bulk.get(1L, TimeUnit.SECONDS)));
             assertFalse(bulk.cancel(true), "the read is over");
         } finally {
             delegate.shutdown();
         }
+    }
+
+    /**
+     * The bounded get's timeout cleanup must not cancel a read whose reply arrived after the wait
+     * expired: another caller may already have received that reply, and a completed future must not
+     * turn CANCELLED. The timed-out caller gets the reply too.
+     */
+    @Test
+    @SuppressWarnings("unchecked")
+    void timeoutCleanupLeavesAReadThatCompletedMeanwhile() throws Exception {
+        final MemcachedClient delegate = mock(MemcachedClient.class);
+        final BulkFuture<Map<String, Object>> bulk = mock(BulkFuture.class);
+        final AtomicBoolean replied = new AtomicBoolean();
+        final AtomicBoolean firstWait = new AtomicBoolean(true);
+        when(bulk.isDone()).thenAnswer(invocation -> replied.get());
+        when(bulk.get(anyLong(), any(TimeUnit.class))).thenAnswer(invocation -> {
+            if (firstWait.getAndSet(false)) {
+                replied.set(true); // the reply arrives just after the wait expired
+                throw new TimeoutException("bounded wait expired");
+            }
+            return Map.of("k", "v");
+        });
+        when(bulk.get()).thenReturn(Map.of("k", "v"));
+        when(delegate.asyncGetBulk(any(String[].class))).thenReturn(bulk);
+
+        final Future<Map<String, Object>> future = clientWithDelegate(delegate).asyncGetBulk("k");
+        assertEquals(Map.of("k", "v"), future.get(), "the timed-out caller receives the reply that arrived meanwhile");
+        verify(bulk, never()).cancel(anyBoolean());
+        assertFalse(future.isCancelled());
+        assertEquals(Future.State.SUCCESS, future.state());
+        assertEquals(Map.of("k", "v"), future.get());
+    }
+
+    /**
+     * A reader that obtained a reply while a cancellation of that read is being applied must not wait
+     * for spymemcached's cancel to finish: its timed get must answer within its own deadline.
+     */
+    @Test
+    @SuppressWarnings("unchecked")
+    void timedGetDoesNotWaitForAnInProgressCancel() throws Exception {
+        final MemcachedClient delegate = mock(MemcachedClient.class);
+        final BulkFuture<Map<String, Object>> bulk = mock(BulkFuture.class);
+        final AtomicBoolean replied = new AtomicBoolean();
+        final AtomicBoolean cancelled = new AtomicBoolean();
+        final CountDownLatch cancelling = new CountDownLatch(1);
+        final CountDownLatch finishCancel = new CountDownLatch(1);
+        when(bulk.isDone()).thenAnswer(invocation -> replied.get() || cancelled.get());
+        when(bulk.isCancelled()).thenAnswer(invocation -> cancelled.get());
+        when(bulk.cancel(true)).thenAnswer(invocation -> {
+            replied.set(true); // the reply arrives while the cancellation is being applied
+            cancelling.countDown();
+            assertTrue(finishCancel.await(5, TimeUnit.SECONDS));
+            cancelled.set(true);
+            return false;
+        });
+        when(bulk.get(anyLong(), any(TimeUnit.class))).thenReturn(Map.of("k", "v"));
+        when(delegate.asyncGetBulk(any(String[].class))).thenReturn(bulk);
+        final Future<Map<String, Object>> future = clientWithDelegate(delegate).asyncGetBulk("k");
+
+        final Thread canceller = new Thread(() -> future.cancel(true));
+        canceller.start();
+        try {
+            assertTrue(cancelling.await(5, TimeUnit.SECONDS), "spymemcached's cancel must be in progress");
+            final FutureTask<Object> reader = new FutureTask<>(() -> {
+                try {
+                    return future.get(1L, TimeUnit.MILLISECONDS);
+                } catch (final CancellationException e) {
+                    return e;
+                }
+            });
+            new Thread(reader).start();
+            assertInstanceOf(CancellationException.class, reader.get(2, TimeUnit.SECONDS),
+                    "the reader must answer at once from the decided cancellation, not after spymemcached's cancel");
+            assertTrue(future.isCancelled());
+            assertTrue(future.isDone());
+        } finally {
+            finishCancel.countDown();
+            canceller.join(5_000);
+        }
+    }
+
+    /**
+     * A failure reply that completes an operation while its cancellation is being applied must not
+     * contradict the cancellation: once cancel() returned true and the future reports CANCELLED, every
+     * get throws CancellationException rather than the operation's failure.
+     */
+    @Test
+    @SuppressWarnings("unchecked")
+    void failureReplyRacingACancelIsReportedAsTheCancellation() throws Exception {
+        final MemcachedClient delegate = mock(MemcachedClient.class);
+        final OperationFuture<Boolean> removal = mock(OperationFuture.class);
+        final AtomicBoolean failed = new AtomicBoolean();
+        final AtomicBoolean cancelled = new AtomicBoolean();
+        final ExecutionException serverError = new ExecutionException(new IllegalStateException("SERVER_ERROR out of memory"));
+        when(removal.isDone()).thenAnswer(invocation -> failed.get() || cancelled.get());
+        when(removal.isCancelled()).thenAnswer(invocation -> cancelled.get());
+        when(removal.cancel(true)).thenAnswer(invocation -> {
+            failed.set(true); // the server's error reply completes the operation mid-cancel
+            cancelled.set(true);
+            return false;
+        });
+        when(removal.get()).thenThrow(serverError); // spymemcached reports an errored operation first
+        when(removal.get(anyLong(), any(TimeUnit.class))).thenThrow(serverError);
+        when(delegate.delete("k")).thenReturn(removal);
+
+        final Future<Boolean> future = clientWithDelegate(delegate).asyncRemove("k");
+        assertTrue(future.cancel(true));
+        assertTrue(future.isCancelled());
+        assertEquals(Future.State.CANCELLED, future.state());
+        assertThrows(CancellationException.class, future::get);
+        assertThrows(CancellationException.class, () -> future.get(1L, TimeUnit.SECONDS));
     }
 
     /**
