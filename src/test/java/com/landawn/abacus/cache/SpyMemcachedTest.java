@@ -1116,6 +1116,62 @@ class SpyMemcachedTest {
         verifyNoInteractions(delegate);
     }
 
+    @Test
+    @SuppressWarnings("unchecked")
+    void bulkReadsDeduplicateRepeatedKeysAndPreserveNullElementIndex() throws Exception {
+        final MemcachedClient delegate = mock(MemcachedClient.class);
+        final SpyMemcached<Object> client = clientWithDelegate(delegate);
+        final BulkFuture<Map<String, Object>> future = mock(BulkFuture.class);
+        when(future.get(25L, TimeUnit.MILLISECONDS)).thenReturn(Map.of("a", "va", "b", "vb"));
+        when(delegate.asyncGetBulk(Mockito.<Collection<String>> any())).thenReturn(future);
+        when(delegate.asyncGetBulk(any(String[].class))).thenReturn(future);
+
+        assertEquals(Map.of("a", "va", "b", "vb"), client.asyncGetBulk("a", "b", "a", "b").get());
+        assertEquals(Map.of("a", "va", "b", "vb"), client.getBulk(List.of("a", "b", "a")));
+
+        final ArgumentCaptor<String[]> varargsCaptor = ArgumentCaptor.forClass(String[].class);
+        verify(delegate).asyncGetBulk(varargsCaptor.capture());
+        assertArrayEquals(new String[] { "a", "b" }, varargsCaptor.getValue());
+
+        final ArgumentCaptor<Collection<String>> collCaptor = ArgumentCaptor.forClass(Collection.class);
+        verify(delegate).asyncGetBulk(collCaptor.capture());
+        assertEquals(List.of("a", "b"), new ArrayList<>(collCaptor.getValue()));
+
+        final IllegalArgumentException varargsNull = assertThrows(IllegalArgumentException.class, () -> client.asyncGetBulk("a", "a", null));
+        assertTrue(varargsNull.getMessage().contains("index: 2"), varargsNull.getMessage());
+
+        final IllegalArgumentException listNull = assertThrows(IllegalArgumentException.class, () -> client.getBulk(Arrays.asList("a", "a", null)));
+        assertTrue(listNull.getMessage().contains("index: 2"), listNull.getMessage());
+    }
+
+    @Test
+    void constructorRejectsPortZeroAndShutsDownConnectionIfMemcachedClientFailsAfterConnect() throws Exception {
+        assertThrows(IllegalArgumentException.class, () -> new SpyMemcached<>("127.0.0.1:0", 1_000L));
+        assertThrows(IllegalArgumentException.class, () -> new SpyMemcached<>("unresolvable-host.invalid:11211", 0L));
+
+        // Simulates a MemcachedClient constructor step that fails after createConnection() returned
+        // (e.g. creating the listener executor). Failures inside the MemcachedConnection constructor
+        // itself (locator creation, I/O-thread start) cannot be cleaned up: it never returns the
+        // half-built connection.
+        final IllegalStateException locatorFailure = new IllegalStateException("client failure after connection opened");
+        construction.close();
+        final AtomicReference<MemcachedConnection> opened = new AtomicReference<>();
+        construction = Mockito.mockConstruction(MemcachedClient.class, (client, context) -> {
+            final ConnectionFactory cf = (ConnectionFactory) context.arguments().get(0);
+            final MemcachedConnection conn = cf.createConnection((List<java.net.InetSocketAddress>) context.arguments().get(1));
+            opened.set(conn);
+            throw locatorFailure;
+        });
+
+        final RuntimeException thrown = assertThrows(RuntimeException.class, () -> new SpyMemcached<>("127.0.0.1:11211", 1_000L));
+        assertSame(locatorFailure, thrown.getCause());
+        org.junit.jupiter.api.Assertions.assertNotNull(opened.get());
+        final Field selectorField = MemcachedConnection.class.getDeclaredField("selector");
+        selectorField.setAccessible(true);
+        final java.nio.channels.Selector selector = (java.nio.channels.Selector) selectorField.get(opened.get());
+        assertFalse(selector.isOpen(), "orphaned selector must be closed when MemcachedClient construction fails");
+    }
+
     private static boolean hasFutureBridge(final String name, final Class<?>... parameterTypes) {
         return Arrays.stream(SpyMemcached.class.getDeclaredMethods())
                 .anyMatch(method -> method.isBridge() && method.getName().equals(name) && method.getReturnType() == Future.class

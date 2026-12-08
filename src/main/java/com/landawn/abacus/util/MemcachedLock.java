@@ -16,6 +16,7 @@
 
 package com.landawn.abacus.util;
 
+import com.landawn.abacus.annotation.MayReturnNull;
 import com.landawn.abacus.annotation.SuppressFBWarnings;
 import com.landawn.abacus.cache.SpyMemcached;
 import com.landawn.abacus.cache.cs;
@@ -207,7 +208,8 @@ public class MemcachedLock<K, V> implements AutoCloseable {
      *                 positive: a zero or non-expiring lock is disallowed because it would risk a
      *                 permanent deadlock if the holder died before releasing it. This is a deliberate
      *                 exception to the lenient TTL handling used by the cache {@code put} APIs. Converted
-     *                 to whole seconds for Memcached, with fractional seconds rounded up; values whose
+     *                 to whole seconds for Memcached, with fractional seconds rounded up (leave at least a
+     *                 one-second margin for Memcached's whole-second clock resolution); values whose
      *                 absolute expiration exceeds Memcached's signed 32-bit field are rejected.
      * @return {@code true} if the lock was successfully acquired, {@code false} if it's already held
      * @throws IllegalStateException if this lock client has been closed or is being closed
@@ -293,7 +295,8 @@ public class MemcachedLock<K, V> implements AutoCloseable {
      * @param value the value to associate with the lock (may be {@code null}; a {@code null}
      *              value is stored as the same value-less marker used by {@link #tryLock(Object, long)})
      * @param liveTime the time-to-live in milliseconds before the lock automatically expires (must be positive;
-     *                 converted to whole seconds for Memcached, with fractional seconds rounded up;
+     *                 converted to whole seconds for Memcached, with fractional seconds rounded up — leave at least
+     *                 a one-second margin for Memcached's whole-second clock resolution;
      *                 rejected if its absolute expiration exceeds Memcached's signed 32-bit field)
      * @return {@code true} if the lock was successfully acquired, {@code false} if it's already held
      * @throws IllegalStateException if this lock client has been closed or is being closed
@@ -310,8 +313,8 @@ public class MemcachedLock<K, V> implements AutoCloseable {
      * @throws RuntimeException if key conversion fails; if the client's transcoder fails to serialize
      *         {@code value} for another reason (for example, a {@code KryoException} for a cycle through
      *         object fields), in which case nothing was sent and no lock was acquired; or if the Memcached
-     *         operation fails. A transcoder or Memcached failure is thrown as a plain {@code RuntimeException}
-     *         whose cause is the original exception. After command dispatch the lock state can be indeterminate: the {@code add}
+     *         operation fails. Transcoder and Memcached failures are wrapped in a {@code RuntimeException}
+     *         whose cause is the exception raised by the underlying client. After command dispatch the lock state can be indeterminate: the {@code add}
      *         command may have reached the server even though its response was lost or timed out, in which case the lock IS held server-side (under this
      *         client's value) until the TTL expires unless something releases it (the failed caller cannot tell that it holds the lock).
      *         Prefer short TTLs where this matters for availability.
@@ -341,6 +344,11 @@ public class MemcachedLock<K, V> implements AutoCloseable {
         } catch (final IllegalArgumentException e) {
             throw e;
         } catch (final Exception e) {
+            // Propagate IllegalStateException unwrapped when close() raced with this in-flight operation.
+            if (isClosed && e instanceof final IllegalStateException ise) {
+                throw ise;
+            }
+
             if (logger.isWarnEnabled()) {
                 logger.warn("Memcached lock acquisition failed for key: " + key + " (liveTime=" + liveTime
                         + " ms); if dispatched to Memcached, acquisition state may be indeterminate", e);
@@ -373,29 +381,28 @@ public class MemcachedLock<K, V> implements AutoCloseable {
      * <p><b>Usage Examples:</b>
      * <pre>{@code
      * try (MemcachedLock<String, String> lock = new MemcachedLock<>("localhost:11211")) {
-     *
-     * // Example 1: Check lock status for monitoring
-     * if (lock.isLocked("resource1")) {                         // true if the key exists (even a value-less lock counts as held)
-     *     System.out.println("Resource is currently locked");   // reached when isLocked() returned true
-     * } else {                                                  // false: no key present
-     *     System.out.println("Resource is available");          // reached when isLocked() returned false
-     * }
-     *
-     * // Example 2: INCORRECT usage - race condition
-     * if (!lock.isLocked("resource1")) {       // point-in-time check only; not atomic with the lock below
-     *     // Lock could be acquired by another process here!
-     *     boolean acquired = lock.tryLock("resource1", 30000); // another process may have raced in
-     *     if (acquired) lock.unlockQuietly("resource1");       // cleanup; the pre-check was still incorrect
-     * }
-     *
-     * // Example 3: CORRECT usage - atomic check
-     * if (lock.tryLock("resource1", 30000)) {     // true: acquired atomically (single add-if-absent attempt)
-     *     try {
-     *         // Lock successfully acquired
-     *     } finally {
-     *         lock.unlockQuietly("resource1");    // operational release failures are logged
+     *     // Example 1: Check lock status for monitoring
+     *     if (lock.isLocked("resource1")) {                         // true if the key exists (even a value-less lock counts as held)
+     *         System.out.println("Resource is currently locked");   // reached when isLocked() returned true
+     *     } else {                                                  // false: no key present
+     *         System.out.println("Resource is available");          // reached when isLocked() returned false
      *     }
-     * }
+     *
+     *     // Example 2: INCORRECT usage - race condition
+     *     if (!lock.isLocked("resource1")) {       // point-in-time check only; not atomic with the lock below
+     *         // Lock could be acquired by another process here!
+     *         boolean acquired = lock.tryLock("resource1", 30000); // another process may have raced in
+     *         if (acquired) lock.unlockQuietly("resource1");       // cleanup; the pre-check was still incorrect
+     *     }
+     *
+     *     // Example 3: CORRECT usage - atomic check
+     *     if (lock.tryLock("resource1", 30000)) {     // true: acquired atomically (single add-if-absent attempt)
+     *         try {
+     *             // Lock successfully acquired
+     *         } finally {
+     *             lock.unlockQuietly("resource1");    // operational release failures are logged
+     *         }
+     *     }
      * }
      * }</pre>
      *
@@ -447,27 +454,26 @@ public class MemcachedLock<K, V> implements AutoCloseable {
      * <p><b>Usage Examples:</b>
      * <pre>{@code
      * try (MemcachedLock<String, String> lock = new MemcachedLock<>("localhost:11211")) {
-     *
-     * // Example 1: Check who holds the lock
-     * String holder = lock.get("resource1");   // the stored value, or null if absent / value-less lock
-     * if (holder != null) {
-     *     System.out.println("Lock held by: " + holder);            // reached when get() returned a non-null value
-     * } else {                                                      // null: no lock, or a value-less tryLock(target, liveTime)
-     *     System.out.println("No lock exists or value is empty");   // reached when get() returned null
-     * }
-     *
-     * // Example 2: Inspect the claimed holder for diagnostics (not as an ownership proof)
-     * String myId = "server-1"; // stable diagnostic identifier for this process
-     * if (lock.tryLock("resource2", myId, 60000)) {       // true: acquired, myId stored as the value
-     *     try {
-     *         String observedHolder = lock.get("resource2");
-     *         System.out.println("Claimed holder: " + observedHolder);
-     *         performOperation();
-     *     } finally {
-     *         // Do not perform a read-before-delete here: it is racy and can itself mask a work failure.
-     *         lock.unlockQuietly("resource2");
+     *     // Example 1: Check who holds the lock
+     *     String holder = lock.get("resource1");   // the stored value, or null if absent / value-less lock
+     *     if (holder != null) {
+     *         System.out.println("Lock held by: " + holder);            // reached when get() returned a non-null value
+     *     } else {                                                      // null: no lock, or a value-less tryLock(target, liveTime)
+     *         System.out.println("No lock exists or value is empty");   // reached when get() returned null
      *     }
-     * }
+     *
+     *     // Example 2: Inspect the claimed holder for diagnostics (not as an ownership proof)
+     *     String myId = "server-1"; // stable diagnostic identifier for this process
+     *     if (lock.tryLock("resource2", myId, 60000)) {       // true: acquired, myId stored as the value
+     *         try {
+     *             String observedHolder = lock.get("resource2");
+     *             System.out.println("Claimed holder: " + observedHolder);
+     *             performOperation();
+     *         } finally {
+     *             // Do not perform a read-before-delete here: it is racy and can itself mask a work failure.
+     *             lock.unlockQuietly("resource2");
+     *         }
+     *     }
      * }
      *
      * // Example 3: Retrieve structured metadata with a matching value type
@@ -495,6 +501,7 @@ public class MemcachedLock<K, V> implements AutoCloseable {
      * @see #isLocked(Object)
      */
     @SuppressWarnings("unchecked")
+    @MayReturnNull
     public V get(final K target) throws IllegalStateException, IllegalArgumentException, RuntimeException {
         assertOpen();
         N.checkArgNotNull(target, cs.target);
@@ -594,6 +601,11 @@ public class MemcachedLock<K, V> implements AutoCloseable {
         } catch (final IllegalArgumentException e) {
             throw e;
         } catch (final Exception e) {
+            // Propagate IllegalStateException unwrapped when close() raced with this in-flight operation.
+            if (isClosed && e instanceof final IllegalStateException ise) {
+                throw ise;
+            }
+
             if (logger.isWarnEnabled()) {
                 logger.warn("Memcached lock release failed for key: " + key + "; the lock may remain held until its lease expires", e);
             }

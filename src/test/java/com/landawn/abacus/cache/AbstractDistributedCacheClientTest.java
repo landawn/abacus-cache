@@ -272,6 +272,73 @@ class AbstractDistributedCacheClientTest {
         assertEquals(seconds, client.callToSeconds(millis));
     }
 
+    @Test
+    void checkUtf8KeyAndCheckBulkKeysValidateInputs() {
+        org.junit.jupiter.api.Assertions.assertDoesNotThrow(() -> AbstractDistributedCacheClient.checkUtf8Key("ok"));
+        assertThrows(IllegalArgumentException.class, () -> AbstractDistributedCacheClient.checkUtf8Key(null));
+        assertThrows(IllegalArgumentException.class, () -> AbstractDistributedCacheClient.checkUtf8Key("bad\uD800"));
+
+        org.junit.jupiter.api.Assertions.assertDoesNotThrow(() -> AbstractDistributedCacheClient.checkBulkKeys("k1", "k2"));
+        assertThrows(IllegalArgumentException.class, () -> AbstractDistributedCacheClient.checkBulkKeys((String[]) null));
+        assertThrows(IllegalArgumentException.class, () -> AbstractDistributedCacheClient.checkBulkKeys("k1", null));
+        assertThrows(IllegalArgumentException.class, () -> AbstractDistributedCacheClient.checkBulkKeys("k1", "bad\uDC00"));
+
+        org.junit.jupiter.api.Assertions.assertDoesNotThrow(() -> AbstractDistributedCacheClient.checkBulkKeys(java.util.List.of("c1", "c2")));
+        assertThrows(IllegalArgumentException.class, () -> AbstractDistributedCacheClient.checkBulkKeys((Collection<String>) null));
+        assertThrows(IllegalArgumentException.class, () -> AbstractDistributedCacheClient.checkBulkKeys(Arrays.asList("c1", null)));
+    }
+
+    @Test
+    void abstractRedeclarationOfLegacyCounterpartsIsNotTreatedAsConcreteOverride() {
+        assertFalse(DistributedCacheClientCompatibilitySupport.isOverridden(AbstractLegacyRedeclaringClient.class, "set"));
+        assertFalse(DistributedCacheClientCompatibilitySupport.isOverridden(AbstractLegacyRedeclaringClient.class, "delete"));
+        assertTrue(DistributedCacheClientCompatibilitySupport.isOverridden(LegacyNamingClient.class, "set"));
+        assertTrue(DistributedCacheClientCompatibilitySupport.isOverridden(LegacyNamingClient.class, "delete"));
+    }
+
+    private abstract static class AbstractLegacyRedeclaringClient<T> extends AbstractDistributedCacheClient<T> {
+        AbstractLegacyRedeclaringClient() {
+            super("redeclared.test:1");
+        }
+
+        @Deprecated
+        @Override
+        public abstract boolean set(String key, T value, long liveTime);
+
+        @Deprecated
+        @Override
+        public abstract boolean delete(String key);
+
+        @Override
+        public T get(final String key) {
+            return null;
+        }
+
+        @Override
+        public long incr(final String key) {
+            throw new UnsupportedOperationException();
+        }
+
+        @Override
+        public long incr(final String key, final long delta) {
+            throw new UnsupportedOperationException();
+        }
+
+        @Override
+        public long decr(final String key) {
+            throw new UnsupportedOperationException();
+        }
+
+        @Override
+        public long decr(final String key, final long delta) {
+            throw new UnsupportedOperationException();
+        }
+
+        @Override
+        public void disconnect() {
+        }
+    }
+
     /** Concrete base-class fixture whose delegate never opens a connection. */
     private static final class TestClient<T> extends AbstractDistributedCacheClient<T> {
         private final DistributedCacheClient<T> delegate;

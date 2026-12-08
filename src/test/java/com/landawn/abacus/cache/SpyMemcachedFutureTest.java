@@ -3,6 +3,7 @@ package com.landawn.abacus.cache;
 import static com.landawn.abacus.cache.SpyMemcachedTestSupport.clientWithDelegate;
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
+import static org.junit.jupiter.api.Assertions.assertInstanceOf;
 import static org.junit.jupiter.api.Assertions.assertSame;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
@@ -81,6 +82,443 @@ class SpyMemcachedFutureTest {
         assertThrows(TimeoutException.class, () -> cache.asyncFlushAll().get(10L, TimeUnit.MILLISECONDS));
         verify(otherOp, never()).cancel(true);
         verify(otherOp, never()).cancel(false);
+
+        // Unsent queue timeout (delegate returns false or null while delegate.isDone() stays false):
+        // FlushFuture must normalize null -> false and mark itself done.
+        final net.spy.memcached.internal.OperationFuture<Boolean> unsentOp = mock(net.spy.memcached.internal.OperationFuture.class);
+        when(unsentOp.get()).thenReturn(null);
+        when(unsentOp.get(5L, TimeUnit.MILLISECONDS)).thenReturn(null);
+        when(unsentOp.isDone()).thenReturn(false);
+        when(delegate.flush()).thenReturn(unsentOp);
+
+        final Future<Boolean> f1 = cache.asyncFlushAll();
+        assertFalse(f1.isDone());
+        assertEquals(Boolean.FALSE, f1.get());
+        assertTrue(f1.isDone());
+
+        final Future<Boolean> f2 = cache.asyncFlushAll();
+        assertEquals(Boolean.FALSE, f2.get(5L, TimeUnit.MILLISECONDS));
+        assertTrue(f2.isDone());
+    }
+
+    /**
+     * Regression: FlushFuture remembered only THAT it had completed, so every later get() waited on
+     * the delegate again and could change its answer: {@code false}, {@code isDone() == true}, then
+     * {@code true}. A completed future must report its first outcome on every get.
+     */
+    @Test
+    @SuppressWarnings("unchecked")
+    void completedFlushFutureReportsItsFirstOutcomeOnEveryGet() throws Exception {
+        final MemcachedClient delegate = mock(MemcachedClient.class);
+        final SpyMemcached<Object> cache = clientWithDelegate(delegate);
+
+        final net.spy.memcached.internal.OperationFuture<Boolean> unsentThenDone = mock(net.spy.memcached.internal.OperationFuture.class);
+        when(unsentThenDone.get()).thenReturn(null, true);
+        when(unsentThenDone.get(5L, TimeUnit.MILLISECONDS)).thenReturn(true);
+        when(unsentThenDone.isDone()).thenReturn(false);
+        when(delegate.flush()).thenReturn(unsentThenDone);
+
+        final Future<Boolean> flush = cache.asyncFlushAll();
+        assertEquals(Boolean.FALSE, flush.get());
+        assertTrue(flush.isDone());
+        assertEquals(Boolean.FALSE, flush.get());
+        assertEquals(Boolean.FALSE, flush.get(5L, TimeUnit.MILLISECONDS));
+        verify(unsentThenDone, times(1)).get();
+        verify(unsentThenDone, never()).get(5L, TimeUnit.MILLISECONDS);
+        assertFalse(flush.cancel(true), "a completed future cannot be cancelled");
+        assertFalse(flush.isCancelled());
+        verify(unsentThenDone, never()).cancel(true);
+
+        // A timeout whose cancellation does not take effect is an outcome too: the call that timed out
+        // sees the timeout, and later gets report it as a failure without waiting again.
+        final net.spy.memcached.internal.OperationFuture<Boolean> timesOut = mock(net.spy.memcached.internal.OperationFuture.class);
+        final RuntimeException timeoutFailure = new RuntimeException("Timed out waiting for operation", new TimeoutException("timed out"));
+        when(timesOut.get()).thenThrow(timeoutFailure).thenReturn(true);
+        when(timesOut.cancel(true)).thenReturn(false);
+        when(delegate.flush()).thenReturn(timesOut);
+
+        final Future<Boolean> timedOut = cache.asyncFlushAll();
+        assertSame(timeoutFailure, assertThrows(RuntimeException.class, timedOut::get));
+        assertTrue(timedOut.isDone());
+        assertFalse(timedOut.isCancelled());
+        assertSame(timeoutFailure, assertThrows(ExecutionException.class, timedOut::get).getCause());
+        assertSame(timeoutFailure, assertThrows(ExecutionException.class, () -> timedOut.get(5L, TimeUnit.MILLISECONDS)).getCause());
+        // Regression: Future.state() only maps an ExecutionException to FAILED; the rethrown bare
+        // timeout made it throw instead.
+        assertEquals(Future.State.FAILED, timedOut.state());
+        assertSame(timeoutFailure, timedOut.exceptionNow());
+        verify(timesOut, times(1)).get();
+        verify(timesOut, times(1)).cancel(true);
+
+        // A cancelled flush reports the cancellation on every get.
+        final net.spy.memcached.internal.OperationFuture<Boolean> cancellable = mock(net.spy.memcached.internal.OperationFuture.class);
+        when(cancellable.cancel(false)).thenReturn(true);
+        when(delegate.flush()).thenReturn(cancellable);
+
+        final Future<Boolean> cancelled = cache.asyncFlushAll();
+        assertTrue(cancelled.cancel(false));
+        assertTrue(cancelled.isCancelled());
+        assertTrue(cancelled.isDone());
+        assertThrows(CancellationException.class, cancelled::get);
+        assertThrows(CancellationException.class, () -> cancelled.get(5L, TimeUnit.MILLISECONDS));
+        verify(cancellable, never()).get();
+    }
+
+    /**
+     * Regression: spymemcached's {@code OperationFuture.get} reports a flush cancelled while the
+     * caller waits as {@code ExecutionException(CancellationException)}. FlushFuture recorded that
+     * wrapper, so isCancelled() turned from true to false after the first get, and get threw the
+     * wrapper instead of a CancellationException.
+     */
+    @Test
+    @SuppressWarnings("unchecked")
+    void flushCancelledWhileWaitingStaysCancelledAcrossGets() throws Exception {
+        final MemcachedClient delegate = mock(MemcachedClient.class);
+        final SpyMemcached<Object> cache = clientWithDelegate(delegate);
+
+        final net.spy.memcached.internal.OperationFuture<Boolean> cancelledOp = mock(net.spy.memcached.internal.OperationFuture.class);
+        final CancellationException cancellation = new CancellationException("Cancelled");
+        when(cancelledOp.get()).thenThrow(new ExecutionException(cancellation)); // not yet cancelled when get() starts
+        when(delegate.flush()).thenReturn(cancelledOp);
+
+        final Future<Boolean> flush = cache.asyncFlushAll();
+        assertSame(cancellation, assertThrows(CancellationException.class, flush::get));
+        assertTrue(flush.isCancelled(), "a cancelled flush must stay cancelled after get()");
+        assertTrue(flush.isDone());
+        assertSame(cancellation, assertThrows(CancellationException.class, flush::get));
+        assertSame(cancellation, assertThrows(CancellationException.class, () -> flush.get(5L, TimeUnit.MILLISECONDS)));
+        verify(cancelledOp, times(1)).get();
+
+        // The caller-timed get takes the same path.
+        final net.spy.memcached.internal.OperationFuture<Boolean> timedOp = mock(net.spy.memcached.internal.OperationFuture.class);
+        final CancellationException timedCancellation = new CancellationException("Cancelled");
+        when(timedOp.get(5L, TimeUnit.MILLISECONDS)).thenThrow(new ExecutionException(timedCancellation));
+        when(delegate.flush()).thenReturn(timedOp);
+
+        final Future<Boolean> timedFlush = cache.asyncFlushAll();
+        assertSame(timedCancellation, assertThrows(CancellationException.class, () -> timedFlush.get(5L, TimeUnit.MILLISECONDS)));
+        assertTrue(timedFlush.isCancelled());
+        assertSame(timedCancellation, assertThrows(CancellationException.class, timedFlush::get));
+        verify(timedOp, never()).get();
+
+        // Any other execution failure is still reported as an ExecutionException.
+        final net.spy.memcached.internal.OperationFuture<Boolean> failedOp = mock(net.spy.memcached.internal.OperationFuture.class);
+        final ExecutionException failure = new ExecutionException(new IllegalStateException("server error"));
+        when(failedOp.get()).thenThrow(failure);
+        when(delegate.flush()).thenReturn(failedOp);
+
+        final Future<Boolean> failedFlush = cache.asyncFlushAll();
+        assertSame(failure, assertThrows(ExecutionException.class, failedFlush::get));
+        assertFalse(failedFlush.isCancelled());
+        assertSame(failure, assertThrows(ExecutionException.class, failedFlush::get));
+    }
+
+    /**
+     * Regressions: get() must agree with isCancelled(), as the {@link Future} contract requires.
+     * <ul>
+     * <li>A flush the delegate already reports cancelled (one node's operation of a multi-node flush)
+     * waited out the operation timeout and then threw that timeout; it now throws
+     * CancellationException at once.</li>
+     * <li>After the no-argument get() timed out and cancelled the flush, isCancelled() answered
+     * false (contradicting asyncFlushAll's documented "marking the future cancelled/done"), and once
+     * that was fixed, every later get still rethrew the timeout. The timed-out call itself still
+     * throws the timeout; later calls throw a CancellationException caused by it.</li>
+     * </ul>
+     */
+    @Test
+    @SuppressWarnings("unchecked")
+    void cancelledFlushGetAgreesWithIsCancelled() throws Exception {
+        final MemcachedClient delegate = mock(MemcachedClient.class);
+        final SpyMemcached<Object> cache = clientWithDelegate(delegate);
+
+        // Multi-node: one node's operation is cancelled, another is still pending.
+        final net.spy.memcached.internal.OperationFuture<Boolean> partlyCancelled = mock(net.spy.memcached.internal.OperationFuture.class);
+        when(partlyCancelled.isCancelled()).thenReturn(true);
+        when(partlyCancelled.get(5L, TimeUnit.MILLISECONDS)).thenThrow(new TimeoutException("caller timeout"));
+        when(partlyCancelled.get()).thenThrow(new RuntimeException("Timed out waiting for operation", new TimeoutException("timed out")));
+        when(delegate.flush()).thenReturn(partlyCancelled);
+
+        final Future<Boolean> flush = cache.asyncFlushAll();
+        assertTrue(flush.isCancelled());
+        assertThrows(CancellationException.class, () -> flush.get(5L, TimeUnit.MILLISECONDS));
+        assertThrows(CancellationException.class, flush::get);
+        assertTrue(flush.isCancelled());
+        assertTrue(flush.isDone());
+        verify(partlyCancelled, never()).get();
+        verify(partlyCancelled, never()).get(5L, TimeUnit.MILLISECONDS);
+
+        // Single node: the timeout's own cancellation marks the future cancelled, as documented. An
+        // operation already written makes spymemcached's cancel return false, yet marks it cancelled.
+        final java.util.concurrent.atomic.AtomicBoolean opsCancelled = new java.util.concurrent.atomic.AtomicBoolean();
+        final net.spy.memcached.internal.OperationFuture<Boolean> pending = mock(net.spy.memcached.internal.OperationFuture.class);
+        final RuntimeException singleTimeout = new RuntimeException("Timed out waiting for operation", new TimeoutException("timed out"));
+        when(pending.isCancelled()).thenAnswer(invocation -> opsCancelled.get());
+        when(pending.cancel(true)).thenAnswer(invocation -> {
+            opsCancelled.set(true);
+            return false;
+        });
+        when(pending.get()).thenThrow(singleTimeout);
+        when(delegate.flush()).thenReturn(pending);
+
+        final Future<Boolean> single = cache.asyncFlushAll();
+        assertFalse(single.isCancelled());
+        assertSame(singleTimeout, assertThrows(RuntimeException.class, single::get), "the timed-out call itself sees the timeout");
+        assertTrue(single.isCancelled(), "the timeout cancelled the flush");
+        assertTrue(single.isDone());
+        assertSame(singleTimeout, assertThrows(CancellationException.class, single::get).getCause());
+        assertSame(singleTimeout, assertThrows(CancellationException.class, () -> single.get(5L, TimeUnit.MILLISECONDS)).getCause());
+        verify(pending, times(1)).get();
+
+        // A flush that completed with a result is never reported cancelled, even if its delegate's
+        // operations are cancelled afterwards.
+        final java.util.concurrent.atomic.AtomicBoolean cancelledLater = new java.util.concurrent.atomic.AtomicBoolean();
+        final net.spy.memcached.internal.OperationFuture<Boolean> completed = mock(net.spy.memcached.internal.OperationFuture.class);
+        when(completed.get()).thenReturn(true);
+        when(completed.isCancelled()).thenAnswer(invocation -> cancelledLater.get());
+        when(delegate.flush()).thenReturn(completed);
+
+        final Future<Boolean> done = cache.asyncFlushAll();
+        assertEquals(Boolean.TRUE, done.get());
+        cancelledLater.set(true);
+        assertFalse(done.isCancelled());
+        assertEquals(Boolean.TRUE, done.get());
+    }
+
+    /**
+     * Regression: a caller-timed get checked for cancellation only before waiting. When one node's
+     * operation was cancelled during the wait, spymemcached's latch still waited for the other node, so
+     * the waiter ran to its deadline and threw TimeoutException although the flush was cancelled
+     * (another caller already got CancellationException). The timeout is now rechecked.
+     */
+    @Test
+    @SuppressWarnings("unchecked")
+    void timedWaitEndingAfterACancellationThrowsCancellation() throws Exception {
+        final MemcachedClient delegate = mock(MemcachedClient.class);
+        final SpyMemcached<Object> cache = clientWithDelegate(delegate);
+        final net.spy.memcached.internal.OperationFuture<Boolean> op = mock(net.spy.memcached.internal.OperationFuture.class);
+        final java.util.concurrent.atomic.AtomicBoolean nodeCancelled = new java.util.concurrent.atomic.AtomicBoolean();
+        final CountDownLatch waiting = new CountDownLatch(1);
+        final CountDownLatch deadline = new CountDownLatch(1);
+        when(op.isCancelled()).thenAnswer(invocation -> nodeCancelled.get());
+        when(op.get(5L, TimeUnit.SECONDS)).thenAnswer(invocation -> {
+            waiting.countDown();
+            assertTrue(deadline.await(5, TimeUnit.SECONDS));
+            throw new TimeoutException("caller timeout");
+        });
+        when(delegate.flush()).thenReturn(op);
+
+        final Future<Boolean> flush = cache.asyncFlushAll();
+        final FutureTask<Throwable> waiter = new FutureTask<>(() -> {
+            try {
+                flush.get(5L, TimeUnit.SECONDS);
+                return null;
+            } catch (final Throwable failure) {
+                return failure;
+            }
+        });
+        final Thread waiterThread = Thread.ofPlatform().daemon(true).start(waiter);
+
+        try {
+            assertTrue(waiting.await(5, TimeUnit.SECONDS));
+            nodeCancelled.set(true); // one node's operation is cancelled while the caller waits
+            assertThrows(CancellationException.class, flush::get, "a second caller sees the cancellation at once");
+
+            deadline.countDown();
+            assertInstanceOf(CancellationException.class, waiter.get(5, TimeUnit.SECONDS), "the waiter must not report a timeout");
+            assertTrue(flush.isCancelled());
+        } finally {
+            deadline.countDown();
+            waiterThread.join(5_000);
+        }
+
+        // Without a cancellation, the caller's own timeout still passes through and records nothing.
+        final net.spy.memcached.internal.OperationFuture<Boolean> slow = mock(net.spy.memcached.internal.OperationFuture.class);
+        when(slow.get(5L, TimeUnit.MILLISECONDS)).thenThrow(new TimeoutException("caller timeout"));
+        when(slow.get()).thenReturn(true);
+        when(delegate.flush()).thenReturn(slow);
+
+        final Future<Boolean> slowFlush = cache.asyncFlushAll();
+        assertThrows(TimeoutException.class, () -> slowFlush.get(5L, TimeUnit.MILLISECONDS));
+        assertFalse(slowFlush.isDone());
+        assertEquals(Boolean.TRUE, slowFlush.get());
+    }
+
+    /**
+     * Regression: the no-argument get() recorded its timeout as the outcome before cancelling the
+     * delegate, so while cancel() ran, other callers saw a done future that had timed out, and the same
+     * future turned into a cancelled one once cancel() returned. The outcome is now recorded only
+     * after the cancellation, once, as its final value.
+     */
+    @Test
+    @SuppressWarnings("unchecked")
+    void timeoutOutcomeIsRecordedOnlyAfterTheCancellationFinishes() throws Exception {
+        final MemcachedClient delegate = mock(MemcachedClient.class);
+        final SpyMemcached<Object> cache = clientWithDelegate(delegate);
+        final net.spy.memcached.internal.OperationFuture<Boolean> op = mock(net.spy.memcached.internal.OperationFuture.class);
+        final RuntimeException timeoutFailure = new RuntimeException("Timed out waiting for operation", new TimeoutException("timed out"));
+        final java.util.concurrent.atomic.AtomicBoolean opsCancelled = new java.util.concurrent.atomic.AtomicBoolean();
+        final CountDownLatch inCancel = new CountDownLatch(1);
+        final CountDownLatch finishCancel = new CountDownLatch(1);
+        when(op.get()).thenThrow(timeoutFailure);
+        when(op.isCancelled()).thenAnswer(invocation -> opsCancelled.get());
+        when(op.isDone()).thenAnswer(invocation -> opsCancelled.get());
+        when(op.cancel(true)).thenAnswer(invocation -> {
+            inCancel.countDown();
+            assertTrue(finishCancel.await(5, TimeUnit.SECONDS));
+            opsCancelled.set(true);
+            return false; // already written: spymemcached returns false but marks the operations cancelled
+        });
+        when(delegate.flush()).thenReturn(op);
+
+        final Future<Boolean> flush = cache.asyncFlushAll();
+        final FutureTask<Throwable> timedOut = new FutureTask<>(() -> {
+            try {
+                flush.get();
+                return null;
+            } catch (final Throwable failure) {
+                return failure;
+            }
+        });
+        final Thread timedOutThread = Thread.ofPlatform().daemon(true).start(timedOut);
+
+        try {
+            assertTrue(inCancel.await(5, TimeUnit.SECONDS));
+            assertFalse(flush.isDone(), "no outcome may be visible while the cancellation is still running");
+            assertFalse(flush.isCancelled());
+
+            finishCancel.countDown();
+            assertSame(timeoutFailure, timedOut.get(5, TimeUnit.SECONDS), "the call whose wait expired sees its timeout");
+        } finally {
+            finishCancel.countDown();
+            timedOutThread.join(5_000);
+        }
+
+        assertTrue(flush.isDone());
+        assertTrue(flush.isCancelled());
+        assertSame(timeoutFailure, assertThrows(CancellationException.class, flush::get).getCause());
+        verify(op, times(1)).get();
+        verify(op, times(1)).cancel(true);
+    }
+
+    /**
+     * Regression: two no-argument gets timing out together could both pass the "not yet recorded"
+     * check and both cancel the delegate. spymemcached's operation cancel() is not idempotent, so
+     * every node's completion callback ran twice. The cancellation now happens once, under a lock.
+     */
+    @Test
+    @SuppressWarnings("unchecked")
+    void simultaneousTimeoutsCancelTheFlushOnce() throws Exception {
+        final MemcachedClient delegate = mock(MemcachedClient.class);
+        final SpyMemcached<Object> cache = clientWithDelegate(delegate);
+        final net.spy.memcached.internal.OperationFuture<Boolean> op = mock(net.spy.memcached.internal.OperationFuture.class);
+        final CountDownLatch bothWaiting = new CountDownLatch(2);
+        final CountDownLatch secondCancel = new CountDownLatch(1);
+        final java.util.concurrent.atomic.AtomicInteger cancelCalls = new java.util.concurrent.atomic.AtomicInteger();
+        final java.util.concurrent.atomic.AtomicBoolean opsCancelled = new java.util.concurrent.atomic.AtomicBoolean();
+        when(op.get()).thenAnswer(invocation -> {
+            bothWaiting.countDown();
+            assertTrue(bothWaiting.await(5, TimeUnit.SECONDS));
+            throw new RuntimeException("Timed out waiting for operation", new TimeoutException("timed out"));
+        });
+        when(op.isCancelled()).thenAnswer(invocation -> opsCancelled.get());
+        when(op.cancel(true)).thenAnswer(invocation -> {
+            if (cancelCalls.incrementAndGet() > 1) {
+                secondCancel.countDown();
+            }
+            // Hold the first cancellation so an unserialized second caller would arrive meanwhile.
+            secondCancel.await(500, TimeUnit.MILLISECONDS);
+            opsCancelled.set(true);
+            return false;
+        });
+        when(delegate.flush()).thenReturn(op);
+
+        final Future<Boolean> flush = cache.asyncFlushAll();
+        final List<FutureTask<Throwable>> callers = List.of(failureOf(flush), failureOf(flush));
+        final List<Thread> threads = callers.stream().map(task -> Thread.ofPlatform().daemon(true).start(task)).toList();
+
+        final Throwable first = callers.get(0).get(10, TimeUnit.SECONDS);
+        final Throwable second = callers.get(1).get(10, TimeUnit.SECONDS);
+        for (final Thread thread : threads) {
+            thread.join(5_000);
+        }
+
+        assertEquals(1, cancelCalls.get(), "the flush must be cancelled exactly once");
+        // The caller that cancelled sees its own timeout; the other sees the cancellation it caused.
+        final Throwable cancellation = first instanceof CancellationException ? first : second;
+        final Throwable timeout = cancellation == first ? second : first;
+        assertInstanceOf(CancellationException.class, cancellation);
+        assertInstanceOf(TimeoutException.class, timeout.getCause());
+        assertSame(timeout, cancellation.getCause());
+        assertTrue(flush.isCancelled());
+    }
+
+    /**
+     * Regression: while a timed-out get() was cancelling the nodes one by one, a concurrent get()
+     * saw the first node's cancellation and recorded a CancellationException without a cause, which
+     * then hid the timeout from every later caller. Such a reader now waits for the cancellation in
+     * progress and reports the outcome it records, caused by the timeout.
+     */
+    @Test
+    @SuppressWarnings("unchecked")
+    void readerArrivingDuringATimeoutsCancellationGetsTheTimeoutAsCause() throws Exception {
+        final MemcachedClient delegate = mock(MemcachedClient.class);
+        final SpyMemcached<Object> cache = clientWithDelegate(delegate);
+        final net.spy.memcached.internal.OperationFuture<Boolean> op = mock(net.spy.memcached.internal.OperationFuture.class);
+        final RuntimeException timeoutFailure = new RuntimeException("Timed out waiting for operation", new TimeoutException("timed out"));
+        final java.util.concurrent.atomic.AtomicBoolean firstNodeCancelled = new java.util.concurrent.atomic.AtomicBoolean();
+        final CountDownLatch betweenNodes = new CountDownLatch(1);
+        final CountDownLatch finishCancel = new CountDownLatch(1);
+        when(op.get()).thenThrow(timeoutFailure);
+        when(op.isCancelled()).thenAnswer(invocation -> firstNodeCancelled.get());
+        when(op.cancel(true)).thenAnswer(invocation -> {
+            firstNodeCancelled.set(true); // the first node is cancelled...
+            betweenNodes.countDown();
+            assertTrue(finishCancel.await(5, TimeUnit.SECONDS)); // ...the second one not yet
+            return false;
+        });
+        when(delegate.flush()).thenReturn(op);
+
+        final Future<Boolean> flush = cache.asyncFlushAll();
+        final FutureTask<Throwable> timedOut = failureOf(flush);
+        final Thread timedOutThread = Thread.ofPlatform().daemon(true).start(timedOut);
+        final FutureTask<Throwable> reader = failureOf(flush);
+        Thread readerThread = null;
+
+        try {
+            assertTrue(betweenNodes.await(5, TimeUnit.SECONDS));
+            readerThread = Thread.ofPlatform().daemon(true).start(reader);
+            // Let the reader either finish (the old behavior) or block on the cancellation in progress.
+            final long deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(5);
+            while (!reader.isDone() && readerThread.getState() != Thread.State.BLOCKED && System.nanoTime() < deadline) {
+                Thread.onSpinWait();
+            }
+
+            finishCancel.countDown();
+            assertSame(timeoutFailure, timedOut.get(5, TimeUnit.SECONDS));
+            assertSame(timeoutFailure, assertInstanceOf(CancellationException.class, reader.get(5, TimeUnit.SECONDS)).getCause(),
+                    "the reader must not record a cancellation that hides the timeout");
+        } finally {
+            finishCancel.countDown();
+            timedOutThread.join(5_000);
+            if (readerThread != null) {
+                readerThread.join(5_000);
+            }
+        }
+
+        assertSame(timeoutFailure, assertThrows(CancellationException.class, flush::get).getCause());
+        verify(op, times(1)).cancel(true);
+    }
+
+    /** A task that calls {@code flush.get()} and returns what it threw (or {@code null}). */
+    private static FutureTask<Throwable> failureOf(final Future<Boolean> flush) {
+        return new FutureTask<>(() -> {
+            try {
+                flush.get();
+                return null;
+            } catch (final Throwable failure) {
+                return failure;
+            }
+        });
     }
 
     @Test

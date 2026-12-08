@@ -34,8 +34,14 @@ import redis.clients.jedis.exceptions.JedisException;
  * targets a Redis Cluster, where the servers cooperate and shard data themselves by hash slot. A
  * single {@link RedisClusterClient} discovers the cluster topology from the supplied seed nodes and
  * uses it to send every command directly to the slot-owning node (following {@code MOVED}/{@code ASK}
- * redirects when its cached topology is stale). Objects are serialized using Kryo (see
- * {@link AbstractJedisCacheClient}).
+ * redirects when its cached topology is stale). Objects are serialized using Kryo ({@code null}
+ * values are stored as empty byte arrays; cyclic object graphs fail with {@code KryoException} or
+ * {@link StackOverflowError}).
+ *
+ * <p><b>Serialization &amp; Counters:</b> Keys are UTF-8 encoded, rejecting unpaired UTF-16 surrogates.
+ * Counter keys ({@code incr}/{@code decr}, which auto-initialize missing keys to {@code 0} and allow
+ * negative results) store raw ASCII digits and must not be mixed with {@code put}/{@code get} object
+ * keys; read counters back with {@code incr(key, 0)}.
  *
  * <p><b>When to use this vs {@link JRedis}:</b>
  * <ul>
@@ -46,13 +52,15 @@ import redis.clients.jedis.exceptions.JedisException;
  *       <b>not</b> work against standalone servers that are not in cluster mode.</li>
  * </ul>
  *
- * <p><b>Seed nodes:</b> the server URL is a comma-separated list of {@code host:port} cluster nodes
- * used only to bootstrap topology discovery; you need not list every node. The client maintains the
- * full slot-to-node map internally and refreshes it as the cluster changes.
+ * <p><b>Seed nodes:</b> the server URL is a comma- or whitespace-separated list of {@code host:port}
+ * cluster nodes used only to bootstrap topology discovery; you need not list every node. The client
+ * maintains the full slot-to-node map internally and refreshes it as the cluster changes.
  *
- * <p><b>Thread Safety:</b> This client is thread-safe. The single {@link RedisClusterClient} maintains
- * an internal connection pool per node and transparently borrows and returns connections per command,
- * so it may be freely shared across threads.
+ * <p><b>Thread Safety &amp; Interruption:</b> This client is thread-safe. The single
+ * {@link RedisClusterClient} maintains an internal connection pool per node and transparently borrows
+ * and returns connections per command, so it may be freely shared across threads. If Jedis consumes
+ * the calling thread's interrupt status during a pool wait or retry backoff, this client restores the
+ * interrupt flag before propagating the exception.
  * Instances are intended to be long-lived and application-scoped; optionally call
  * {@link #disconnect()} once during application shutdown rather than around each cache use.
  *
@@ -76,7 +84,7 @@ import redis.clients.jedis.exceptions.JedisException;
  * }</pre>
  *
  * @param <T> the type of objects to be cached
- * @see AbstractJedisCacheClient
+ * @see AbstractDistributedCacheClient
  * @see JRedis
  * @see RedisClusterClient
  */
@@ -88,8 +96,9 @@ public class JRedisCluster<T> extends AbstractJedisCacheClient<T> {
 
     /**
      * Creates a new JRedisCluster instance with the default timeout.
-     * The server URL should contain comma-separated host:port pairs for one or more Redis Cluster
-     * seed nodes. The cluster topology is discovered automatically; you need not enumerate every node.
+     * The server URL should contain comma- or whitespace-separated {@code host:port} pairs for one or
+     * more Redis Cluster seed nodes. The cluster topology is discovered automatically; you need not
+     * enumerate every node.
      *
      * <p><b>Usage Examples:</b>
      * <pre>{@code
@@ -116,7 +125,7 @@ public class JRedisCluster<T> extends AbstractJedisCacheClient<T> {
      * their idle-eviction tasks automatically once collected); still, avoid tight construction-retry
      * loops against a partially unavailable cluster.
      *
-     * @param serverUrl the Redis Cluster seed node(s) in format "host1:port1,host2:port2,...". Must not be {@code null}, empty, or blank.
+     * @param serverUrl the Redis Cluster seed node(s) as comma- or whitespace-separated {@code host:port} pairs. Must not be {@code null}, empty, or blank.
      * @throws IllegalArgumentException if {@code serverUrl} is {@code null}, empty, blank, or contains no valid server addresses
      * @throws IllegalStateException if the optional Kryo dependency is not on the classpath or cannot be initialized (checked
      *         before the cluster client is built)
@@ -129,9 +138,9 @@ public class JRedisCluster<T> extends AbstractJedisCacheClient<T> {
 
     /**
      * Creates a new JRedisCluster instance with a specified timeout.
-     * The server URL should contain comma-separated host:port pairs for one or more Redis Cluster
-     * seed nodes. The timeout applies to both connection establishment and socket read
-     * operations against every cluster node.
+     * The server URL should contain comma- or whitespace-separated {@code host:port} pairs for one or
+     * more Redis Cluster seed nodes. The timeout applies to both connection establishment and socket
+     * read operations against every cluster node.
      *
      * <p><b>Usage Examples:</b>
      * <pre>{@code
@@ -164,7 +173,7 @@ public class JRedisCluster<T> extends AbstractJedisCacheClient<T> {
      * topology discovery, and serialization also take time, and socket writes are not bounded by a
      * socket read timeout.
      *
-     * @param serverUrl the Redis Cluster seed node(s) in format "host1:port1,host2:port2,...". Must not be {@code null}, empty, or blank.
+     * @param serverUrl the Redis Cluster seed node(s) as comma- or whitespace-separated {@code host:port} pairs. Must not be {@code null}, empty, or blank.
      * @param timeout the connection and socket timeout in milliseconds. Must be positive and must not exceed {@link Integer#MAX_VALUE} (since the underlying Jedis API accepts an {@code int} timeout).
      * @throws IllegalArgumentException if {@code serverUrl} is {@code null}, empty, blank, or contains no valid server addresses,
      *         or if {@code timeout} is not positive or exceeds {@link Integer#MAX_VALUE}
@@ -176,10 +185,10 @@ public class JRedisCluster<T> extends AbstractJedisCacheClient<T> {
     public JRedisCluster(final String serverUrl, final long timeout) throws IllegalArgumentException, RuntimeException {
         super(serverUrl);
 
-        final List<InetSocketAddress> addressList = resolveServerAddresses(serverUrl);
         final JedisClientConfig clientConfig = buildClientConfig(timeout);
+        final List<InetSocketAddress> addressList = resolveServerAddresses(serverUrl);
 
-        final Set<HostAndPort> nodes = new LinkedHashSet<>(addressList.size());
+        final Set<HostAndPort> nodes = LinkedHashSet.newLinkedHashSet(addressList.size());
 
         for (final InetSocketAddress addr : addressList) {
             // Use getHostString() (the literal host or IP) rather than getHostName(), which performs a
@@ -187,7 +196,12 @@ public class JRedisCluster<T> extends AbstractJedisCacheClient<T> {
             nodes.add(new HostAndPort(addr.getHostString(), addr.getPort()));
         }
 
-        cluster = RedisClusterClient.builder().nodes(nodes).clientConfig(clientConfig).poolConfig(buildPoolConfig()).build();
+        try {
+            cluster = RedisClusterClient.builder().nodes(nodes).clientConfig(clientConfig).poolConfig(buildPoolConfig()).build();
+        } catch (final RuntimeException e) {
+            restoreInterruptIfConsumed(e);
+            throw e;
+        }
     }
 
     /**

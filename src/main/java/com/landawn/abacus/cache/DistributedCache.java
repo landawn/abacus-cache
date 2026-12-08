@@ -26,6 +26,8 @@ import java.util.Set;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicReference;
 
+import com.landawn.abacus.annotation.MayReturnNull;
+import com.landawn.abacus.annotation.UnsupportedOperation;
 import com.landawn.abacus.logging.Logger;
 import com.landawn.abacus.logging.LoggerFactory;
 import com.landawn.abacus.util.Charsets;
@@ -400,7 +402,7 @@ public class DistributedCache<K, V> extends AbstractCache<K, V> {
      * @throws IllegalArgumentException if the key is null or its string representation is null or contains
      *         an unpaired UTF-16 surrogate (validated locally by the null check and
      *         {@link #generateKey(Object)} before the circuit breaker is consulted, so these are thrown even
-     *         while the circuit is open), or if the underlying client rejects the
+     *         while the circuit is open), or if the request reaches the underlying client and the client rejects the
      *         generated cache key (e.g. it exceeds memcached's 250-character key limit after prefixing
      *         and Base64 expansion); such validation errors are rethrown and do not affect the circuit
      *         breaker state
@@ -409,22 +411,27 @@ public class DistributedCache<K, V> extends AbstractCache<K, V> {
      * @see #generateKey(Object)
      * @see DistributedCacheClient#get(String)
      */
+    @MayReturnNull
     @Override
     public V getOrNull(final K key) throws IllegalStateException, IllegalArgumentException, RuntimeException {
         assertNotClosed();
-
-        // Validate the key up-front (cheap null check) so the documented IllegalArgumentException
-        // for a null key is thrown consistently, even when the circuit breaker would otherwise
-        // short-circuit to null before generateKey(key) is reached.
-        N.checkArgNotNull(key, cs.key);
 
         // Validate the key before consulting the breaker so an open circuit never hides a
         // deterministic local key-conversion failure. For the unsubclassed DistributedCache,
         // defer Base64/prefix encoding until the circuit allows a backend attempt so fail-fast
         // outage reads avoid per-call byte[]/String allocations.
         final boolean defaultKeyGeneration = getClass() == DistributedCache.class;
-        final String validatedKeyStr = defaultKeyGeneration ? toValidatedKeyString(key) : null;
-        final String precomputedCacheKey = defaultKeyGeneration ? null : generateKey(key);
+        final String validatedKeyStr;
+        final String precomputedCacheKey;
+
+        if (defaultKeyGeneration) {
+            validatedKeyStr = toValidatedKeyString(key);
+            precomputedCacheKey = null;
+        } else {
+            N.checkArgNotNull(key, cs.key);
+            validatedKeyStr = null;
+            precomputedCacheKey = generateKey(key);
+        }
 
         // Read count + timestamp as one coherent snapshot. Elapsed time is measured with
         // System.nanoTime(), so wall-clock corrections cannot extend the fail-fast window.
@@ -484,17 +491,7 @@ public class DistributedCache<K, V> extends AbstractCache<K, V> {
                 return null;
             }
 
-            // Swallowed by design: the circuit breaker handles recovery, so callers see a cache
-            // miss rather than an exception. Logged at debug to aid diagnosis without flooding
-            // logs while the circuit is open.
-            if (logger.isDebugEnabled()) {
-                // Report the current count rather than guessing the post-increment value: the
-                // increment happens below and is capped at maxFailuresBeforeCircuitOpen, so
-                // "current + 1" would over-report once the breaker threshold has been reached.
-                logger.debug("Distributed cache read failed (treated as cache miss); consecutive failure count is ~" + circuitBreaker.get().failedCount, e);
-            }
-
-            recordReadFailure();
+            recordReadFailure(e);
             return null;
         }
 
@@ -509,7 +506,7 @@ public class DistributedCache<K, V> extends AbstractCache<K, V> {
         return result;
     }
 
-    private void recordReadFailure() {
+    private void recordReadFailure(final Exception failure) {
         // Publish the new timestamp and capped count in one CAS update. Besides preventing
         // a torn state, this keeps the counter from overflowing after prolonged outages.
         // Sample the clock inside the update function so a delayed failure cannot overwrite
@@ -517,6 +514,17 @@ public class DistributedCache<K, V> extends AbstractCache<K, V> {
         // A CAS retry after another update also samples the clock again.
         final CircuitBreakerState previousState = circuitBreaker.getAndUpdate(current -> new CircuitBreakerState(
                 current.failedCount < maxFailuresBeforeCircuitOpen ? current.failedCount + 1 : current.failedCount, System.nanoTime(), true));
+
+        // Swallowed by design: the circuit breaker handles recovery, so callers see a cache
+        // miss rather than an exception. Logged at debug with the post-failure count to aid
+        // diagnosis without flooding logs while the circuit is open.
+        if (logger.isDebugEnabled()) {
+            // Compared before adding: at a saturated count of Integer.MAX_VALUE, "+ 1" overflowed and
+            // logged a negative count.
+            final int postFailureCount = maxFailuresBeforeCircuitOpen == 0 ? 1
+                    : previousState.failedCount < maxFailuresBeforeCircuitOpen ? previousState.failedCount + 1 : maxFailuresBeforeCircuitOpen;
+            logger.debug("Distributed cache read failed (treated as cache miss); consecutive failure count is ~" + postFailureCount, failure);
+        }
 
         // Surface the closed->open transition once at WARN: while the circuit is open
         // every read returns null with only debug-level logging, so without this the
@@ -803,6 +811,7 @@ public class DistributedCache<K, V> extends AbstractCache<K, V> {
      * @see #size()
      * @see #containsKey(Object)
      */
+    @UnsupportedOperation
     @Override
     public Set<K> keySet() throws UnsupportedOperationException {
         throw new UnsupportedOperationException("keySet() is not supported by DistributedCache");
@@ -843,6 +852,7 @@ public class DistributedCache<K, V> extends AbstractCache<K, V> {
      * @see #keySet()
      * @see #containsKey(Object)
      */
+    @UnsupportedOperation
     @Override
     public int size() throws UnsupportedOperationException {
         throw new UnsupportedOperationException("size() is not supported by DistributedCache");

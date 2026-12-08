@@ -16,10 +16,12 @@
 
 package com.landawn.abacus.cache;
 
+import java.util.AbstractMap;
 import java.util.Collections;
 import java.util.LinkedHashMap;
 import java.util.Map;
 import java.util.Objects;
+import java.util.Set;
 
 import com.landawn.abacus.util.N;
 
@@ -100,15 +102,18 @@ import com.landawn.abacus.util.N;
  *                 slots, so off-heap memory typically fills long before the memory-resident count
  *                 ({@code size - sizeOnDisk}) approaches this value. It does not bound {@code size},
  *                 which also counts disk-spilled entries.
- * @param size the current number of entries in the cache, counting both memory-resident and disk-spilled
- *             entries. To compute the memory-only entry count, use {@code size - sizeOnDisk}.
- * @param sizeOnDisk the current number of entries whose value bytes are stored on disk via the configured
- *                   {@link OffHeapStore}. These entries are still counted in {@code size}; only their
- *                   payloads live on disk.
+ * @param size the current number of mapped entries in the cache, counting both memory-resident and disk-spilled
+ *             entries (including expired entries not yet removed by an access or maintenance sweep). To compute
+ *             the memory-only entry count safely under concurrent updates, use
+ *             {@code Math.max(0L, stats.size() - stats.sizeOnDisk())}.
+ * @param sizeOnDisk the current number of mapped entries whose value bytes are stored on disk via the configured
+ *                   {@link OffHeapStore} (including expired entries not yet removed). These entries are still
+ *                   counted in {@code size}; only their payloads live on disk.
  * @param putCount the total number of successful put operations since cache creation, counting values
  *                 stored in off-heap memory and values written to the disk store. A put that throws
- *                 after its value was already mapped is counted. A put that fails (e.g., neither
- *                 memory nor disk could accept the value) is not counted; internal
+ *                 after its value was already mapped is counted. A put that fails (e.g., memory-only
+ *                 routing rejected under memory pressure, or neither memory nor disk could accept the
+ *                 value) is not counted; internal
  *                 disk-to-memory promotions are not counted either.
  * @param putCountToDisk the number of put operations that resulted in writing data to disk. This occurs
  *                       when off-heap memory is full, or the value can never fit in off-heap memory, and the
@@ -187,6 +192,25 @@ public record OffHeapCacheStats(int capacity, int size, long sizeOnDisk, long pu
         long hitCountFromDisk, long missCount, long evictionCount, long evictionCountFromDisk, long allocatedMemory, long occupiedMemory, long dataSize,
         long dataSizeOnDisk, MinMaxAvg writeToDiskTimeStats, MinMaxAvg readFromDiskTimeStats, int segmentSize,
         Map<Integer, Map<Integer, Integer>> occupiedSlots) {
+
+    static final MinMaxAvg ZERO = new MinMaxAvg(0.0D, 0.0D, 0.0D);
+
+    private static final class TrustedOccupiedSlots extends AbstractMap<Integer, Map<Integer, Integer>> {
+        final Map<Integer, Map<Integer, Integer>> unmodifiableDelegate;
+
+        TrustedOccupiedSlots(final Map<Integer, Map<Integer, Integer>> unmodifiableDelegate) {
+            this.unmodifiableDelegate = unmodifiableDelegate;
+        }
+
+        @Override
+        public Set<Entry<Integer, Map<Integer, Integer>>> entrySet() {
+            return unmodifiableDelegate.entrySet();
+        }
+    }
+
+    static Map<Integer, Map<Integer, Integer>> wrapTrustedOccupiedSlots(final Map<Integer, Map<Integer, Integer>> unmodifiableSlots) {
+        return unmodifiableSlots.isEmpty() ? Map.of() : new TrustedOccupiedSlots(unmodifiableSlots);
+    }
 
     /**
      * Canonical constructor that validates every component (numeric ranges, non-{@code null}
@@ -306,6 +330,10 @@ public record OffHeapCacheStats(int capacity, int size, long sizeOnDisk, long pu
      */
     private static Map<Integer, Map<Integer, Integer>> immutableCopyOf(final Map<Integer, Map<Integer, Integer>> occupiedSlots)
             throws NullPointerException, IllegalArgumentException {
+        if (occupiedSlots instanceof final TrustedOccupiedSlots trusted) {
+            return trusted.unmodifiableDelegate;
+        }
+
         if (occupiedSlots.isEmpty()) {
             return Map.of();
         }

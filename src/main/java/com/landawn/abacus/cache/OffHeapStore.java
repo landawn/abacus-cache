@@ -16,6 +16,8 @@
 
 package com.landawn.abacus.cache;
 
+import com.landawn.abacus.annotation.MayReturnNull;
+
 /**
  * Interface for persistent storage backing an off-heap cache.
  * Defines the contract for disk-based storage that can be used as a spillover
@@ -82,6 +84,7 @@ package com.landawn.abacus.cache;
  *         return keyStripes[Math.floorMod(key.hashCode(), keyStripes.length)];
  *     }
  *
+ *     @Override
  *     public byte[] get(K key) {
  *         synchronized (stripeFor(key)) {
  *             Path file = keyToFile.get(key);
@@ -102,6 +105,7 @@ package com.landawn.abacus.cache;
  *         }
  *     }
  *
+ *     @Override
  *     public boolean put(K key, byte[] value) {
  *         synchronized (stripeFor(key)) {
  *             Path file = null;
@@ -133,6 +137,7 @@ package com.landawn.abacus.cache;
  *         }
  *     }
  *
+ *     @Override
  *     public boolean remove(K key) {
  *         synchronized (stripeFor(key)) {
  *             Path file = keyToFile.get(key);
@@ -177,15 +182,15 @@ public interface OffHeapStore<K> extends AutoCloseable {
      *
      * <p><b>Usage Examples:</b>
      * <pre>{@code
-     * OffHeapStore<String> store = new FileBasedOffHeapStore<>(Paths.get("/tmp/cache"));
-     * byte[] data = store.get("user:123");
-     * if (data != null) {
-     *     User user = deserialize(data);
-     *     System.out.println("User loaded from disk");
-     * } else {
-     *     System.out.println("User not found");
+     * try (OffHeapStore<String> store = new FileBasedOffHeapStore<>(Paths.get("/tmp/cache"))) {
+     *     byte[] data = store.get("user:123");
+     *     if (data != null) {
+     *         User user = deserialize(data);
+     *         System.out.println("User loaded from disk");
+     *     } else {
+     *         System.out.println("User not found");
+     *     }
      * }
-     * store.close();
      * }</pre>
      *
      * <p><b>Round-trip contract:</b> the returned array must contain exactly the bytes passed to
@@ -199,6 +204,7 @@ public interface OffHeapStore<K> extends AutoCloseable {
      * @throws RuntimeException if the implementation cannot read the stored bytes or determine
      *         whether {@code key} exists, for example because its storage is unavailable
      */
+    @MayReturnNull
     byte[] get(K key) throws RuntimeException;
 
     /**
@@ -222,16 +228,16 @@ public interface OffHeapStore<K> extends AutoCloseable {
      *
      * <p><b>Usage Examples:</b>
      * <pre>{@code
-     * OffHeapStore<String> store = new FileBasedOffHeapStore<>(Paths.get("/tmp/cache"));
-     * User user = new User("John", 30);
-     * byte[] serializedData = serialize(user);
-     * boolean success = store.put("user:123", serializedData);
-     * if (success) {
-     *     System.out.println("Data stored to disk successfully");
-     * } else {
-     *     System.out.println("Failed to store data");
+     * try (OffHeapStore<String> store = new FileBasedOffHeapStore<>(Paths.get("/tmp/cache"))) {
+     *     User user = new User("John", 30);
+     *     byte[] serializedData = serialize(user);
+     *     boolean success = store.put("user:123", serializedData);
+     *     if (success) {
+     *         System.out.println("Data stored to disk successfully");
+     *     } else {
+     *         System.out.println("Failed to store data");
+     *     }
      * }
-     * store.close();
      * }</pre>
      *
      * @param key the key with which the specified value is to be associated; must not be {@code null}
@@ -255,13 +261,13 @@ public interface OffHeapStore<K> extends AutoCloseable {
      *
      * <p><b>Usage Examples:</b>
      * <pre>{@code
-     * OffHeapStore<String> store = new FileBasedOffHeapStore<>(Paths.get("/tmp/cache"));
-     * if (store.remove("user:123")) {
-     *     System.out.println("User data removed from disk");
-     * } else {
-     *     System.out.println("User data not found");
+     * try (OffHeapStore<String> store = new FileBasedOffHeapStore<>(Paths.get("/tmp/cache"))) {
+     *     if (store.remove("user:123")) {
+     *         System.out.println("User data removed from disk");
+     *     } else {
+     *         System.out.println("User data not found");
+     *     }
      * }
-     * store.close();
      * }</pre>
      *
      * @param key the key whose associated value is to be removed; must not be {@code null}
@@ -287,6 +293,8 @@ public interface OffHeapStore<K> extends AutoCloseable {
      * and attaches a store-close failure to the construction failure as a suppressed exception; a
      * construction failure before that point (such as an invalid argument) leaves the store open
      * and owned by the caller.
+     *
+     * @throws RuntimeException if an overriding implementation fails while releasing its backing resources
      */
     @Override
     default void close() {

@@ -280,6 +280,36 @@ class ForeignMemoryOffHeapCacheTest {
         assertThrows(IllegalStateException.class, () -> cache.copyToMemory(base, new byte[1], 0, 1));
     }
 
+    @Test
+    void builderExplicitSettersAndGettersConfigureCacheCleanly() {
+        final ForeignMemoryOffHeapCache.Builder<String, byte[]> builder = ForeignMemoryOffHeapCache.<String, byte[]> builder()
+                .capacityInMB(1)
+                .maxBlockSizeInBytes(4096)
+                .evictDelay(0)
+                .defaultLiveTime(120_000L)
+                .defaultMaxIdleTime(60_000L)
+                .vacatingFactor(0.25f)
+                .offHeapStore(null)
+                .statsTimeOnDisk(false);
+
+        assertEquals(1, builder.capacityInMB());
+        assertEquals(4096, builder.maxBlockSizeInBytes());
+        assertEquals(0L, builder.evictDelay());
+        assertEquals(120_000L, builder.defaultLiveTime());
+        assertEquals(60_000L, builder.defaultMaxIdleTime());
+        assertEquals(0.25f, builder.vacatingFactor());
+        assertEquals(null, builder.offHeapStore());
+        assertEquals(false, builder.statsTimeOnDisk());
+
+        final ForeignMemoryOffHeapCache<String, byte[]> cache = builder.build();
+        try {
+            assertTrue(cache.put("k", new byte[] { 1, 2, 3 }));
+            assertArrayEquals(new byte[] { 1, 2, 3 }, cache.getOrNull("k"));
+        } finally {
+            cache.close();
+        }
+    }
+
     /**
      * Fills a two-segment region up to its last 64-byte slot: 16384 slots per segment is the largest
      * slot index the 14-bit slot handle encodes, and the final copy ends exactly at the end of the

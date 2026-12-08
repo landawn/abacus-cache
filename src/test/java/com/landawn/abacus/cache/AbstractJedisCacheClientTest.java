@@ -112,6 +112,40 @@ class AbstractJedisCacheClientTest {
     }
 
     @Test
+    void resolveServerAddressesRejectsPortZero() {
+        final IllegalArgumentException ex = assertThrows(IllegalArgumentException.class, () -> AbstractJedisCacheClient.resolveServerAddresses("127.0.0.1:0"));
+        assertTrue(ex.getMessage().contains("Invalid port"), ex.getMessage());
+    }
+
+    @Test
+    void decodeWrapsNoClassDefFoundErrorInKryoException() throws Exception {
+        final Field holder = Class.forName(AbstractJedisCacheClient.class.getName() + "$KryoParserHolder").getDeclaredField("KRYO_PARSER");
+        holder.setAccessible(true);
+        final KryoParser shared = (KryoParser) holder.get(null);
+        final NoClassDefFoundError missingClass = new NoClassDefFoundError("missing/CachedValue");
+        shared.register(MissingDependencyValue.class, new Serializer<MissingDependencyValue>() {
+            @Override
+            public void write(final Kryo kryo, final Output output, final MissingDependencyValue object) {
+                output.writeByte(1);
+            }
+
+            @Override
+            public MissingDependencyValue read(final Kryo kryo, final Input input, final Class<? extends MissingDependencyValue> type) {
+                input.readByte();
+                throw missingClass;
+            }
+        }, 50_102);
+
+        when(mockJedis.get(utf8("missing-dep"))).thenReturn(shared.encode(new MissingDependencyValue()));
+
+        final com.esotericsoftware.kryo.KryoException thrown = assertThrows(com.esotericsoftware.kryo.KryoException.class, () -> cache.get("missing-dep"));
+        assertSame(missingClass, thrown.getCause());
+    }
+
+    private static final class MissingDependencyValue {
+    }
+
+    @Test
     void missingKryoIsReportedBeforeAnyClientIsCreated() {
         try (MockedStatic<ParserFactory> parsers = Mockito.mockStatic(ParserFactory.class)) {
             parsers.when(ParserFactory::isKryoParserAvailable).thenReturn(false);

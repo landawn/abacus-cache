@@ -603,18 +603,25 @@ class EhcacheTest {
      * Sanity check: a second close() is idempotent and still does not clear the underlying cache.
      */
     @Test
-    void closeIsIdempotentAndNonDestructive() {
+    void closeIsIdempotentAndNonDestructive() throws Exception {
         final CacheManager cacheManager = CacheManagerBuilder.newCacheManagerBuilder().build(true);
         try {
             final org.ehcache.Cache<String, String> underlying = newUnderlyingCache(cacheManager);
 
             final Ehcache<String, String> wrapper = new Ehcache<>(underlying);
-            assertTrue(wrapper.put("a", "1", 0, 0));
-            assertTrue(wrapper.put("b", "2", 0, 0));
+            final java.util.concurrent.ConcurrentHashMap<String, String> chm = new java.util.concurrent.ConcurrentHashMap<>();
+            chm.put("a", "1");
+            chm.put("b", "2");
+            wrapper.putAll(chm);
+
+            final java.lang.reflect.Field implField = Ehcache.class.getDeclaredField("cacheImpl");
+            implField.setAccessible(true);
+            org.junit.jupiter.api.Assertions.assertNotNull(implField.get(wrapper));
 
             wrapper.close();
             wrapper.close(); // idempotent, no exception
 
+            assertNull(implField.get(wrapper), "close() must release the underlying Ehcache reference for GC");
             assertTrue(wrapper.isClosed());
             assertEquals("1", underlying.get("a"));
             assertEquals("2", underlying.get("b"));

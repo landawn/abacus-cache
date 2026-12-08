@@ -10,28 +10,23 @@ import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertInstanceOf;
 import static org.junit.jupiter.api.Assertions.assertNotNull;
 import static org.junit.jupiter.api.Assertions.assertNull;
+import static org.junit.jupiter.api.Assertions.assertSame;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
 import java.lang.reflect.Field;
 import java.lang.reflect.InvocationTargetException;
 import java.lang.reflect.Method;
-import java.util.ArrayDeque;
 import java.util.Arrays;
-import java.util.Collection;
-import java.util.Deque;
-import java.util.Iterator;
+import java.util.BitSet;
 import java.util.Map;
 import java.util.Objects;
-import java.util.Spliterator;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
 import java.util.concurrent.Future;
 import java.util.concurrent.TimeUnit;
-import java.util.function.Consumer;
-import java.util.function.Predicate;
 
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.Timeout;
@@ -66,26 +61,38 @@ class OffHeapAllocatorTest {
         }
     }
 
+    /**
+     * Allocation takes its class's vacancy-list head, so it is constant-time only if full segments
+     * leave the list: otherwise a later allocation would have to step over them.
+     */
     @Test
-    void allocationsDoNotScanPreviouslyFilledSegments() throws Exception {
-        for (final boolean foreignMemory : new boolean[] { false, true }) {
-            final AbstractOffHeapCache<String, byte[]> cache = newCache(foreignMemory, 8, SEGMENT_SIZE, null);
-            try {
-                final CountingQueue queue = installCountingQueue(cache, SEGMENT_SIZE);
-                final byte[] value = new byte[SEGMENT_SIZE];
+    void fullSegmentsLeaveTheVacancyListSoAllocationNeverStepsOverThem() throws Exception {
+        final int slotSize = SEGMENT_SIZE / 2; // two slots per segment
+        final int classIndex = slotSize / AbstractOffHeapCache.MIN_BLOCK_SIZE - 1;
 
-                for (int i = 0; i < 8; i++) {
+        for (final boolean foreignMemory : new boolean[] { false, true }) {
+            final AbstractOffHeapCache<String, byte[]> cache = newCache(foreignMemory, 8, slotSize, null);
+            try {
+                final byte[] value = new byte[slotSize];
+
+                for (int i = 0; i < 16; i++) {
                     assertTrue(cache.put("key-" + i, value));
+                    final AbstractOffHeapCache.Segment head = vacancyHeads(cache)[classIndex];
+
+                    if (i % 2 == 0) {
+                        // A freshly dedicated segment with one free slot is the only linked segment.
+                        assertNotNull(head);
+                        assertNull(head.prev);
+                        assertNull(head.next);
+                        assertSame(head, vacancyTails(cache)[classIndex]);
+                    } else {
+                        assertNull(head, "a full segment must leave its vacancy list");
+                        assertNull(vacancyTails(cache)[classIndex]);
+                    }
                 }
 
-                // Counting visits gives a deterministic complexity check without a timing threshold:
-                // scanning all previously filled segments would visit 0 + 1 + ... + 7 = 28.
-                assertTrue(queue.visits <= 8, "allocation repeatedly scanned full segments: " + queue.visits);
-                // Whatever the traversal, full segments must leave the vacancy queue or a later
-                // allocation has to step over them.
-                assertTrue(queue.isEmpty(), "full segments must not stay in the vacancy queue: " + queue.size());
-                assertEquals(8, cache.stats().occupiedSlots().get(SEGMENT_SIZE).size());
-                assertEquals(8L * SEGMENT_SIZE, cache.stats().occupiedMemory());
+                assertEquals(8, cache.stats().occupiedSlots().get(slotSize).size());
+                assertEquals(16L * slotSize, cache.stats().occupiedMemory());
             } finally {
                 cache.close();
             }
@@ -156,23 +163,28 @@ class OffHeapAllocatorTest {
     }
 
     @Test
-    void sizeClassQueuesAreCreatedOnlyWhenUsed() throws Exception {
+    void vacancyListsLinkOnlyDedicatedSegmentsWithFreeSlots() throws Exception {
         final AbstractOffHeapCache<String, byte[]> cache = newCache(false, 2, SEGMENT_SIZE, null);
         try {
-            final Deque<AbstractOffHeapCache.Segment>[] queues = segmentQueues(cache);
-            assertEquals(SEGMENT_SIZE / AbstractOffHeapCache.MIN_BLOCK_SIZE, queues.length);
-            assertEquals(0, Arrays.stream(queues).filter(Objects::nonNull).count());
+            final AbstractOffHeapCache.Segment[] heads = vacancyHeads(cache);
+            final AbstractOffHeapCache.Segment[] tails = vacancyTails(cache);
+            assertEquals(SEGMENT_SIZE / AbstractOffHeapCache.MIN_BLOCK_SIZE, heads.length);
+            assertEquals(heads.length, tails.length);
+            assertEquals(0, Arrays.stream(heads).filter(Objects::nonNull).count());
 
             assertTrue(cache.put("small", new byte[1]));
             assertTrue(cache.put("large", new byte[SEGMENT_SIZE]));
-            // The single-slot class is full right away, so it still needs no queue.
-            assertEquals(1, Arrays.stream(queues).filter(Objects::nonNull).count());
-            assertNotNull(queues[0]);
+            // The single-slot class is full right away, so only the 64-byte class has a linked segment.
+            assertEquals(1, Arrays.stream(heads).filter(Objects::nonNull).count());
+            assertNotNull(heads[0]);
 
-            cache.remove("large"); // freeing the full single-slot segment queues it
-            assertNotNull(queues[queues.length - 1]);
+            cache.remove("large"); // freeing the full single-slot segment links it
+            assertNotNull(heads[heads.length - 1]);
+            assertEquals(0, heads[heads.length - 1].used);
             cache.remove("small");
-            cache.clear();
+            cache.clear(); // reclamation unlinks every empty segment
+            assertEquals(0, Arrays.stream(heads).filter(Objects::nonNull).count());
+            assertEquals(0, Arrays.stream(tails).filter(Objects::nonNull).count());
             assertTrue(cache.stats().occupiedSlots().isEmpty());
             assertTrue(cache.put("large", new byte[SEGMENT_SIZE]));
             assertTrue(cache.put("large-2", new byte[SEGMENT_SIZE]));
@@ -266,26 +278,18 @@ class OffHeapAllocatorTest {
     }
 
     @Test
-    void dedicationFailureRollsBackAllocatorStateWithoutStrandingSegmentOrBreakingStats() throws Exception {
+    void dedicationFailureLeavesAllocatorStateUntouchedWithoutStrandingSegmentOrBreakingStats() throws Exception {
         final AbstractOffHeapCache<String, byte[]> cache = newCache(false, 1, SEGMENT_SIZE, null);
         try {
-            final boolean[] failAdd = { true };
-            segmentQueues(cache)[0] = new ArrayDeque<>() {
-                @Override
-                public void addFirst(final AbstractOffHeapCache.Segment segment) {
-                    if (failAdd[0]) {
-                        throw new OutOfMemoryError("simulated queue growth OOM");
-                    }
-                    super.addFirst(segment);
-                }
-            };
+            final FailingBitSet dedicated = installFailingBitSet(cache, "dedicatedSegments");
+            dedicated.failOnNextClearBitCall = 1; // the put's search for a free segment to dedicate
 
             assertThrows(OutOfMemoryError.class, () -> cache.put("k", new byte[64]));
             // stats() must remain usable (no NPE from dedicatedSegments pointing at a null Segment)
             // and the single 1 MB segment must remain un-dedicated for subsequent allocations.
             assertTrue(cache.stats().occupiedSlots().isEmpty());
+            assertNull(vacancyHeads(cache)[0]);
 
-            failAdd[0] = false;
             assertTrue(cache.put("k", new byte[64]));
             assertEquals(Map.of(64, Map.of(0, 1)), cache.stats().occupiedSlots());
         } finally {
@@ -294,45 +298,35 @@ class OffHeapAllocatorTest {
     }
 
     /**
-     * Regression: releasing the first slot of a full segment re-enters it into its vacancy queue,
-     * whose creation/growth can throw OutOfMemoryError. The slot bit used to be cleared before that
-     * insert, so a failure left a cleared slot still counted in {@code used}. The failed release must
-     * now change nothing, and a retried release must then succeed normally.
+     * Releasing the first slot of a full segment links it back into its vacancy list. Every release
+     * step is allocation-free now, but the slot bit is still cleared first, so a release that throws
+     * (simulated here) changes nothing: in particular the still-full segment must not be linked, or
+     * the next allocation would take it as the head and hand out a slot past its end (the failure
+     * an OutOfMemoryError growing the old ArrayDeque queue produced). A retried release succeeds.
      */
     @Test
-    void releaseQueueInsertFailureLeavesSlotAllocatedAndRetryableWithoutCountDrift() throws Exception {
+    void releaseFailureLeavesSlotAllocatedUnlinkedAndRetryableWithoutCountDrift() throws Exception {
         final AbstractOffHeapCache<String, byte[]> cache = newCache(false, 1, SEGMENT_SIZE, null);
         try {
-            // One full-segment value: a single-slot segment, absent from its queue while full.
+            // One full-segment value: a single-slot segment, absent from its vacancy list while full.
             assertTrue(cache.put("k", new byte[SEGMENT_SIZE]));
             final long[] slots = slotsOf(cache, "k");
             final int classIndex = SEGMENT_SIZE / AbstractOffHeapCache.MIN_BLOCK_SIZE - 1;
-
-            final boolean[] failAdd = { true };
-            segmentQueues(cache)[classIndex] = new ArrayDeque<>() {
-                @Override
-                public void addFirst(final AbstractOffHeapCache.Segment segment) {
-                    if (failAdd[0]) {
-                        throw new OutOfMemoryError("simulated queue growth OOM");
-                    }
-                    super.addFirst(segment);
-                }
-            };
+            final AbstractOffHeapCache.Segment segment = segmentsOf(cache)[0];
+            final FailingBitSet slotBits = installFailingSlotBits(segment);
+            slotBits.failOnClearCall = 1;
 
             final InvocationTargetException failure = assertThrows(InvocationTargetException.class, () -> releaseSlots(cache, slots));
             assertInstanceOf(OutOfMemoryError.class, failure.getCause());
 
-            final Field segmentsField = AbstractOffHeapCache.class.getDeclaredField("segments");
-            segmentsField.setAccessible(true);
-            final AbstractOffHeapCache.Segment segment = ((AbstractOffHeapCache.Segment[]) segmentsField.get(cache))[0];
             assertTrue(segment.slotBits.get(0), "a failed release must leave the slot allocated");
             assertEquals(1, segment.used, "a failed release must leave the occupied count in step with the slot bits");
-            assertTrue(segmentQueues(cache)[classIndex].isEmpty(), "a full segment stays out of its vacancy queue");
+            assertNull(vacancyHeads(cache)[classIndex], "a still-full segment must stay out of its vacancy list");
             assertEquals(Map.of(SEGMENT_SIZE, Map.of(0, 1)), cache.stats().occupiedSlots());
 
-            // The retry succeeds and leaves a consistent, reclaimable empty segment.
-            failAdd[0] = false;
+            // The retry succeeds and leaves a consistent, linked, reclaimable empty segment.
             releaseSlots(cache, slots);
+            assertSame(segment, vacancyHeads(cache)[classIndex]);
             assertFalse(segment.slotBits.get(0));
             assertEquals(0, segment.used);
             assertEquals(Map.of(SEGMENT_SIZE, Map.of(0, 0)), cache.stats().occupiedSlots());
@@ -362,23 +356,15 @@ class OffHeapAllocatorTest {
         // 2 MB: the 8192-class first chunk and the 128-class final chunk each need their own segment.
         final AbstractOffHeapCache<String, byte[]> cache = newCache(false, 2, AbstractOffHeapCache.DEFAULT_MAX_BLOCK_SIZE, null);
         try {
-            final boolean[] failAdd = { true };
-            segmentQueues(cache)[128 / AbstractOffHeapCache.MIN_BLOCK_SIZE - 1] = new ArrayDeque<>() {
-                @Override
-                public void addFirst(final AbstractOffHeapCache.Segment segment) {
-                    if (failAdd[0]) {
-                        throw new OutOfMemoryError("simulated queue growth OOM");
-                    }
-                    super.addFirst(segment);
-                }
-            };
+            // The first chunk dedicates segment 0; the final chunk's dedication search then fails.
+            final FailingBitSet dedicated = installFailingBitSet(cache, "dedicatedSegments");
+            dedicated.failOnNextClearBitCall = 2;
 
             final byte[] value = new byte[AbstractOffHeapCache.DEFAULT_MAX_BLOCK_SIZE + 100];
             assertThrows(OutOfMemoryError.class, () -> cache.put("k", value));
             assertEquals(0, cache.size());
             assertTrue(cache.stats().occupiedSlots().isEmpty(), "the first chunk's slot must be released: " + cache.stats().occupiedSlots());
 
-            failAdd[0] = false;
             assertTrue(cache.put("k", value));
             assertArrayEquals(value, cache.getOrNull("k"));
         } finally {
@@ -401,22 +387,21 @@ class OffHeapAllocatorTest {
         try {
             assertTrue(cache.put("filler", new byte[64]));
 
-            final int[] addCalls = { 0 };
-            segmentQueues(cache)[SEGMENT_SIZE / AbstractOffHeapCache.MIN_BLOCK_SIZE - 1] = new ArrayDeque<>() {
-                @Override
-                public void addFirst(final AbstractOffHeapCache.Segment segment) {
-                    // Releasing the first chunk re-queues its full segment (call 1); the second fails.
-                    if (++addCalls[0] == 2) {
-                        throw new OutOfMemoryError("simulated queue growth OOM");
-                    }
-                    super.addFirst(segment);
-                }
-            };
+            // Warm up segments 1 and 2 for the 1 MB class so their slot BitSets can be replaced; once
+            // emptied, the vacancy list hands out segment 1 first, then segment 2.
+            assertTrue(cache.put("w1", new byte[SEGMENT_SIZE]));
+            assertTrue(cache.put("w2", new byte[SEGMENT_SIZE]));
+            cache.remove("w1");
+            cache.remove("w2");
+            final FailingBitSet first = installFailingSlotBits(segmentsOf(cache)[1]);
+            final FailingBitSet second = installFailingSlotBits(segmentsOf(cache)[2]);
+            second.failOnClearCall = 1; // releasing the second chunk fails
 
             final OutOfMemoryError failure = assertThrows(OutOfMemoryError.class, () -> cache.put("big", new byte[2 * SEGMENT_SIZE + 100]));
             assertFalse(Arrays.stream(failure.getSuppressed()).anyMatch(AssertionError.class::isInstance),
                     "the rollback must not run twice and re-release a freed slot: " + Arrays.toString(failure.getSuppressed()));
-            assertEquals(2, addCalls[0], "each reserved chunk is released exactly once");
+            assertEquals(1, first.clearCalls, "each reserved chunk is released exactly once");
+            assertEquals(1, second.clearCalls, "each reserved chunk is released exactly once");
 
             // The first chunk's segment was released and reclaimed; only the slot whose release failed is lost.
             assertEquals(Map.of(64, Map.of(0, 1), SEGMENT_SIZE, Map.of(2, 1)), cache.stats().occupiedSlots());
@@ -438,17 +423,7 @@ class OffHeapAllocatorTest {
         final AbstractOffHeapCache<String, byte[]> cache = newCache(false, 1, SEGMENT_SIZE, null);
         try {
             assertTrue(cache.put("k", new byte[SEGMENT_SIZE])); // one full single-slot segment
-
-            final boolean[] failAdd = { true };
-            segmentQueues(cache)[SEGMENT_SIZE / AbstractOffHeapCache.MIN_BLOCK_SIZE - 1] = new ArrayDeque<>() {
-                @Override
-                public void addFirst(final AbstractOffHeapCache.Segment segment) {
-                    if (failAdd[0]) {
-                        throw new OutOfMemoryError("simulated queue growth OOM");
-                    }
-                    super.addFirst(segment);
-                }
-            };
+            installFailingSlotBits(segmentsOf(cache)[0]).failOnClearCall = 1;
 
             assertThrows(OutOfMemoryError.class, () -> cache.remove("k"));
             assertEquals(0, cache.size(), "the removed entry must leave the entry count despite the release failure");
@@ -456,7 +431,6 @@ class OffHeapAllocatorTest {
             assertNull(cache.getOrNull("k"));
             assertTrue(cache.keySet().contains("k"), "the aborted compute leaves the freed mapping until the next removal");
 
-            failAdd[0] = false;
             cache.remove("k"); // a retry drops the stale mapping without double accounting
             assertTrue(cache.keySet().isEmpty());
             assertEquals(0, cache.size());
@@ -484,7 +458,7 @@ class OffHeapAllocatorTest {
             final Field segmentsField = AbstractOffHeapCache.class.getDeclaredField("segments");
             segmentsField.setAccessible(true);
 
-            assertTrue(((java.util.BitSet) classesField.get(cache)).size() >= segmentQueues(cache).length);
+            assertTrue(((java.util.BitSet) classesField.get(cache)).size() >= vacancyHeads(cache).length);
             assertTrue(((java.util.BitSet) dedicatedField.get(cache)).size() >= ((Object[]) segmentsField.get(cache)).length);
         } finally {
             cache.close();
@@ -561,17 +535,28 @@ class OffHeapAllocatorTest {
         };
     }
 
-    private static CountingQueue installCountingQueue(final AbstractOffHeapCache<?, ?> cache, final int slotSize) throws Exception {
-        final CountingQueue queue = new CountingQueue();
-        segmentQueues(cache)[slotSize / AbstractOffHeapCache.MIN_BLOCK_SIZE - 1] = queue;
-        return queue;
-    }
+    @Test
+    void newlyEmptiedHeadSegmentMovesBehindPartiallyOccupiedSegmentSoAllocationsPackFirst() {
+        final int slotSize = AbstractOffHeapCache.SEGMENT_SIZE / 2; // 512 KB -> 2 slots per segment
+        final OffHeapCache<String, byte[]> cache = OffHeapCache.<String, byte[]> builder().capacityInMB(2).maxBlockSizeInBytes(slotSize).evictDelay(0).build();
+        try {
+            assertTrue(cache.put("s0a", new byte[slotSize]));
+            assertTrue(cache.put("s0b", new byte[slotSize])); // segment 0 full
+            assertTrue(cache.put("s1a", new byte[slotSize]));
+            assertTrue(cache.put("s1b", new byte[slotSize])); // segment 1 full
 
-    @SuppressWarnings("unchecked")
-    private static Deque<AbstractOffHeapCache.Segment>[] segmentQueues(final AbstractOffHeapCache<?, ?> cache) throws Exception {
-        final Field field = AbstractOffHeapCache.class.getDeclaredField("segmentQueues");
-        field.setAccessible(true);
-        return (Deque<AbstractOffHeapCache.Segment>[]) field.get(cache);
+            cache.remove("s1a"); // queue: [seg1 (used=1)]
+            cache.remove("s0a"); // queue: [seg0 (used=1), seg1 (used=1)]
+            cache.remove("s0b"); // seg0 becomes empty (used=0) and moves behind seg1 -> queue: [seg1 (used=1), seg0 (used=0)]
+
+            // Next allocation of the same class must pack partially-occupied segment 1 first,
+            // leaving segment 0 completely empty and available to be reclaimed for another slot size!
+            assertTrue(cache.put("packed", new byte[slotSize]));
+            assertEquals(Map.of(slotSize, Map.of(0, 0, 1, 2)), cache.stats().occupiedSlots());
+            assertTrue(cache.put("different-class", new byte[128]), "empty segment 0 must remain reclaimable for another slot class");
+        } finally {
+            cache.close();
+        }
     }
 
     private static long[] slotsOf(final AbstractOffHeapCache<String, ?> cache, final String key) throws Exception {
@@ -587,107 +572,75 @@ class OffHeapAllocatorTest {
         method.invoke(cache, slots);
     }
 
+    private static AbstractOffHeapCache.Segment[] vacancyHeads(final AbstractOffHeapCache<?, ?> cache) throws Exception {
+        return (AbstractOffHeapCache.Segment[]) field(cache, "vacancyHeads");
+    }
+
+    private static AbstractOffHeapCache.Segment[] vacancyTails(final AbstractOffHeapCache<?, ?> cache) throws Exception {
+        return (AbstractOffHeapCache.Segment[]) field(cache, "vacancyTails");
+    }
+
+    private static AbstractOffHeapCache.Segment[] segmentsOf(final AbstractOffHeapCache<?, ?> cache) throws Exception {
+        return (AbstractOffHeapCache.Segment[]) field(cache, "segments");
+    }
+
+    private static Object field(final AbstractOffHeapCache<?, ?> cache, final String name) throws Exception {
+        final Field field = AbstractOffHeapCache.class.getDeclaredField(name);
+        field.setAccessible(true);
+        return field.get(cache);
+    }
+
+    /** Replaces one of the cache's final allocator BitSets with an equally sized, failure-injecting copy. */
+    private static FailingBitSet installFailingBitSet(final AbstractOffHeapCache<?, ?> cache, final String name) throws Exception {
+        final Field field = AbstractOffHeapCache.class.getDeclaredField(name);
+        field.setAccessible(true);
+        final BitSet original = (BitSet) field.get(cache);
+        final FailingBitSet failing = new FailingBitSet(original);
+        field.set(cache, failing);
+        return failing;
+    }
+
+    /** Replaces a segment's final slot BitSet with a failure-injecting copy. */
+    private static FailingBitSet installFailingSlotBits(final AbstractOffHeapCache.Segment segment) throws Exception {
+        final Field field = AbstractOffHeapCache.Segment.class.getDeclaredField("slotBits");
+        field.setAccessible(true);
+        final FailingBitSet failing = new FailingBitSet(segment.slotBits);
+        field.set(segment, failing);
+        return failing;
+    }
+
     /**
-     * Counts element visits through every ArrayDeque traversal route. ArrayDeque implements
-     * forEach, removeIf, bulk removal, toArray, contains and the descending iterator without going
-     * through iterator(), so each is counted separately. Searches count the whole queue as an
-     * upper bound.
+     * A BitSet copy (same pre-sized capacity, same bits) whose numbered {@code nextClearBit} or
+     * {@code clear(int)} call throws a simulated OutOfMemoryError before changing anything. The
+     * allocator's own steps no longer allocate, so these are the remaining ways to exercise its
+     * failure handling. Single-threaded tests only.
      */
-    private static final class CountingQueue extends ArrayDeque<AbstractOffHeapCache.Segment> {
-        int visits;
+    private static final class FailingBitSet extends BitSet {
+        /** 1-based call number that fails; 0 never fails. */
+        int failOnNextClearBitCall;
+        int failOnClearCall;
+        int nextClearBitCalls;
+        int clearCalls;
 
-        @Override
-        public Iterator<AbstractOffHeapCache.Segment> iterator() {
-            return counting(super.iterator());
+        FailingBitSet(final BitSet source) {
+            super(Math.max(1, source.size()));
+            or(source);
         }
 
         @Override
-        public Iterator<AbstractOffHeapCache.Segment> descendingIterator() {
-            return counting(super.descendingIterator());
+        public int nextClearBit(final int fromIndex) {
+            if (++nextClearBitCalls == failOnNextClearBitCall) {
+                throw new OutOfMemoryError("simulated allocator OOM");
+            }
+            return super.nextClearBit(fromIndex);
         }
 
         @Override
-        public Spliterator<AbstractOffHeapCache.Segment> spliterator() {
-            visits += size();
-            return super.spliterator();
-        }
-
-        @Override
-        public void forEach(final Consumer<? super AbstractOffHeapCache.Segment> action) {
-            super.forEach(segment -> {
-                visits++;
-                action.accept(segment);
-            });
-        }
-
-        @Override
-        public boolean removeIf(final Predicate<? super AbstractOffHeapCache.Segment> filter) {
-            return super.removeIf(segment -> {
-                visits++;
-                return filter.test(segment);
-            });
-        }
-
-        @Override
-        public boolean removeAll(final Collection<?> c) {
-            visits += size();
-            return super.removeAll(c);
-        }
-
-        @Override
-        public boolean retainAll(final Collection<?> c) {
-            visits += size();
-            return super.retainAll(c);
-        }
-
-        @Override
-        public boolean contains(final Object o) {
-            visits += size();
-            return super.contains(o);
-        }
-
-        @Override
-        public boolean removeFirstOccurrence(final Object o) {
-            visits += size();
-            return super.removeFirstOccurrence(o);
-        }
-
-        @Override
-        public boolean removeLastOccurrence(final Object o) {
-            visits += size();
-            return super.removeLastOccurrence(o);
-        }
-
-        @Override
-        public Object[] toArray() {
-            visits += size();
-            return super.toArray();
-        }
-
-        @Override
-        public <T> T[] toArray(final T[] a) {
-            visits += size();
-            return super.toArray(a);
-        }
-
-        private Iterator<AbstractOffHeapCache.Segment> counting(final Iterator<AbstractOffHeapCache.Segment> delegate) {
-            return new Iterator<>() {
-                @Override
-                public boolean hasNext() {
-                    return delegate.hasNext();
-                }
-
-                @Override
-                public AbstractOffHeapCache.Segment next() {
-                    visits++;
-                    return delegate.next();
-                }
-
-                @Override
-                public void remove() {
-                    delegate.remove();
-                }
-            };
+        public void clear(final int bitIndex) {
+            if (++clearCalls == failOnClearCall) {
+                throw new OutOfMemoryError("simulated release OOM");
+            }
+            super.clear(bitIndex);
         }
     }
 }

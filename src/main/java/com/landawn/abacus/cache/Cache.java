@@ -17,6 +17,7 @@ package com.landawn.abacus.cache;
 import java.util.Set;
 import java.util.concurrent.RejectedExecutionException;
 
+import com.landawn.abacus.annotation.MayReturnNull;
 import com.landawn.abacus.util.ContinuableFuture;
 import com.landawn.abacus.util.Properties;
 import com.landawn.abacus.util.u.Optional;
@@ -145,7 +146,9 @@ public interface Cache<K, V> {
      * User result = cache.getOrNull("user:123");
      * if (result == null) {
      *     result = loadFromDatabase("user:123");
-     *     cache.put("user:123", result);
+     *     if (result != null) {
+     *         cache.put("user:123", result);
+     *     }
      * }
      * }</pre>
      *
@@ -159,6 +162,7 @@ public interface Cache<K, V> {
      * @see #get(Object)
      * @see #asyncGetOrNull(Object)
      */
+    @MayReturnNull
     V getOrNull(final K key) throws IllegalStateException, IllegalArgumentException, RuntimeException;
 
     /**
@@ -193,7 +197,9 @@ public interface Cache<K, V> {
      * User cachedUser = cache.getOrNull("user:123");
      * if (cachedUser == null) {
      *     cachedUser = loadFromDatabase("user:123");
-     *     cache.put("user:123", cachedUser);
+     *     if (cachedUser != null) {
+     *         cache.put("user:123", cachedUser);
+     *     }
      * }
      * }</pre>
      *
@@ -208,6 +214,7 @@ public interface Cache<K, V> {
      *         and all except {@link DistributedCache} (which leaves {@code null} values to its client)
      *         also reject a {@code null} value. The implementation may also reject a key or configured
      *         default expiration that its backend cannot encode
+     * @throws UnsupportedOperationException if the implementation or its backing client does not support writes
      * @throws RuntimeException if the implementation propagates a backend write, serialization, or cache callback failure
      * @throws StackOverflowError if Kryo serialization (used by the Kryo-backed distributed clients and, by
      *         default, the off-heap caches) encounters a cycle made only of collections, maps, or arrays in
@@ -267,6 +274,7 @@ public interface Cache<K, V> {
      *         also reject a {@code null} value. Implementations may also reject a key or {@code liveTime}
      *         their backend cannot encode (e.g. {@link DistributedCache} with a {@code liveTime} beyond
      *         the client's expiration range)
+     * @throws UnsupportedOperationException if the implementation or its backing client does not support writes
      * @throws RuntimeException if the implementation propagates a backend write, serialization, or cache callback failure
      * @throws StackOverflowError if Kryo serialization (used by the Kryo-backed distributed clients and, by
      *         default, the off-heap caches) encounters a cycle made only of collections, maps, or arrays in
@@ -306,6 +314,7 @@ public interface Cache<K, V> {
      * @throws IllegalStateException if the cache has been closed
      * @throws IllegalArgumentException if {@code key} is {@code null} and the implementation rejects
      *         {@code null} keys, as all built-in implementations do, or the key cannot be encoded for its backend
+     * @throws UnsupportedOperationException if the implementation or its backing client does not support removals
      * @throws RuntimeException if the implementation propagates a backend deletion or cache-writer failure
      * @see #clear()
      * @see #containsKey(Object)
@@ -701,12 +710,14 @@ public interface Cache<K, V> {
      * }</pre>
      *
      * @param <T> the expected type of the property value (caller responsibility)
-     * @param propName the property name to look up
+     * @param propName the property name to look up; null-handling is implementation-defined
+     *                 (implementations extending {@link AbstractCache} accept {@code null})
      * @return the property value cast to {@code T}, or {@code null} if no such property is set
      *         (or if the property was mapped to {@code null})
      * @see #getProperties()
      * @see #setProperty(String, Object)
      */
+    @MayReturnNull
     <T> T getProperty(String propName);
 
     /**
@@ -732,7 +743,8 @@ public interface Cache<K, V> {
      * }</pre>
      *
      * @param <T> the expected type of the previous property value (caller responsibility)
-     * @param propName the property name to set
+     * @param propName the property name to set; null-handling is implementation-defined
+     *                 (implementations extending {@link AbstractCache} accept {@code null})
      * @param propValue the property value to set (may be {@code null})
      * @return the previous value associated with this property name, or {@code null} if there was none
      *         (or if the property was previously mapped to {@code null})
@@ -742,6 +754,7 @@ public interface Cache<K, V> {
      * @see #getProperty(String)
      * @see #removeProperty(String)
      */
+    @MayReturnNull
     <T> T setProperty(String propName, Object propValue) throws IllegalStateException;
 
     /**
@@ -762,7 +775,8 @@ public interface Cache<K, V> {
      * }</pre>
      *
      * @param <T> the expected type of the removed property value (caller responsibility)
-     * @param propName the property name to remove
+     * @param propName the property name to remove; null-handling is implementation-defined
+     *                 (implementations extending {@link AbstractCache} accept {@code null})
      * @return the previous value associated with this property name, or {@code null} if there was none
      *         (or if the property was mapped to {@code null})
      * @throws IllegalStateException if the cache has been closed (property reads remain usable;
@@ -771,5 +785,6 @@ public interface Cache<K, V> {
      * @see #getProperty(String)
      * @see #setProperty(String, Object)
      */
+    @MayReturnNull
     <T> T removeProperty(String propName) throws IllegalStateException;
 }

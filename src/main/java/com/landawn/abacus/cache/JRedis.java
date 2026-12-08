@@ -16,7 +16,10 @@ package com.landawn.abacus.cache;
 
 import java.net.InetSocketAddress;
 import java.util.ArrayList;
+import java.util.HashMap;
+import java.util.IdentityHashMap;
 import java.util.List;
+import java.util.Map;
 import java.util.zip.CRC32;
 
 import com.landawn.abacus.logging.Logger;
@@ -26,22 +29,33 @@ import com.landawn.abacus.util.N;
 import redis.clients.jedis.HostAndPort;
 import redis.clients.jedis.JedisClientConfig;
 import redis.clients.jedis.RedisClient;
+import redis.clients.jedis.UnifiedJedis;
 
 /**
  * A Redis-based distributed cache client implementation using Jedis with client-side sharding.
  * This class provides a distributed caching solution that connects to one or more <b>standalone</b>
  * Redis instances for horizontal scaling and data distribution. Objects are serialized using Kryo for
- * efficient storage and retrieval (see {@link AbstractJedisCacheClient}). For a <b>Redis Cluster</b>
- * deployment (where the servers cooperate and shard by hash slot), use {@link JRedisCluster} instead.
+ * efficient storage and retrieval. For a <b>Redis Cluster</b> deployment (where the servers cooperate
+ * and shard by hash slot), use {@link JRedisCluster} instead.
  *
  * <p><b>Key Features:</b>
  * <ul>
  *   <li>Client-side sharding across multiple standalone Redis instances for horizontal scaling</li>
  *   <li>A thread-safe {@link RedisClient} (with its own internal connection pool) per shard</li>
- *   <li>Efficient object serialization using Kryo parser</li>
- *   <li>Atomic operations for counters (incr/decr)</li>
- *   <li>TTL (time-to-live) support for automatic expiration</li>
+ *   <li>Per-shard {@code MGET} batching for {@link #getBulk} requests (a key holding a non-string
+ *       value, written by another application, reads as a miss there, while {@link #get} fails
+ *       with Redis's {@code WRONGTYPE} error)</li>
+ *   <li>Efficient object serialization using Kryo parser ({@code null} values stored as empty byte arrays)</li>
+ *   <li>Atomic operations for counters ({@code incr}/{@code decr})</li>
+ *   <li>Millisecond-precision TTL support via {@code SET ... PX}</li>
  * </ul>
+ *
+ * <p><b>Serialization &amp; Counters:</b> Values are encoded with a shared {@code KryoParser} without
+ * object-reference tracking (cyclic object graphs fail with {@code KryoException} or
+ * {@link StackOverflowError}, and shared references are duplicated). Keys are UTF-8 encoded, rejecting
+ * unpaired UTF-16 surrogates. Counter keys ({@code incr}/{@code decr}, which auto-initialize missing
+ * keys to {@code 0} and allow negative results) store raw ASCII digits and must not be mixed with
+ * {@code put}/{@code get} object keys; read counters back with {@code incr(key, 0)}.
  *
  * <p><b>Sharding:</b> Each configured {@code host:port} becomes an independent shard backed by its
  * own {@link RedisClient}. A key is routed to a shard by hashing its UTF-8 bytes with CRC-32
@@ -52,9 +66,11 @@ import redis.clients.jedis.RedisClient;
  * on a newly selected shard. All clients sharing this cache must use the same ordered server list.
  * With a single server there is exactly one shard and no hashing is performed.
  *
- * <p><b>Thread Safety:</b> This client is thread-safe. Each shard is backed by a {@link RedisClient},
- * which maintains its own internal connection pool and transparently borrows and returns a
- * connection for each command, so the client may be freely shared across threads.
+ * <p><b>Thread Safety &amp; Interruption:</b> This client is thread-safe. Each shard is backed by a
+ * {@link RedisClient}, which maintains its own internal connection pool and transparently borrows and
+ * returns a connection for each command, so the client may be freely shared across threads. If Jedis
+ * consumes the calling thread's interrupt status during a pool wait, this client restores the interrupt
+ * flag before propagating the exception.
  * Instances are intended to be long-lived and application-scoped; optionally call
  * {@link #disconnect()} once during application shutdown rather than around each cache use.
  *
@@ -89,7 +105,7 @@ import redis.clients.jedis.RedisClient;
  * }</pre>
  *
  * @param <T> the type of objects to be cached
- * @see AbstractJedisCacheClient
+ * @see AbstractDistributedCacheClient
  * @see JRedisCluster
  * @see RedisClient
  */
@@ -102,13 +118,14 @@ public class JRedis<T> extends AbstractJedisCacheClient<T> {
 
     /**
      * Creates a new JRedis instance with the default timeout.
-     * The server URL should contain comma-separated host:port pairs for one or more Redis instances.
+     * The server URL should contain comma- or whitespace-separated {@code host:port} pairs for one or
+     * more Redis instances.
      * Data is distributed across all specified Redis instances using client-side sharding for
      * horizontal scaling.
      *
      * <p>Each Redis instance becomes a shard backed by its own connection pool. When storing or
-     * retrieving data, the owning shard is determined by hashing the key (see the class
-     * documentation), ensuring a stable distribution of keys across all servers.
+     * retrieving data, the owning shard is determined by hashing the key with CRC-32 modulo the shard
+     * count, ensuring a stable distribution of keys across all servers.
      *
      * <p><b>Usage Examples:</b>
      * <pre>{@code
@@ -131,7 +148,7 @@ public class JRedis<T> extends AbstractJedisCacheClient<T> {
      * JRedis<User> blank = new JRedis<>("   ");                     // throws IllegalArgumentException
      * }</pre>
      *
-     * @param serverUrl the Redis server URL(s) in format "host1:port1,host2:port2,...". Must not be {@code null}, empty, or blank.
+     * @param serverUrl the Redis server URL(s) as comma- or whitespace-separated {@code host:port} pairs. Must not be {@code null}, empty, or blank.
      * @throws IllegalArgumentException if {@code serverUrl} is {@code null}, empty, blank, or contains no valid server addresses
      * @throws IllegalStateException if the optional Kryo dependency is not on the classpath or cannot be initialized (checked
      *         before any shard client is built)
@@ -146,13 +163,14 @@ public class JRedis<T> extends AbstractJedisCacheClient<T> {
 
     /**
      * Creates a new JRedis instance with a specified timeout.
-     * The server URL should contain comma-separated host:port pairs for one or more Redis instances.
+     * The server URL should contain comma- or whitespace-separated {@code host:port} pairs for one or
+     * more Redis instances.
      * The timeout applies to both connection establishment and socket read operations on every
      * shard. Data is distributed across all specified Redis instances using client-side sharding.
      *
      * <p>The timeout bounds individual connection and socket read waits. It is not an end-to-end
      * deadline: waiting for a pooled connection (unbounded while all of the shard's connections are
-     * in use; see the class documentation) and serialization add time, and socket writes are not
+     * in use) and serialization add time, and socket writes are not
      * bounded by a socket read timeout.
      *
      * <p><b>Usage Examples:</b>
@@ -173,7 +191,7 @@ public class JRedis<T> extends AbstractJedisCacheClient<T> {
      * JRedis<Data> tooBig = new JRedis<>("localhost:6379", Integer.MAX_VALUE + 1L);   // throws IllegalArgumentException
      * }</pre>
      *
-     * @param serverUrl the Redis server URL(s) in format "host1:port1,host2:port2,...". Must not be {@code null}, empty, or blank.
+     * @param serverUrl the Redis server URL(s) as comma- or whitespace-separated {@code host:port} pairs. Must not be {@code null}, empty, or blank.
      * @param timeout the connection and socket timeout in milliseconds. Must be positive and must not exceed {@link Integer#MAX_VALUE} (since the underlying Jedis API accepts an {@code int} timeout).
      * @throws IllegalArgumentException if {@code serverUrl} is {@code null}, empty, blank, or contains no valid server addresses,
      *         or if {@code timeout} is not positive or exceeds {@link Integer#MAX_VALUE}
@@ -187,8 +205,8 @@ public class JRedis<T> extends AbstractJedisCacheClient<T> {
     public JRedis(final String serverUrl, final long timeout) throws IllegalArgumentException, RuntimeException {
         super(serverUrl);
 
-        final List<InetSocketAddress> addressList = resolveServerAddresses(serverUrl);
         final JedisClientConfig clientConfig = buildClientConfig(timeout);
+        final List<InetSocketAddress> addressList = resolveServerAddresses(serverUrl);
 
         final List<RedisClient> shardClients = new ArrayList<>(addressList.size());
 
@@ -205,6 +223,10 @@ public class JRedis<T> extends AbstractJedisCacheClient<T> {
                         .build());
             }
         } catch (final RuntimeException | Error e) {
+            if (e instanceof final RuntimeException re) {
+                restoreInterruptIfConsumed(re);
+            }
+
             // If a later shard's construction fails, close the already-built ones: each owns a
             // connection pool with a scheduled evictor task that would otherwise survive until JVM
             // exit with no reference left to close it.
@@ -241,18 +263,84 @@ public class JRedis<T> extends AbstractJedisCacheClient<T> {
      */
     @Override
     protected RedisClient clientFor(final byte[] keyBytes) throws IllegalArgumentException {
+        return clients.get(shardIndexFor(keyBytes));
+    }
+
+    private int shardIndexFor(final byte[] keyBytes) {
         N.checkArgNotNull(keyBytes, cs.keyBytes);
 
         final int shardCount = clients.size();
 
         if (shardCount == 1) {
-            return clients.get(0);
+            return 0;
         }
 
         final CRC32 crc = new CRC32();
         crc.update(keyBytes);
 
-        return clients.get(Math.floorMod(crc.getValue(), shardCount));
+        return Math.floorMod(crc.getValue(), shardCount);
+    }
+
+    @Override
+    protected Map<String, T> fetchBulk(final Map<String, byte[]> keyBytesByKey) throws RuntimeException {
+        final int keyCount = keyBytesByKey.size();
+        if (keyCount == 0) {
+            return new HashMap<>();
+        }
+
+        // Unlike Redis Cluster (where multi-key MGET requires hash-tag co-location and Jedis's
+        // MultiClusterPipeline does not preserve per-key response positions across slots), every
+        // standalone shard supports native multi-key MGET in exact positional order.
+        //
+        // Group distinct keys by owning client so at most one MGET round-trip is issued per shard.
+        // Bug fix: route through clientFor(byte[]), exactly like single-key reads and writes. Grouping
+        // by the private shard index bypassed a subclass's routing override, so a value written to
+        // one backend was bulk-read from another.
+        // The grouping runs inside runCommand, like the single-key paths' clientFor calls, so a routing
+        // override that fails with a Jedis exception carrying a consumed interrupt gets the caller's
+        // interrupt flag restored.
+        final Map<UnifiedJedis, List<Map.Entry<String, byte[]>>> byClient = runCommand(() -> groupByClient(keyBytesByKey));
+
+        final Map<String, T> result = HashMap.newHashMap(keyCount);
+        for (final Map.Entry<UnifiedJedis, List<Map.Entry<String, byte[]>>> group : byClient.entrySet()) {
+            fetchShardBulk(group.getKey(), group.getValue(), result);
+        }
+
+        return result;
+    }
+
+    private Map<UnifiedJedis, List<Map.Entry<String, byte[]>>> groupByClient(final Map<String, byte[]> keyBytesByKey) {
+        final Map<UnifiedJedis, List<Map.Entry<String, byte[]>>> byClient = new IdentityHashMap<>();
+
+        for (final Map.Entry<String, byte[]> entry : keyBytesByKey.entrySet()) {
+            byClient.computeIfAbsent(clientFor(entry.getValue()), _ -> new ArrayList<>()).add(entry);
+        }
+
+        return byClient;
+    }
+
+    /**
+     * Reads one shard's keys with a single {@code MGET}. Bug fix: {@code MGET} is used even for a single
+     * key. A one-key {@code GET} fails with {@code WRONGTYPE} for a key holding a non-string value
+     * (written by another application), while {@code MGET} reports it as a miss, so the outcome for
+     * such a key depended on how many other requested keys shared its shard.
+     */
+    private void fetchShardBulk(final UnifiedJedis shardClient, final List<Map.Entry<String, byte[]>> shardEntries, final Map<String, T> result) {
+        final byte[][] rawKeys = new byte[shardEntries.size()][];
+        for (int i = 0; i < rawKeys.length; i++) {
+            rawKeys[i] = shardEntries.get(i).getValue();
+        }
+
+        final List<byte[]> rawValues = runCommand(() -> shardClient.mget(rawKeys));
+        if (rawValues != null) {
+            final int replyCount = Math.min(rawKeys.length, rawValues.size());
+            for (int i = 0; i < replyCount; i++) {
+                final T decoded = decode(rawValues.get(i));
+                if (decoded != null) {
+                    result.put(shardEntries.get(i).getKey(), decoded);
+                }
+            }
+        }
     }
 
     /**

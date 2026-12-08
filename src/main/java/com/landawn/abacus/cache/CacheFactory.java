@@ -24,7 +24,6 @@ import com.landawn.abacus.exception.UncheckedIOException;
 import com.landawn.abacus.pool.KeyedObjectPool;
 import com.landawn.abacus.pool.PoolableAdapter;
 import com.landawn.abacus.util.N;
-import com.landawn.abacus.util.Numbers;
 import com.landawn.abacus.util.Strings;
 import com.landawn.abacus.util.TypeAttrParser;
 
@@ -70,6 +69,7 @@ import com.landawn.abacus.util.TypeAttrParser;
  *
  * @see LocalCache
  * @see OffHeapCache
+ * @see ForeignMemoryOffHeapCache
  * @see CaffeineCache
  * @see Ehcache
  * @see DistributedCache
@@ -223,6 +223,12 @@ public final class CacheFactory {
      * {@code sun.misc.Unsafe}; for the {@code java.lang.foreign} (Foreign Function &amp; Memory) backend,
      * use {@link ForeignMemoryOffHeapCache#builder()} directly.
      *
+     * <p><b>Usage Examples:</b>
+     * <pre>{@code
+     * OffHeapCache<String, byte[]> cache = CacheFactory.createOffHeapCache(64);
+     * cache.put("blob:1", new byte[1024]);
+     * }</pre>
+     *
      * @param <K> the type of keys maintained by the cache
      * @param <V> the type of cached values
      * @param capacityInMB the total off-heap memory to allocate, in megabytes (must be positive)
@@ -246,6 +252,12 @@ public final class CacheFactory {
      * using the framework default TTL ({@link Cache#DEFAULT_LIVE_TIME}) and idle time
      * ({@link Cache#DEFAULT_MAX_IDLE_TIME}).
      *
+     * <p><b>Usage Examples:</b>
+     * <pre>{@code
+     * OffHeapCache<String, byte[]> cache = CacheFactory.createOffHeapCache(64, 60_000L);
+     * cache.put("blob:1", new byte[1024]);
+     * }</pre>
+     *
      * @param <K> the type of keys maintained by the cache
      * @param <V> the type of cached values
      * @param capacityInMB the total off-heap memory to allocate, in megabytes (must be positive)
@@ -268,6 +280,12 @@ public final class CacheFactory {
     /**
      * Creates a new {@link OffHeapCache} with fully customized off-heap capacity, eviction delay,
      * and default expiration behavior.
+     *
+     * <p><b>Usage Examples:</b>
+     * <pre>{@code
+     * OffHeapCache<String, byte[]> cache = CacheFactory.createOffHeapCache(64, 60_000L, 3_600_000L, 1_800_000L);
+     * cache.put("blob:1", new byte[1024]);
+     * }</pre>
      *
      * @param <K> the type of keys maintained by the cache
      * @param <V> the type of cached values
@@ -295,6 +313,16 @@ public final class CacheFactory {
      * Configure size limits, expiration, and {@code recordStats()} on the Caffeine instance before
      * passing it in.
      *
+     * <p><b>&#9888;&#65039; Shared-instance impact:</b> Closing the returned {@link CaffeineCache}
+     * invalidates every entry in {@code caffeineCache}.
+     *
+     * <p><b>Usage Examples:</b>
+     * <pre>{@code
+     * com.github.benmanes.caffeine.cache.Cache<String, User> delegate =
+     *         com.github.benmanes.caffeine.cache.Caffeine.newBuilder().maximumSize(1000).recordStats().build();
+     * CaffeineCache<String, User> cache = CacheFactory.createCaffeineCache(delegate);
+     * }</pre>
+     *
      * @param <K> the type of keys maintained by the cache
      * @param <V> the type of cached values
      * @param caffeineCache the underlying Caffeine cache instance to wrap (must not be null)
@@ -311,6 +339,12 @@ public final class CacheFactory {
      * Configure tiers, expiration, and loaders/writers on the Ehcache instance (and its
      * {@code CacheManager}) before passing it in.
      *
+     * <p><b>Usage Examples:</b>
+     * <pre>{@code
+     * org.ehcache.Cache<String, User> delegate = cacheManager.getCache("users", String.class, User.class);
+     * Ehcache<String, User> cache = CacheFactory.createEhcache(delegate);
+     * }</pre>
+     *
      * @param <K> the type of keys maintained by the cache
      * @param <V> the type of cached values
      * @param ehcache the underlying Ehcache 3.x cache instance to wrap (must not be null)
@@ -326,6 +360,9 @@ public final class CacheFactory {
      * The wrapper provides a Cache interface implementation around the distributed cache client,
      * adding Base64 key encoding (with optional verbatim key prefixing via overloaded factory methods)
      * and a circuit breaker pattern on read operations for resilience against cascading failures.
+     *
+     * <p><b>&#9888;&#65039; Ownership transfer:</b> The returned {@link DistributedCache} takes ownership
+     * of {@code client}; calling {@link Cache#close()} disconnects it.
      *
      * <p>This is the simplest way to create a distributed cache, using default settings:
      * <ul>
@@ -493,7 +530,7 @@ public final class CacheFactory {
      *     second address be parsed as the key-prefix parameter)</li>
      * <li>{@code Redis(serverUrl,keyPrefix)} - With key prefix for namespace isolation and default timeout</li>
      * <li>{@code Redis(serverUrl,keyPrefix,timeout)} - With key prefix and custom timeout in milliseconds</li>
-     * <li>{@code RedisCluster(serverUrl)} - Creates JRedisCluster client (client-side routing to Redis Cluster hash slots) with default timeout (1000ms); serverUrl is a comma-separated list of cluster seed nodes</li>
+     * <li>{@code RedisCluster(serverUrl)} - Creates JRedisCluster client (client-side routing to Redis Cluster hash slots) with default timeout (1000ms); serverUrl is a comma- or space-separated list of cluster seed nodes</li>
      * <li>{@code RedisCluster(serverUrl,keyPrefix)} - With key prefix for namespace isolation and default timeout</li>
      * <li>{@code RedisCluster(serverUrl,keyPrefix,timeout)} - With key prefix and custom timeout in milliseconds</li>
      * <li>{@code com.example.CustomCache(params...)} - Custom implementation with fully qualified class name
@@ -546,25 +583,26 @@ public final class CacheFactory {
      *     "com.mycompany.CustomCache(param1,param2)"
      * );                                            // returns an instance of the named Cache class
      * // Edge cases (all throw IllegalArgumentException):
-     * CacheFactory.createCache(null);                                 // "Provider specification cannot be null or empty"
-     * CacheFactory.createCache("");                                   // "Provider specification cannot be null or empty"
-     * CacheFactory.createCache("Memcached()");                        // "missing parameters" (the parser yields an empty parameter list)
-     * CacheFactory.createCache("Memcached(localhost,p:,0)");          // non-positive timeout rejected
-     * CacheFactory.createCache("Memcached(localhost,p:,abc)");        // "Invalid timeout parameter: abc"
-     * CacheFactory.createCache("Memcached(localhost,p:,0x1F4)");      // "Invalid timeout parameter" (decimal digits only)
-     * CacheFactory.createCache("RedisCluster(h1:7000,h2:7000,3000)"); // "Ambiguous RedisCluster parameters" (endpoint-shaped token before the timeout)
-     * CacheFactory.createCache("Memcached(a,b,1000,extra)");          // "Unsupported parameters" (more than 3)
-     * CacheFactory.createCache("Memcached(localhost,app:");           // unbalanced parenthesis -> "Malformed type attribute: missing closing ')'"
-     * CacheFactory.createCache("com.example.NoSuchCache(host)");      // "Cannot find class: com.example.NoSuchCache"
-     * CacheFactory.createCache("java.lang.String(host)");             // "Custom cache class must implement Cache"
+     * CacheFactory.createCache(null);                                       // "Provider specification cannot be null, empty, or blank"
+     * CacheFactory.createCache("");                                         // "Provider specification cannot be null, empty, or blank"
+     * CacheFactory.createCache("Memcached()");                              // "missing parameters" (the parser yields an empty parameter list)
+     * CacheFactory.createCache("Memcached(localhost:11211,p:,0)");          // non-positive timeout rejected
+     * CacheFactory.createCache("Memcached(localhost:11211,p:,abc)");        // "Invalid timeout parameter: abc"
+     * CacheFactory.createCache("Memcached(localhost:11211,p:,0x1F4)");      // "Invalid timeout parameter" (decimal digits only)
+     * CacheFactory.createCache("RedisCluster(h1:7000,h2:7000,3000)");       // "Ambiguous RedisCluster parameters" (endpoint-shaped token before the timeout)
+     * CacheFactory.createCache("Memcached(a:11211,b,1000,extra)");          // "Unsupported parameters" (more than 3)
+     * CacheFactory.createCache("Memcached(localhost:11211,app:");           // unbalanced parenthesis -> "Malformed type attribute: missing closing ')'"
+     * CacheFactory.createCache("com.example.NoSuchCache(host)");            // "Cannot find class: com.example.NoSuchCache"
+     * CacheFactory.createCache("java.lang.String(host)");                   // "Custom cache class must implement Cache"
      * }</pre>
      *
      * @param <K> the type of keys maintained by the cache
      * @param <V> the type of cached values
-     * @param provider the cache provider specification string in format "ClassName(param1,param2,...)" (must not be null or empty)
+     * @param provider the cache provider specification string in format "ClassName(param1,param2,...)" (must not be null, empty, or blank)
      * @return a new Cache instance configured according to the specification
-     * @throws IllegalArgumentException if the provider string is null or empty, cannot be parsed, or has an
-     *         empty class name; for the built-in providers (Memcached/Redis/RedisCluster), also if it has no
+     * @throws IllegalArgumentException if the provider string is null, empty, or blank, cannot be parsed, or has an
+     *         empty class name; for the built-in providers (Memcached/Redis/RedisCluster), also if generic type
+     *         parameters are specified, if it has no
      *         parameters, has an empty or blank server URL, specifies an unsupported or (for RedisCluster) ambiguous
      *         parameter layout or an additional RedisCluster seed node that is not a {@code host:port} endpoint,
      *         specifies a timeout that is not an optional sign followed by decimal digits, does not fit in a
@@ -578,7 +616,8 @@ public final class CacheFactory {
      *         as the cause or as a suppressed exception; any other {@link LinkageError} while loading, such as
      *         {@link UnsupportedClassVersionError} or {@link ClassFormatError}, means the class exists but
      *         cannot be used and propagates unchanged), does
-     *         not implement {@link Cache}, is an interface or abstract class, or declares no constructor matching
+     *         not implement {@link Cache}, is an interface, abstract class, enum, or non-static inner/local/anonymous
+     *         class, or declares no constructor matching
      *         the specified parameters. A
      *         candidate class is loaded without running its static initializer until after this type check. A
      *         custom cache class with a no-arg constructor may be specified without parameters, e.g.
@@ -600,8 +639,8 @@ public final class CacheFactory {
      * @see #createLocalCache(int, long)
      */
     public static <K, V> Cache<K, V> createCache(final String provider) throws IllegalArgumentException, UncheckedIOException, RuntimeException {
-        if (Strings.isEmpty(provider)) {
-            throw new IllegalArgumentException("Provider specification cannot be null or empty");
+        if (Strings.isBlank(provider)) {
+            throw new IllegalArgumentException("Provider specification cannot be null, empty, or blank");
         }
 
         final TypeAttrParser attrResult;
@@ -633,6 +672,10 @@ public final class CacheFactory {
                 || DistributedCacheClient.REDIS.equalsIgnoreCase(className) || DistributedCacheClient.REDIS_CLUSTER.equalsIgnoreCase(className);
 
         if (isBuiltInProvider) {
+            if (N.notEmpty(attrResult.getTypeParameters())) {
+                throw new IllegalArgumentException("Built-in provider does not accept type parameters: " + provider);
+            }
+
             // These validations apply only to the built-in providers; a custom Cache class may
             // legitimately take no parameters at all (or a first parameter that is not a URL).
             if (N.isEmpty(parameters)) {
@@ -664,11 +707,12 @@ public final class CacheFactory {
                 throw new IllegalArgumentException("Custom cache class must implement Cache: " + className);
             }
 
-            // An interface or abstract class is a configuration error like a non-Cache type. Without
-            // this check, a matching constructor on an abstract class would be found and invoked,
-            // surfacing as a RuntimeException wrapping InstantiationException instead of an IAE.
-            if (Modifier.isAbstract(cls.getModifiers())) {
-                throw new IllegalArgumentException("Custom cache class must be a concrete class: " + className);
+            // Reject interfaces, abstract classes, enums, and non-static inner/local/anonymous classes
+            // before TypeAttrParser.newInstance: otherwise an enum or inner class fails with a misleading
+            // constructor error or triggers enclosing-class instantiation/static initialization first.
+            if (Modifier.isAbstract(cls.getModifiers()) || cls.isEnum() || cls.isLocalClass() || cls.isAnonymousClass()
+                    || (cls.isMemberClass() && !Modifier.isStatic(cls.getModifiers()))) {
+                throw new IllegalArgumentException("Custom cache class must be a concrete class (top-level or static nested, non-enum): " + className);
             }
 
             @SuppressWarnings("unchecked")
@@ -805,14 +849,16 @@ public final class CacheFactory {
         try {
             return new DistributedCache<>(client, keyPrefix);
         } catch (final RuntimeException | Error e) {
-            try {
-                client.disconnect();
-            } catch (final RuntimeException | Error disconnectFailure) {
-                // Throwable.addSuppressed rejects self-suppression. A VM under severe resource
-                // pressure may reuse an Error instance, so cleanup must never replace the
-                // construction failure with IllegalArgumentException.
-                if (disconnectFailure != e) {
-                    e.addSuppressed(disconnectFailure);
+            if (client != null) {
+                try {
+                    client.disconnect();
+                } catch (final RuntimeException | Error disconnectFailure) {
+                    // Throwable.addSuppressed rejects self-suppression. A VM under severe resource
+                    // pressure may reuse an Error instance, so cleanup must never replace the
+                    // construction failure with IllegalArgumentException.
+                    if (disconnectFailure != e) {
+                        e.addSuppressed(disconnectFailure);
+                    }
                 }
             }
 
@@ -1119,7 +1165,7 @@ public final class CacheFactory {
                 for (int i = zoneIndex + 1; i < literal.length(); i++) {
                     final char ch = literal.charAt(i);
 
-                    if (ch <= ' ' || ch >= 127 || ch == ',' || ch == '[' || ch == ']') {
+                    if (ch <= ' ' || ch >= 127 || ch == ',' || ch == '[' || ch == ']' || ch == ':' || ch == '%') {
                         return false;
                     }
                 }
@@ -1134,24 +1180,43 @@ public final class CacheFactory {
             return false;
         }
 
-        for (int i = 0; i < host.length(); i++) {
-            final char ch = host.charAt(i);
+        // Reject punctuation-only or malformed host tokens (e.g. "---", "___", ".host", "a..b", and,
+        // per DNS label, "a.-bad" or "bad-.a") so key prefixes like "---:1" are not misclassified as
+        // cluster seed nodes. Each dot-separated label must be non-empty and must not start or end
+        // with '-'; a single trailing dot (a fully qualified name) is accepted.
+        boolean hasAlphaNumeric = false;
+        int labelStart = 0;
 
-            if (!((ch >= 'a' && ch <= 'z') || (ch >= 'A' && ch <= 'Z') || (ch >= '0' && ch <= '9') || ch == '.' || ch == '-' || ch == '_')) {
+        for (int i = 0; i <= host.length(); i++) {
+            final char ch = i < host.length() ? host.charAt(i) : '.';
+
+            if (ch == '.') {
+                if (i == labelStart) {
+                    // An empty label: leading dot or "..". Only the end-of-host sentinel after a
+                    // trailing dot may close an empty label.
+                    if (i < host.length() || i == 0) {
+                        return false;
+                    }
+                } else if (host.charAt(labelStart) == '-' || host.charAt(i - 1) == '-') {
+                    return false;
+                }
+
+                labelStart = i + 1;
+            } else if ((ch >= 'a' && ch <= 'z') || (ch >= 'A' && ch <= 'Z') || (ch >= '0' && ch <= '9')) {
+                hasAlphaNumeric = true;
+            } else if (ch != '-' && ch != '_') {
                 return false;
             }
         }
 
-        return true;
+        return hasAlphaNumeric;
     }
 
     private static boolean looksLikeTimeoutParameter(final String parameter) {
-        if (Strings.isEmpty(parameter)) {
-            return false;
-        }
+        return !Strings.isEmpty(parameter) && isSignedDecimalDigits(parameter.trim());
+    }
 
-        final String value = parameter.trim();
-
+    private static boolean isSignedDecimalDigits(final String value) {
         if (value.isEmpty()) {
             return false;
         }
@@ -1202,20 +1267,17 @@ public final class CacheFactory {
         // Numbers.toLong alone would also accept hexadecimal forms and a trailing 'L'
         // ("0x1F4", "5000L"), which the predicate deliberately does not treat as timeouts; letting
         // those through here would make a token's meaning depend on which code path examined it.
-        if (!looksLikeTimeoutParameter(timeoutValue)) {
+        final String trimmed = timeoutValue == null ? "" : timeoutValue.trim();
+
+        if (!isSignedDecimalDigits(trimmed)) {
             throw new IllegalArgumentException("Invalid timeout parameter: " + timeoutValue + " (expected an optional sign followed by decimal digits)");
         }
 
         final long timeout;
 
         try {
-            // looksLikeTimeoutParameter judged the trimmed token, so parse that same token: a quoted
-            // DSL argument keeps its surrounding whitespace (e.g. " 5000"), which Numbers.toLong
-            // would otherwise reject after the predicate had already classified it as a timeout.
-            timeout = Numbers.toLong(timeoutValue.trim());
-        } catch (final NumberFormatException | ArithmeticException e) {
-            // Numbers.toLong throws ArithmeticException for all-digit tokens that overflow long;
-            // it is surfaced as the documented IllegalArgumentException.
+            timeout = Long.parseLong(trimmed);
+        } catch (final NumberFormatException e) {
             throw new IllegalArgumentException("Invalid timeout parameter: " + timeoutValue, e);
         }
 

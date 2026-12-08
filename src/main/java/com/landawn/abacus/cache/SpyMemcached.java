@@ -19,15 +19,19 @@ import java.net.InetSocketAddress;
 import java.nio.charset.StandardCharsets;
 import java.util.ArrayList;
 import java.util.Collection;
+import java.util.LinkedHashSet;
 import java.util.List;
 import java.util.Map;
+import java.util.Set;
 import java.util.concurrent.CancellationException;
 import java.util.concurrent.ExecutionException;
 import java.util.concurrent.Future;
 import java.util.concurrent.RejectedExecutionException;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.TimeoutException;
+import java.util.concurrent.atomic.AtomicReference;
 
+import com.landawn.abacus.annotation.MayReturnNull;
 import com.landawn.abacus.exception.UncheckedIOException;
 import com.landawn.abacus.logging.Logger;
 import com.landawn.abacus.logging.LoggerFactory;
@@ -42,6 +46,7 @@ import net.spy.memcached.ConnectionFactory;
 import net.spy.memcached.DefaultConnectionFactory;
 import net.spy.memcached.MemcachedClient;
 import net.spy.memcached.MemcachedClientIF;
+import net.spy.memcached.MemcachedConnection;
 import net.spy.memcached.transcoders.SerializingTranscoder;
 import net.spy.memcached.transcoders.Transcoder;
 
@@ -120,8 +125,7 @@ interface LegacySpyMemcachedAsyncApi<T> {
      *         if {@code value} is {@code null} while the stock SerializingTranscoder is active;
      *         if {@code liveTime} exceeds the supported relative or absolute expiration range; or if
      *         the encoded value exceeds the active transcoder's maximum item size
-     * @throws RuntimeException if {@code value} cannot be serialized (for example, it is not serializable by
-     *         the active transcoder or its encoded form exceeds the maximum item size)
+     * @throws RuntimeException if {@code value} cannot be serialized by the active transcoder
      * @throws StackOverflowError if the active Kryo transcoder encounters a cycle made only of
      *         collections, maps, or arrays in {@code value}
      */
@@ -144,8 +148,7 @@ interface LegacySpyMemcachedAsyncApi<T> {
      *         if {@code value} is {@code null} while the stock SerializingTranscoder is active;
      *         if {@code liveTime} exceeds the supported relative or absolute expiration range; or if
      *         the encoded value exceeds the active transcoder's maximum item size
-     * @throws RuntimeException if {@code value} cannot be serialized (for example, it is not serializable by
-     *         the active transcoder or its encoded form exceeds the maximum item size)
+     * @throws RuntimeException if {@code value} cannot be serialized by the active transcoder
      * @throws StackOverflowError if the active Kryo transcoder encounters a cycle made only of
      *         collections, maps, or arrays in {@code value}
      */
@@ -333,6 +336,10 @@ public class SpyMemcached<T> extends AbstractDistributedCacheClient<T> implement
         }
     };
 
+    private static final class DefaultKryoTranscoderHolder {
+        static final KryoTranscoder<Object> INSTANCE = new KryoTranscoder<>();
+    }
+
     private final MemcachedClient mc;
 
     /**
@@ -409,6 +416,7 @@ public class SpyMemcached<T> extends AbstractDistributedCacheClient<T> implement
      */
     public SpyMemcached(final String serverUrl, final long timeout) throws IllegalArgumentException, UncheckedIOException {
         super(serverUrl);
+        N.checkArgPositive(timeout, cs.timeout);
 
         // The getAddressList call is the load-bearing part: it fails fast with a descriptive
         // IllegalArgumentException on any malformed serverUrl before any client resources exist.
@@ -424,15 +432,13 @@ public class SpyMemcached<T> extends AbstractDistributedCacheClient<T> implement
 
         checkResolved(serverUrl, serverAddresses);
 
-        N.checkArgPositive(timeout, cs.timeout);
-
         // Clamp to the spymemcached-safe maximum: see MAX_SAFE_OPERATION_TIMEOUT_MILLIS.
         final long effectiveTimeout = Math.min(timeout, MAX_SAFE_OPERATION_TIMEOUT_MILLIS);
         operationTimeoutMillis = effectiveTimeout;
 
         MemcachedClient tempMc = null;
         try {
-            final Transcoder<Object> transcoder = ParserFactory.isKryoParserAvailable() ? new KryoTranscoder<>() : null;
+            final Transcoder<Object> transcoder = ParserFactory.isKryoParserAvailable() ? DefaultKryoTranscoderHolder.INSTANCE : null;
             final ConnectionFactory connFactory = new SpyConnectionFactory(effectiveTimeout, transcoder);
 
             tempMc = createSpyMemcachedClient(serverUrl, serverAddresses, connFactory);
@@ -447,7 +453,13 @@ public class SpyMemcached<T> extends AbstractDistributedCacheClient<T> implement
             }
 
             if (tempMc != null) {
-                tempMc.shutdown();
+                try {
+                    tempMc.shutdown();
+                } catch (final Throwable shutdownFailure) {
+                    if (shutdownFailure != e) {
+                        e.addSuppressed(shutdownFailure);
+                    }
+                }
             }
             throw ExceptionUtil.toRuntimeException(e);
         }
@@ -494,6 +506,7 @@ public class SpyMemcached<T> extends AbstractDistributedCacheClient<T> implement
      *         or is interrupted, or a returned value cannot be decoded
      */
     @SuppressWarnings("unchecked")
+    @MayReturnNull
     @Override
     public T get(final String key) throws IllegalStateException, IllegalArgumentException, RuntimeException {
         assertNotShutdown();
@@ -785,13 +798,13 @@ public class SpyMemcached<T> extends AbstractDistributedCacheClient<T> implement
      *
      * <p><b>Usage Examples:</b>
      * <pre>{@code
-     * // Simple async bulk get with collection (requires: import java.util.Set;)
-     * Set<String> keys = new HashSet<>(Arrays.asList("user:1", "user:2"));
+     * // Simple async bulk get with collection
+     * Set<String> keys = Set.of("user:1", "user:2");
      * ContinuableFuture<Map<String, User>> userFuture = cache.asyncGetBulk(keys); // dispatched; never null
      * Map<String, User> users = userFuture.get();                                 // bounded by the configured operation timeout
      *
-     * // Async bulk get from dynamically generated keys (requires: import java.util.concurrent.TimeoutException;)
-     * List<String> userKeys = generateUserKeys();
+     * // Async bulk get with an explicit caller timeout
+     * List<String> userKeys = List.of("user:3", "user:4");
      * ContinuableFuture<Map<String, User>> generatedFuture = cache.asyncGetBulk(userKeys); // dispatches the bulk get
      * Map<String, User> generatedUsers = generatedFuture.get(3000, TimeUnit.MILLISECONDS);  // waits up to 3s
      *
@@ -839,20 +852,39 @@ public class SpyMemcached<T> extends AbstractDistributedCacheClient<T> implement
     private static String[] snapshotBulkKeys(final String... keys) throws IllegalArgumentException {
         N.checkArgNotNull(keys, cs.keys);
 
+        if (keys.length == 0) {
+            return N.EMPTY_STRING_ARRAY;
+        }
+
         final String[] keySnapshot = keys.clone();
+        if (keySnapshot.length == 1) {
+            final String key = keySnapshot[0];
+            if (key == null) {
+                throw new IllegalArgumentException("'keys' cannot contain a null element at index: 0");
+            }
+            checkKey(key);
+            return keySnapshot;
+        }
+
+        final Set<String> seen = LinkedHashSet.newLinkedHashSet(keySnapshot.length);
+        boolean hasDuplicates = false;
         for (int i = 0; i < keySnapshot.length; i++) {
             final String key = keySnapshot[i];
             if (key == null) {
                 throw new IllegalArgumentException("'keys' cannot contain a null element at index: " + i);
             }
-            checkKey(key);
+            if (seen.add(key)) {
+                checkKey(key);
+            } else {
+                hasDuplicates = true;
+            }
         }
-        return keySnapshot;
+        return hasDuplicates ? seen.toArray(N.EMPTY_STRING_ARRAY) : keySnapshot;
     }
 
     /**
-     * Copies the collection, then validates the stable copy. The copy insulates the asynchronous
-     * request from later caller mutations, and validating the copy (rather than the live
+     * Copies the collection, then validates and deduplicates the stable copy. The copy insulates the
+     * asynchronous request from later caller mutations, and validating the copy (rather than the live
      * collection) means the validated view is exactly the dispatched view even for
      * custom/concurrent collections.
      *
@@ -866,14 +898,33 @@ public class SpyMemcached<T> extends AbstractDistributedCacheClient<T> implement
         N.checkArgNotNull(keys, cs.keys);
 
         final List<String> keySnapshot = new ArrayList<>(keys);
-        for (int i = 0, size = keySnapshot.size(); i < size; i++) {
+        final int size = keySnapshot.size();
+        if (size == 0) {
+            return keySnapshot;
+        }
+        if (size == 1) {
+            final String key = keySnapshot.get(0);
+            if (key == null) {
+                throw new IllegalArgumentException("'keys' cannot contain a null element at index: 0");
+            }
+            checkKey(key);
+            return keySnapshot;
+        }
+
+        final Set<String> seen = LinkedHashSet.newLinkedHashSet(size);
+        boolean hasDuplicates = false;
+        for (int i = 0; i < size; i++) {
             final String key = keySnapshot.get(i);
             if (key == null) {
                 throw new IllegalArgumentException("'keys' cannot contain a null element at index: " + i);
             }
-            checkKey(key);
+            if (seen.add(key)) {
+                checkKey(key);
+            } else {
+                hasDuplicates = true;
+            }
         }
-        return keySnapshot;
+        return hasDuplicates ? new ArrayList<>(seen) : keySnapshot;
     }
 
     /**
@@ -1035,8 +1086,7 @@ public class SpyMemcached<T> extends AbstractDistributedCacheClient<T> implement
      *         if {@code value} is {@code null} while the stock SerializingTranscoder is active;
      *         if {@code liveTime} exceeds the supported relative or absolute expiration range; or if
      *         the encoded value exceeds the active transcoder's maximum item size
-     * @throws RuntimeException if {@code value} cannot be serialized (for example, it is not serializable by
-     *         the active transcoder or its encoded form exceeds the maximum item size), or if the operation
+     * @throws RuntimeException if {@code value} cannot be serialized by the active transcoder, or if the operation
      *         fails or is cancelled, or the response wait times out or is interrupted
      * @throws StackOverflowError if the active Kryo transcoder encounters a cycle made only of
      *         collections, maps, or arrays in {@code value}
@@ -1108,8 +1158,7 @@ public class SpyMemcached<T> extends AbstractDistributedCacheClient<T> implement
      *         if {@code value} is {@code null} while the stock SerializingTranscoder is active;
      *         if {@code liveTime} exceeds the supported relative or absolute expiration range; or if
      *         the encoded value exceeds the active transcoder's maximum item size
-     * @throws RuntimeException if {@code value} cannot be serialized (for example, it is not serializable by
-     *         the active transcoder or its encoded form exceeds the maximum item size)
+     * @throws RuntimeException if {@code value} cannot be serialized by the active transcoder
      * @throws StackOverflowError if the active Kryo transcoder encounters a cycle made only of
      *         collections, maps, or arrays in {@code value}
      */
@@ -1143,8 +1192,7 @@ public class SpyMemcached<T> extends AbstractDistributedCacheClient<T> implement
      *         if {@code value} is {@code null} while the stock SerializingTranscoder is active;
      *         if {@code liveTime} exceeds the supported relative or absolute expiration range; or if
      *         the encoded value exceeds the active transcoder's maximum item size
-     * @throws RuntimeException if {@code value} cannot be serialized (for example, it is not serializable by
-     *         the active transcoder or its encoded form exceeds the maximum item size)
+     * @throws RuntimeException if {@code value} cannot be serialized by the active transcoder
      * @throws StackOverflowError if the active Kryo transcoder encounters a cycle made only of
      *         collections, maps, or arrays in {@code value}
      * @deprecated use {@link #asyncPut(String, Object, long)}; retained with its original
@@ -1202,8 +1250,7 @@ public class SpyMemcached<T> extends AbstractDistributedCacheClient<T> implement
      *         if {@code value} is {@code null} while the stock SerializingTranscoder is active;
      *         if {@code liveTime} exceeds the supported relative or absolute expiration range; or if
      *         the encoded value exceeds the active transcoder's maximum item size
-     * @throws RuntimeException if {@code value} cannot be serialized (for example, it is not serializable by
-     *         the active transcoder or its encoded form exceeds the maximum item size), or if the operation
+     * @throws RuntimeException if {@code value} cannot be serialized by the active transcoder, or if the operation
      *         fails or is cancelled, or the response wait times out or is interrupted
      * @throws StackOverflowError if the active Kryo transcoder encounters a cycle made only of
      *         collections, maps, or arrays in {@code value}
@@ -1277,8 +1324,7 @@ public class SpyMemcached<T> extends AbstractDistributedCacheClient<T> implement
      *         if {@code value} is {@code null} while the stock SerializingTranscoder is active;
      *         if {@code liveTime} exceeds the supported relative or absolute expiration range; or if
      *         the encoded value exceeds the active transcoder's maximum item size
-     * @throws RuntimeException if {@code value} cannot be serialized (for example, it is not serializable by
-     *         the active transcoder or its encoded form exceeds the maximum item size)
+     * @throws RuntimeException if {@code value} cannot be serialized by the active transcoder
      * @throws StackOverflowError if the active Kryo transcoder encounters a cycle made only of
      *         collections, maps, or arrays in {@code value}
      */
@@ -1349,8 +1395,7 @@ public class SpyMemcached<T> extends AbstractDistributedCacheClient<T> implement
      *         if {@code value} is {@code null} while the stock SerializingTranscoder is active;
      *         if {@code liveTime} exceeds the supported relative or absolute expiration range; or if
      *         the encoded value exceeds the active transcoder's maximum item size
-     * @throws RuntimeException if {@code value} cannot be serialized (for example, it is not serializable by
-     *         the active transcoder or its encoded form exceeds the maximum item size), or if the operation
+     * @throws RuntimeException if {@code value} cannot be serialized by the active transcoder, or if the operation
      *         fails or is cancelled, or the response wait times out or is interrupted
      * @throws StackOverflowError if the active Kryo transcoder encounters a cycle made only of
      *         collections, maps, or arrays in {@code value}
@@ -1423,8 +1468,7 @@ public class SpyMemcached<T> extends AbstractDistributedCacheClient<T> implement
      *         if {@code value} is {@code null} while the stock SerializingTranscoder is active;
      *         if {@code liveTime} exceeds the supported relative or absolute expiration range; or if
      *         the encoded value exceeds the active transcoder's maximum item size
-     * @throws RuntimeException if {@code value} cannot be serialized (for example, it is not serializable by
-     *         the active transcoder or its encoded form exceeds the maximum item size)
+     * @throws RuntimeException if {@code value} cannot be serialized by the active transcoder
      * @throws StackOverflowError if the active Kryo transcoder encounters a cycle made only of
      *         collections, maps, or arrays in {@code value}
      */
@@ -2280,8 +2324,13 @@ public class SpyMemcached<T> extends AbstractDistributedCacheClient<T> implement
      * cancelling the returned future stops the flush only on servers it has not been sent to yet.
      * Calling no-argument {@link Future#get()} is bounded by the configured operation timeout: if that
      * wait expires, the underlying flush operations are cancelled (marking the future cancelled/done)
-     * and spymemcached's {@code RuntimeException} (with a {@link TimeoutException} cause) is rethrown,
-     * whereas a caller-timed {@code get(timeout, unit)} passes straight through without cancelling.
+     * and spymemcached's {@code RuntimeException} (with a {@link TimeoutException} cause) is rethrown;
+     * every later {@code get} on that future then throws a {@link CancellationException} caused by it
+     * (or, if the cancellation did not take effect, an {@link ExecutionException} wrapping it). If
+     * several no-argument calls time out together, only the one that cancels the flush rethrows its
+     * timeout; the others see the recorded outcome. Any {@code get} on a flush already reported
+     * cancelled throws {@code CancellationException} too, both before waiting and when its wait times
+     * out after the cancellation. A caller-timed {@code get(timeout, unit)} never cancels the flush.
      *
      * <p><b>Thread Safety:</b> This method is thread-safe but its effects are visible immediately to all clients
      * once the flush completes.
@@ -2743,6 +2792,7 @@ public class SpyMemcached<T> extends AbstractDistributedCacheClient<T> implement
      * @throws RuntimeException if the {@link Future} execution fails or is cancelled, the calling
      *         thread is interrupted, or the configured operation timeout elapses
      */
+    @MayReturnNull
     protected <R> R resultOf(final Future<R> future) throws IllegalArgumentException, RuntimeException {
         N.checkArgNotNull(future, cs.future);
 
@@ -2784,10 +2834,26 @@ public class SpyMemcached<T> extends AbstractDistributedCacheClient<T> implement
     private static final class SpyConnectionFactory extends DefaultConnectionFactory {
         private final long effectiveTimeout;
         private final Transcoder<Object> transcoder;
+        /**
+         * The connection {@link #createConnection} returned, for cleanup if the {@link MemcachedClient}
+         * constructor fails afterwards. Set only once the {@code MemcachedConnection} constructor has
+         * returned: in spymemcached 2.12.3 that constructor itself opens the selector and channels,
+         * creates the node locator, and starts the I/O thread, so a failure inside it (in practice an
+         * OutOfMemoryError, since this factory's locator is the default one) never exposes the
+         * half-built connection and its selector cannot be closed from here.
+         */
+        private volatile MemcachedConnection createdConnection;
 
         SpyConnectionFactory(final long effectiveTimeout, final Transcoder<Object> transcoder) {
             this.effectiveTimeout = effectiveTimeout;
             this.transcoder = transcoder;
+        }
+
+        @Override
+        public MemcachedConnection createConnection(final List<InetSocketAddress> addrs) throws IOException {
+            final MemcachedConnection connection = super.createConnection(addrs);
+            this.createdConnection = connection;
+            return connection;
         }
 
         @Override
@@ -2804,13 +2870,55 @@ public class SpyMemcached<T> extends AbstractDistributedCacheClient<T> implement
     /**
      * Delegating future for {@link MemcachedClient#flush} operations. SpyMemcached's flush
      * {@code OperationFuture} leaves its {@code op} field {@code null}, so when its no-argument
-     * {@code get()} times out it does not mark or cancel the underlying per-node flush operations
-     * (leaving {@code isDone() == false} and causing repeated {@code get()} calls to block again).
-     * Cancelling on timeout matches bulk-get futures and ensures {@code isDone()}/{@code isCancelled()}
-     * reflect termination rather than leaving the future pending.
+     * {@code get()} times out (or returns {@code false} for an unsent operation) it does not mark or
+     * cancel the underlying per-node flush operations (leaving {@code isDone() == false} and causing
+     * repeated {@code get()} calls to block again). Recording the first outcome and cancelling on
+     * timeout ensures {@code isDone()}/{@code isCancelled()} reflect termination and normalizes
+     * {@code null} results to {@code false}.
+     *
+     * <p>Bug fix: the first outcome (a result, an {@code ExecutionException}, or a
+     * {@code CancellationException}) is kept and reported again by every later {@code get}, as the
+     * {@link Future} contract requires of a completed future. Only a
+     * completion flag used to be kept, so a later {@code get()} waited on the delegate again and could
+     * answer differently, e.g. {@code false} and then {@code true}, while {@code isDone()} was already
+     * {@code true}. An interrupted wait or an elapsed caller timeout is not an outcome.
+     *
+     * <p>Bug fix: spymemcached's {@code OperationFuture.get} reports a cancelled flush as
+     * {@code ExecutionException(CancellationException)}. That wrapper is unwrapped, so {@code get}
+     * throws the {@code CancellationException} the {@link Future} contract prescribes and
+     * {@code isCancelled()} stays {@code true}; recording the wrapper turned an
+     * {@code isCancelled() == true} future into {@code false} after the first {@code get}.
+     *
+     * <p>Bug fixes for concurrent and timed-out callers. A recorded outcome is final and is one of a
+     * {@code Boolean}, an {@code ExecutionException}, or a {@code CancellationException}; it never
+     * depends on the delegate again, so {@code isDone()}, {@code isCancelled()}, {@code get} and
+     * {@code Future.state()} always agree. Cancelling the delegate and recording the outcome that
+     * cancellation determines happen together under {@link #cancelLock}:
+     * <ul>
+     * <li>When the no-argument {@code get()} times out, the flush is cancelled once (two callers
+     * timing out together used to cancel each node twice, running spymemcached's completion callbacks
+     * twice) and only then is the outcome recorded: a {@code CancellationException} caused by the
+     * timeout, or, if the cancellation did not take effect, an {@code ExecutionException} wrapping it
+     * (so {@code state()} reports {@code FAILED} instead of rethrowing a bare timeout). The call that
+     * cancelled throws its timeout, as documented on {@code asyncFlushAll}; other callers get the
+     * recorded outcome.</li>
+     * <li>A caller that finds the delegate cancelled records a {@code CancellationException}, before
+     * waiting and when a wait of either {@code get} times out (the waiter is not woken early:
+     * spymemcached's latch still waits for the other nodes). It takes the lock, so during a timeout's
+     * node-by-node cancellation it waits for that outcome instead of recording a cancellation without
+     * the timeout as its cause.</li>
+     * </ul>
      */
     private static final class FlushFuture implements Future<Boolean> {
         private final Future<Boolean> delegate;
+        /** The final outcome, set once: a {@code Boolean}, an {@code ExecutionException}, or a {@code CancellationException}. */
+        private final AtomicReference<Object> outcome = new AtomicReference<>();
+        /**
+         * Serializes every cancellation of the delegate with recording the outcome it determines. The
+         * delegate never calls back into this future (no listener is registered on it), so holding the
+         * lock across its {@code cancel} cannot deadlock.
+         */
+        private final Object cancelLock = new Object();
 
         FlushFuture(final Future<Boolean> delegate) {
             this.delegate = delegate;
@@ -2818,35 +2926,144 @@ public class SpyMemcached<T> extends AbstractDistributedCacheClient<T> implement
 
         @Override
         public boolean cancel(final boolean mayInterruptIfRunning) throws RejectedExecutionException {
-            return delegate.cancel(mayInterruptIfRunning);
-        }
-
-        @Override
-        public boolean isCancelled() {
-            return delegate.isCancelled();
-        }
-
-        @Override
-        public boolean isDone() {
-            return delegate.isDone();
-        }
-
-        @Override
-        public Boolean get() throws InterruptedException, ExecutionException, CancellationException {
-            try {
-                return delegate.get();
-            } catch (final RuntimeException e) {
-                if (e.getCause() instanceof TimeoutException) {
-                    cancelAfterFailure(delegate, e);
+            synchronized (cancelLock) {
+                if (outcome.get() != null) {
+                    return false; // Already completed: a completed future cannot be cancelled.
                 }
 
-                throw e;
+                final boolean cancelled = delegate.cancel(mayInterruptIfRunning);
+                if (cancelled) {
+                    record(new CancellationException("Memcached flush was cancelled"));
+                }
+                return cancelled && outcome.get() instanceof CancellationException;
             }
         }
 
         @Override
+        public boolean isCancelled() {
+            final Object current = outcome.get();
+
+            // A recorded outcome is final. Until one is recorded the delegate decides, and its answer
+            // cannot turn back to false: spymemcached's flush future ORs its per-node operations'
+            // cancelled flags, which are never reset.
+            return current == null ? delegate.isCancelled() : current instanceof CancellationException;
+        }
+
+        @Override
+        public boolean isDone() {
+            return outcome.get() != null || delegate.isDone();
+        }
+
+        @Override
+        public Boolean get() throws InterruptedException, ExecutionException, CancellationException {
+            if (isRecordedOrCancelled()) {
+                return report();
+            }
+
+            try {
+                // SpyMemcached's flush OperationFuture leaves op == null, so delegate.isDone() can
+                // stay false even after delegate.get() returns (e.g. false on an unsent timeout);
+                // record the outcome explicitly and normalize null to false to prevent unboxing NPEs.
+                record(Boolean.TRUE.equals(delegate.get()));
+            } catch (final ExecutionException | CancellationException e) {
+                record(unwrapCancellation(e));
+            } catch (final RuntimeException e) {
+                if (!(e.getCause() instanceof TimeoutException)) {
+                    throw e;
+                }
+
+                if (cancelAfterTimeout(e)) {
+                    throw e; // The call that cancelled the flush sees its timeout, as documented.
+                }
+            }
+
+            return report();
+        }
+
+        @Override
         public Boolean get(final long timeout, final TimeUnit unit) throws InterruptedException, ExecutionException, CancellationException, TimeoutException {
-            return delegate.get(timeout, unit);
+            if (isRecordedOrCancelled()) {
+                return report();
+            }
+
+            try {
+                record(Boolean.TRUE.equals(delegate.get(timeout, unit)));
+            } catch (final ExecutionException | CancellationException e) {
+                record(unwrapCancellation(e));
+            } catch (final TimeoutException e) {
+                // A caller-timed wait is not an outcome, unless the flush was cancelled meanwhile.
+                if (!isRecordedOrCancelled()) {
+                    throw e;
+                }
+            }
+
+            return report();
+        }
+
+        private void record(final Object first) {
+            outcome.compareAndSet(null, first);
+        }
+
+        /**
+         * Returns whether an outcome is recorded, first recording a cancellation if the delegate
+         * reports the flush cancelled (spymemcached's own get would wait out the timeout first). Takes
+         * {@link #cancelLock} only while no outcome is recorded, so it waits for a timeout's
+         * cancellation in progress and then reports the outcome that cancellation recorded.
+         */
+        private boolean isRecordedOrCancelled() {
+            if (outcome.get() != null) {
+                return true;
+            }
+
+            synchronized (cancelLock) {
+                if (outcome.get() == null && delegate.isCancelled()) {
+                    record(new CancellationException("Memcached flush was cancelled"));
+                }
+
+                return outcome.get() != null;
+            }
+        }
+
+        /**
+         * After the no-argument {@code get()} timed out: unless an outcome is recorded or the flush is
+         * cancelled already, cancels the delegate once and records the outcome that determines.
+         *
+         * @return {@code true} if this call cancelled the delegate (its caller then throws the timeout)
+         */
+        private boolean cancelAfterTimeout(final RuntimeException timeout) {
+            synchronized (cancelLock) {
+                if (isRecordedOrCancelled()) {
+                    return false;
+                }
+
+                cancelAfterFailure(delegate, timeout);
+                record(delegate.isCancelled() ? cancellationCausedBy(timeout) : new ExecutionException(timeout));
+                return true;
+            }
+        }
+
+        private static CancellationException cancellationCausedBy(final Exception timeout) {
+            final CancellationException cancelled = new CancellationException("Memcached flush was cancelled after get() timed out");
+            cancelled.initCause(timeout);
+            return cancelled;
+        }
+
+        /** Returns the {@code CancellationException} spymemcached wraps in an {@code ExecutionException}, else {@code e}. */
+        private static Exception unwrapCancellation(final Exception e) {
+            return e instanceof ExecutionException && e.getCause() instanceof final CancellationException cancellation ? cancellation : e;
+        }
+
+        /** Returns or rethrows the recorded outcome, whichever thread recorded it first. */
+        private Boolean report() throws ExecutionException {
+            final Object current = outcome.get();
+
+            if (current instanceof final Boolean result) {
+                return result;
+            } else if (current instanceof final ExecutionException e) {
+                throw e;
+            } else {
+                throw (CancellationException) current;
+            }
         }
     }
 
@@ -2911,6 +3128,9 @@ public class SpyMemcached<T> extends AbstractDistributedCacheClient<T> implement
             throws IllegalArgumentException, UncheckedIOException, RuntimeException {
         // Parsing validates serverUrl (IllegalArgumentException), preserving signature order.
         final List<InetSocketAddress> serverAddresses = AddrUtil.getAddressList(serverUrl);
+        if (N.isEmpty(serverAddresses)) {
+            throw new IllegalArgumentException("No valid server addresses found in: " + serverUrl);
+        }
         checkResolved(serverUrl, serverAddresses);
         // Reject eagerly with this library's IllegalArgumentException convention instead of
         // spymemcached's NullPointerException("Connection factory required").
@@ -2920,7 +3140,7 @@ public class SpyMemcached<T> extends AbstractDistributedCacheClient<T> implement
     }
 
     /**
-     * Rejects hostnames that could not be resolved while {@code serverUrl} was parsed.
+     * Rejects invalid ports and hostnames that could not be resolved while {@code serverUrl} was parsed.
      * {@link AddrUtil#getAddressList(String)} returns an unresolved {@link InetSocketAddress}
      * instead of failing. spymemcached would then open its NIO selector and a socket channel for
      * every address up to and including the unresolved one before the non-blocking connect throws
@@ -2929,10 +3149,13 @@ public class SpyMemcached<T> extends AbstractDistributedCacheClient<T> implement
      *
      * @param serverUrl the configured server list, used only in the error message
      * @param serverAddresses the parsed addresses
-     * @throws IllegalArgumentException if any address is unresolved
+     * @throws IllegalArgumentException if any address has a non-positive port or is unresolved
      */
     private static void checkResolved(final String serverUrl, final List<InetSocketAddress> serverAddresses) throws IllegalArgumentException {
         for (final InetSocketAddress address : serverAddresses) {
+            if (address.getPort() <= 0) {
+                throw new IllegalArgumentException("Invalid server port '" + address.getPort() + "' in: " + serverUrl);
+            }
             if (address.isUnresolved()) {
                 throw new IllegalArgumentException("Cannot resolve host '" + address.getHostString() + "' in: " + serverUrl);
             }
@@ -2955,7 +3178,29 @@ public class SpyMemcached<T> extends AbstractDistributedCacheClient<T> implement
         try {
             return new MemcachedClient(connFactory, serverAddresses);
         } catch (final IOException e) {
+            shutdownCreatedConnection(connFactory, e);
             throw new UncheckedIOException("Failed to create Memcached client for server(s): " + serverUrl, e);
+        } catch (final RuntimeException | Error e) {
+            shutdownCreatedConnection(connFactory, e);
+            throw e;
+        }
+    }
+
+    private static void shutdownCreatedConnection(final ConnectionFactory connFactory, final Throwable primaryFailure) {
+        // If the MemcachedClient constructor failed AFTER connFactory.createConnection() returned
+        // (e.g. an OutOfMemoryError creating the listener executor or registering the auth observer),
+        // shut down the orphaned MemcachedConnection so its selector, channels, and I/O thread do not
+        // leak. A failure INSIDE createConnection (locator creation, I/O-thread start) happens in the
+        // MemcachedConnection constructor, which never returns the half-built connection; nothing can
+        // be closed for it here (see SpyConnectionFactory.createdConnection).
+        if (connFactory instanceof final SpyConnectionFactory scf && scf.createdConnection != null) {
+            try {
+                scf.createdConnection.shutdown();
+            } catch (final Throwable closeFailure) {
+                if (closeFailure != primaryFailure) {
+                    primaryFailure.addSuppressed(closeFailure);
+                }
+            }
         }
     }
 }

@@ -16,6 +16,7 @@ package com.landawn.abacus.cache;
 
 import java.util.Collections;
 import java.util.ConcurrentModificationException;
+import java.util.Map;
 import java.util.Objects;
 import java.util.concurrent.Executors;
 import java.util.concurrent.LinkedBlockingQueue;
@@ -27,6 +28,7 @@ import java.util.function.BiConsumer;
 import java.util.function.BiFunction;
 import java.util.function.Function;
 
+import com.landawn.abacus.annotation.MayReturnNull;
 import com.landawn.abacus.util.AsyncExecutor;
 import com.landawn.abacus.util.ContinuableFuture;
 import com.landawn.abacus.util.IOUtil;
@@ -297,9 +299,41 @@ public abstract class AbstractCache<K, V> implements Cache<K, V> {
         }
 
         @Override
+        public void putAll(final Map<? extends K, ? extends V> m) {
+            Objects.requireNonNull(m);
+            if (m == this) {
+                return;
+            }
+
+            // Snapshot another SynchronizedProperties outside our own monitor: Collections.synchronizedMap
+            // iterates m.entrySet() while holding this.values, which would either traverse m.values without
+            // m's lock (via Properties.entrySet) or risk an AB-BA monitor deadlock if it locked both.
+            final Map<? extends K, ? extends V> source = (m instanceof final SynchronizedProperties<? extends K, ? extends V> sp) ? sp.copy() : m;
+            values.putAll(source);
+        }
+
+        @Override
         public Properties<K, V> copy() {
             synchronized (values) {
                 return Properties.create(values);
+            }
+        }
+
+        @Override
+        public boolean equals(final Object obj) {
+            if (this == obj) {
+                return true;
+            }
+
+            if (!(obj instanceof final Map<?, ?> other)) {
+                return false;
+            }
+
+            // Snapshot a peer SynchronizedProperties before acquiring this.values so concurrent symmetric
+            // p1.equals(p2) and p2.equals(p1) calls cannot AB-BA deadlock on the two internal monitors.
+            final Map<?, ?> target = (other instanceof final SynchronizedProperties<?, ?> sp) ? sp.copy() : other;
+            synchronized (values) {
+                return values.equals(target);
             }
         }
 
@@ -586,8 +620,10 @@ public abstract class AbstractCache<K, V> implements Cache<K, V> {
      * {@inheritDoc}
      *
      * <p>This base implementation returns the {@link #properties} instance held by this cache.
-     * Individual map operations, including compound operations such as {@code compute} and
-     * {@code merge}, are synchronized. Iterators, spliterators, and streams obtained from
+     * Individual map operations, including compound operations such as {@code putAll}, {@code compute},
+     * {@code merge}, {@code copy}, {@code equals}, and {@code toString}, are synchronized (peer
+     * {@code SynchronizedProperties} instances are snapshotted first to avoid lock-ordering cycles).
+     * Iterators, spliterators, and streams obtained from
      * {@code keySet()}, {@code values()}, or {@code entrySet()} are not safe during concurrent
      * mutation because the synchronized backing map's mutex is not exposed; call
      * {@link Properties#copy()} first when a stable traversal is required.
@@ -637,6 +673,7 @@ public abstract class AbstractCache<K, V> implements Cache<K, V> {
      * }</pre>
      *
      */
+    @MayReturnNull
     @SuppressWarnings("unchecked")
     @Override
     public <T> T getProperty(final String propName) {
@@ -670,6 +707,7 @@ public abstract class AbstractCache<K, V> implements Cache<K, V> {
      *
      * @throws IllegalStateException if this cache has been closed
      */
+    @MayReturnNull
     @SuppressWarnings("unchecked")
     @Override
     public <T> T setProperty(final String propName, final Object propValue) throws IllegalStateException {
@@ -703,6 +741,7 @@ public abstract class AbstractCache<K, V> implements Cache<K, V> {
      *
      * @throws IllegalStateException if this cache has been closed
      */
+    @MayReturnNull
     @SuppressWarnings("unchecked")
     @Override
     public <T> T removeProperty(final String propName) throws IllegalStateException {

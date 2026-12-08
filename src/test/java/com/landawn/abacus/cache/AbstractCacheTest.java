@@ -374,6 +374,51 @@ class AbstractCacheTest {
     }
 
     @Test
+    void propertiesPutAllAndEqualsSynchronizePeersWithoutDeadlock() throws Exception {
+        final LocalCache<String, String> cache1 = newCache();
+        final LocalCache<String, String> cache2 = newCache();
+        final java.util.concurrent.ExecutorService pool = java.util.concurrent.Executors.newFixedThreadPool(2);
+        try {
+            final Properties<String, Object> p1 = cache1.getProperties();
+            final Properties<String, Object> p2 = cache2.getProperties();
+
+            assertThrows(NullPointerException.class, () -> p1.putAll(null));
+
+            p2.put("a", 1);
+            p2.put("b", 2);
+            p1.putAll(p2);
+            p1.putAll(p1); // self-putAll must be a safe no-op
+            assertEquals(p1, p1);
+            assertEquals(p1, p2);
+            assertEquals(p1, Map.of("a", 1, "b", 2));
+            assertFalse(p1.equals(null));
+            assertFalse(p1.equals("not-a-map"));
+
+            // Symmetric concurrent equals(peer) and putAll(peer) must never AB-BA deadlock.
+            final java.util.concurrent.Future<?> f1 = pool.submit(() -> {
+                for (int i = 0; i < 500; i++) {
+                    p1.put("k" + (i & 7), i);
+                    p1.equals(p2);
+                    p1.putAll(p2);
+                }
+            });
+            final java.util.concurrent.Future<?> f2 = pool.submit(() -> {
+                for (int i = 0; i < 500; i++) {
+                    p2.put("k" + (i & 7), i);
+                    p2.equals(p1);
+                    p2.putAll(p1);
+                }
+            });
+            f1.get(10, TimeUnit.SECONDS);
+            f2.get(10, TimeUnit.SECONDS);
+        } finally {
+            pool.shutdownNow();
+            cache1.close();
+            cache2.close();
+        }
+    }
+
+    @Test
     void propertyRemappingSupportsCreationReplacementAndRemoval() {
         final LocalCache<String, String> cache = newCache();
         try {

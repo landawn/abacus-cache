@@ -348,6 +348,24 @@ class JRedisClusterTest {
         }
     }
 
+    @Test
+    void constructorValidatesTimeoutBeforeResolvingAndRestoresConsumedInterrupt() {
+        assertThrows(IllegalArgumentException.class, () -> new JRedisCluster<>("unresolvable-host.invalid:7000", 0));
+
+        final JedisException interruptedFailure = new JedisException("cluster init interrupted", new InterruptedException());
+        try (MockedConstruction<ClusterConnectionProvider> providerIntercept = Mockito.mockConstruction(ClusterConnectionProvider.class, (provider, ctx) -> {
+            Thread.interrupted();
+            throw interruptedFailure;
+        })) {
+            Thread.interrupted();
+            final RuntimeException thrown = assertThrows(RuntimeException.class, () -> new JRedisCluster<>("127.0.0.1:7000", 1_000));
+            assertSame(interruptedFailure, thrown.getCause());
+            assertTrue(Thread.currentThread().isInterrupted());
+        } finally {
+            Thread.interrupted();
+        }
+    }
+
     private static byte[] utf8(final String s) {
         return s.getBytes(StandardCharsets.UTF_8);
     }

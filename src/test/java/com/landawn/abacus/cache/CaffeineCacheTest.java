@@ -701,6 +701,37 @@ class CaffeineCacheTest {
         }
     }
 
+    @SuppressWarnings("unchecked")
+    @Test
+    void statsAndSizeClampNegativeDelegateEstimatesAndSaturatePutCount() throws Exception {
+        final com.github.benmanes.caffeine.cache.Cache<String, String> delegate = mock(com.github.benmanes.caffeine.cache.Cache.class);
+        final com.github.benmanes.caffeine.cache.Policy<String, String> policy = mock(com.github.benmanes.caffeine.cache.Policy.class);
+        final com.github.benmanes.caffeine.cache.Policy.Eviction<String, String> eviction = mock(com.github.benmanes.caffeine.cache.Policy.Eviction.class);
+
+        Mockito.when(delegate.estimatedSize()).thenReturn(-5L);
+        Mockito.when(delegate.stats()).thenReturn(com.github.benmanes.caffeine.cache.stats.CacheStats.empty());
+        Mockito.when(delegate.policy()).thenReturn(policy);
+        Mockito.when(policy.eviction()).thenReturn(java.util.Optional.of(eviction));
+        Mockito.when(eviction.getMaximum()).thenReturn(-10L);
+
+        final CaffeineCache<String, String> cache = new CaffeineCache<>(delegate);
+        try {
+            final java.lang.reflect.Field putCountField = CaffeineCache.class.getDeclaredField("putCount");
+            putCountField.setAccessible(true);
+            final java.util.concurrent.atomic.LongAdder adder = (java.util.concurrent.atomic.LongAdder) putCountField.get(cache);
+            adder.add(Long.MAX_VALUE);
+            adder.increment(); // overflows signed long to Long.MIN_VALUE
+
+            assertEquals(0, cache.size());
+            final CacheStats stats = cache.stats();
+            assertEquals(0, stats.size());
+            assertEquals(0, stats.capacity());
+            assertEquals(Long.MAX_VALUE, stats.putCount());
+        } finally {
+            cache.close();
+        }
+    }
+
     private CaffeineCache<String, String> newCache() {
         // Use a Supplier to create the underlying Caffeine instance, exercising the Suppliers helper.
         final Supplier<com.github.benmanes.caffeine.cache.Cache<String, String>> supplier = Suppliers

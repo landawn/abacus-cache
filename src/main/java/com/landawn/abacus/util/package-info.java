@@ -42,8 +42,10 @@
  * with a deterministic lock-specific prefix when other cache data uses the same servers. All
  * participants coordinating the same target must use the same mapping and value encoding.
  *
- * <p>Using this package requires the {@code provided}-scope SpyMemcached dependency on your runtime
- * classpath.
+ * <p>Using this package requires {@code abacus-common} and the {@code provided}-scope SpyMemcached
+ * dependency on your runtime classpath (plus the optional {@code com.esotericsoftware:kryo}
+ * dependency when non-{@link java.io.Serializable} lock values or consistent Kryo value encoding across
+ * participants are used).
  *
  * @see com.landawn.abacus.util.MemcachedLock
  * @see com.landawn.abacus.cache.SpyMemcached

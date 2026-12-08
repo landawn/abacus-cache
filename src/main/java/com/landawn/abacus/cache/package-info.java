@@ -89,6 +89,8 @@
  * <p>A cache normally lives as long as the component that owns it:
  *
  * <pre>{@code
+ * import com.landawn.abacus.util.u.Optional;
+ *
  * class UserService {
  *     // Capacity 1000, evict every 60s, 1h default TTL, 30min default idle timeout.
  *     // Alternative construction; review backend-specific semantics before switching:
@@ -104,12 +106,16 @@
  *         }
  *
  *         User user = readFromDatabase(id);
- *         cache.put("user:" + id, user);            // the cache's default TTL and idle timeout
+ *         if (user != null) {
+ *             cache.put("user:" + id, user);        // the cache's default TTL and idle timeout
+ *         }
  *         return user;
  *     }
  *
  *     void preload(String id, User user) {
- *         cache.put("temp:" + id, user, 5000, 2000);   // per-entry: 5s TTL, 2s idle timeout
+ *         if (user != null) {
+ *             cache.put("temp:" + id, user, 5000, 2000);   // per-entry: 5s TTL, 2s idle timeout
+ *         }
  *     }
  *
  *     // Cache is not AutoCloseable by design: close() belongs in the owner's shutdown
@@ -137,9 +143,9 @@
  * a long-lived, owner-managed resource rather than a block-scoped one, and
  * {@link com.landawn.abacus.cache.Cache#close() close()} exists to retire an instance early — when
  * the owning component stops, or when a dynamically configured cache is replaced. The call is
- * idempotent, and a cache cannot be reopened once closed; the behavior of subsequent operations is
- * implementation-defined — they typically throw {@link java.lang.IllegalStateException} or behave as
- * if the cache were empty.
+ * idempotent, and a cache cannot be reopened once closed; all built-in implementations reject
+ * subsequent data operations with {@link java.lang.IllegalStateException} (a custom implementation may
+ * instead behave as if the cache were empty).
  *
  * @see com.landawn.abacus.cache.Cache
  * @see com.landawn.abacus.cache.CacheFactory

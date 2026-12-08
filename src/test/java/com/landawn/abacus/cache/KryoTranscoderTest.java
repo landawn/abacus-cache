@@ -476,6 +476,38 @@ class KryoTranscoderTest {
         }
 
         /**
+         * Regression: when the stream's rejection itself propagated (no Kryo wrapper), encode copied
+         * the rejection's suppressed failures onto the rejection again, so a close failure attached
+         * by try-with-resources appeared twice.
+         */
+        @Test
+        void unwrappedRejectionKeepsEachOfItsSuppressedFailuresOnce() {
+            final KryoParser parser = ParserFactory.createKryoParser();
+            final IllegalStateException closeFailure = new IllegalStateException("close failure");
+            parser.register(ChunkedPayload.class, new Serializer<ChunkedPayload>() {
+                @Override
+                public void write(final Kryo kryo, final Output output, final ChunkedPayload object) {
+                    output.writeBytes(new byte[128]);
+                    try {
+                        output.flush();
+                    } catch (final RuntimeException rejection) {
+                        rejection.addSuppressed(closeFailure); // as try-with-resources does with a failing close()
+                        throw rejection;
+                    }
+                }
+
+                @Override
+                public ChunkedPayload read(final Kryo kryo, final Input input, final Class<? extends ChunkedPayload> type) {
+                    throw new UnsupportedOperationException();
+                }
+            }, 50_001);
+
+            final IllegalArgumentException e = assertThrows(IllegalArgumentException.class,
+                    () -> new KryoTranscoder<>(64, parser).encode(new ChunkedPayload()));
+            assertArrayEquals(new Throwable[] { closeFailure }, e.getSuppressed());
+        }
+
+        /**
          * {@link Throwable#initCause} rejects only self-causation, so a cause chain can be cyclic
          * (A -> B -> A). The size-failure cause check used to walk {@code getCause()} without a cycle
          * guard and spun forever on such a failure thrown after a swallowed rejection.
@@ -567,6 +599,25 @@ class KryoTranscoderTest {
             assertEquals(0, e.getSuppressed().length, "a wrapped rejection must not be suppressed into itself");
         }
 
+        @Test
+        void filterOutputStreamInTryWithResourcesDoesNotSelfSuppressOnSizeRejection() throws Exception {
+            final Class<?> streamType = Class.forName(KryoTranscoder.class.getName() + "$SizeLimitedOutputStream");
+            final Constructor<?> ctor = streamType.getDeclaredConstructor(int.class);
+            ctor.setAccessible(true);
+            final OutputStream underlying = (OutputStream) ctor.newInstance(16);
+
+            final IllegalArgumentException primary = assertThrows(IllegalArgumentException.class, () -> {
+                try (java.io.BufferedOutputStream buffered = new java.io.BufferedOutputStream(underlying, 8)) {
+                    buffered.write(new byte[12]); // flushes 12 bytes (fits in 16)
+                    buffered.write(new byte[6]); // buffered locally (6 <= 8)
+                    buffered.write(new byte[10]); // flushes 6 (12 + 6 = 18 > 16 -> throws sizeFailure), then close() flushes again!
+                }
+            });
+
+            assertTrue(primary.getMessage().contains("exceeds maxSize (16 bytes)"), primary.getMessage());
+            assertEquals(1, primary.getSuppressed().length, "close() flush failure must be attached cleanly without self-suppression");
+        }
+
     }
 
     @Nested
@@ -635,6 +686,29 @@ class KryoTranscoderTest {
             }, 50_001);
 
             assertSame(failure, assertThrows(IllegalStateException.class, () -> new KryoTranscoder<>(parser).encode(new ChunkedPayload())));
+        }
+
+        @Test
+        void decodeWrapsNoClassDefFoundErrorInKryoException() {
+            final KryoParser parser = ParserFactory.createKryoParser();
+            final NoClassDefFoundError missing = new NoClassDefFoundError("missing/PayloadClass");
+            parser.register(ChunkedPayload.class, new Serializer<ChunkedPayload>() {
+                @Override
+                public void write(final Kryo kryo, final Output output, final ChunkedPayload object) {
+                    output.writeByte(1);
+                }
+
+                @Override
+                public ChunkedPayload read(final Kryo kryo, final Input input, final Class<? extends ChunkedPayload> type) {
+                    input.readByte();
+                    throw missing;
+                }
+            }, 50_009);
+
+            final KryoTranscoder<ChunkedPayload> tx = new KryoTranscoder<>(parser);
+            final CachedData encoded = tx.encode(new ChunkedPayload());
+            final KryoException thrown = assertThrows(KryoException.class, () -> tx.decode(encoded));
+            assertSame(missing, thrown.getCause());
         }
 
     }

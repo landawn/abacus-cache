@@ -828,6 +828,54 @@ class DistributedCacheCircuitBreakerTest {
         }
     }
 
+    @Test
+    @ResourceLock(LogCapture.RESOURCE)
+    void firstReadFailureDebugLogReportsPostFailureCountOne() {
+        @SuppressWarnings("unchecked")
+        final DistributedCacheClient<String> client = mock(DistributedCacheClient.class);
+        when(client.get(anyString())).thenThrow(new RuntimeException("backend down"));
+
+        try (LogCapture logs = new LogCapture(DistributedCache.class, Level.DEBUG)) {
+            final DistributedCache<String, String> cache = new DistributedCache<>(client, "", 3, 60_000L);
+            try {
+                assertNull(cache.getOrNull("key"));
+                assertTrue(logs.messages().stream().anyMatch(msg -> msg.contains("consecutive failure count is ~1")), () -> "messages: " + logs.messages());
+            } finally {
+                cache.close();
+            }
+        }
+    }
+
+    /**
+     * Regression: with the supported threshold {@code Integer.MAX_VALUE}, a failure after the count
+     * saturated computed {@code count + 1} before capping it, so the debug log reported
+     * {@code -2147483648} although the breaker state stayed saturated.
+     */
+    @Test
+    @ResourceLock(LogCapture.RESOURCE)
+    void saturatedFailureCountIsLoggedWithoutOverflow() throws Exception {
+        @SuppressWarnings("unchecked")
+        final DistributedCacheClient<String> client = mock(DistributedCacheClient.class);
+        when(client.get(anyString())).thenThrow(new RuntimeException("backend down"));
+
+        try (LogCapture logs = new LogCapture(DistributedCache.class, Level.DEBUG)) {
+            final DistributedCache<String, String> cache = new DistributedCache<>(client, "", Integer.MAX_VALUE, 60_000L);
+            try {
+                // Saturated and past the retry delay, so this read probes the backend and fails again.
+                setBreakerState(cache, Integer.MAX_VALUE, System.nanoTime() - TimeUnit.MINUTES.toNanos(2));
+
+                assertNull(cache.getOrNull("key"));
+                verify(client).get(anyString());
+                assertEquals(Integer.MAX_VALUE, DistributedCacheBreakerAccess.failedCounter(cache));
+                assertTrue(logs.messages().stream().anyMatch(msg -> msg.contains("consecutive failure count is ~" + Integer.MAX_VALUE)),
+                        () -> "messages: " + logs.messages());
+                assertFalse(logs.messages().stream().anyMatch(msg -> msg.contains("count is ~-")), () -> "messages: " + logs.messages());
+            } finally {
+                cache.close();
+            }
+        }
+    }
+
     /** The shape of Jedis's DefaultJedisSocketFactory connect failure: the attempt is suppressed, not the cause. */
     private static JedisConnectionException connectFailure(final Exception attempt) {
         final JedisConnectionException failure = new JedisConnectionException("Failed to connect to 127.0.0.1:6379.");

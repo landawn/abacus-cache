@@ -1181,6 +1181,59 @@ class CacheFactoryTest {
             }
         }
 
+        @Test
+        void builtInProvidersRejectGenericTypeParameters() {
+            for (final String spec : new String[] { "Memcached<String>(localhost:11211)", "Redis<String>(localhost:6379)",
+                    "RedisCluster<String>(localhost:7000)" }) {
+                final IllegalArgumentException ex = assertThrows(IllegalArgumentException.class, () -> CacheFactory.createCache(spec), spec);
+                assertTrue(ex.getMessage().contains("does not accept type parameters"), ex.getMessage());
+            }
+        }
+
+        @Test
+        void enumAndNonStaticInnerCustomProvidersAreRejectedWithIllegalArgumentException() {
+            final IllegalArgumentException enumEx = assertThrows(IllegalArgumentException.class,
+                    () -> CacheFactory.createCache(EnumProviderCache.class.getName() + "()"));
+            assertTrue(enumEx.getMessage().contains("must be a concrete class"), enumEx.getMessage());
+
+            final IllegalArgumentException innerEx = assertThrows(IllegalArgumentException.class,
+                    () -> CacheFactory.createCache(InnerProviderCache.class.getName() + "(localhost:9999)"));
+            assertTrue(innerEx.getMessage().contains("must be a concrete class"), innerEx.getMessage());
+        }
+
+        @Test
+        void redisClusterSeedDisambiguationRejectsMalformedHostnamesAndInvalidIpv6Zones() throws Exception {
+            final Field prefixField = DistributedCache.class.getDeclaredField("keyPrefix");
+            prefixField.setAccessible(true);
+
+            // "a.-bad" and "bad-.a": a hyphen at an interior DNS label's boundary used to pass the
+            // whole-host check, so the token was consumed as a seed and the key prefix was dropped.
+            for (final String nonNodePrefix : new String[] { "---:7000", "___:7000", "-bad:7000", "bad-:7000", ".bad:7000", "a..b:7000", "a.-bad:7000",
+                    "bad-.a:7000", "a.b-.c:7000", "[::1%eth0:1]:7000", "[::1%eth0%1]:7000" }) {
+                try (MockedConstruction<JRedisCluster> cluster = Mockito.mockConstruction(JRedisCluster.class)) {
+                    final Cache<String, Object> cache = CacheFactory.createCache("RedisCluster(127.0.0.1:7000," + nonNodePrefix + ")");
+                    try {
+                        assertEquals(1, cluster.constructed().size());
+                        assertEquals(nonNodePrefix, prefixField.get(cache), "should be treated as keyPrefix, not a seed node: " + nonNodePrefix);
+                    } finally {
+                        cache.close();
+                    }
+                }
+            }
+
+            // Interior hyphens and a trailing dot (a fully qualified name) are still valid seeds.
+            try (MockedConstruction<JRedisCluster> cluster = Mockito.mockConstruction(JRedisCluster.class,
+                    (mock, ctx) -> assertEquals("127.0.0.1:7000,host.name-_1:65535,a-b.c-d.:7001", ctx.arguments().get(0)))) {
+                final Cache<String, Object> cache = CacheFactory.createCache("RedisCluster(127.0.0.1:7000,host.name-_1:65535,a-b.c-d.:7001,ns:)");
+                try {
+                    assertEquals(1, cluster.constructed().size());
+                    assertEquals("ns:", prefixField.get(cache));
+                } finally {
+                    cache.close();
+                }
+            }
+        }
+
     }
 
     private static Stream<Arguments> invalidTimeouts() {
@@ -1242,6 +1295,120 @@ class CacheFactoryTest {
     public abstract static class AbstractProviderCache<K, V> extends DummyProviderCache<K, V> {
         public AbstractProviderCache(final String serverUrl) {
             super(serverUrl);
+        }
+    }
+
+    /** A non-static inner {@link Cache} requiring an enclosing instance. */
+    public class InnerProviderCache<K, V> extends DummyProviderCache<K, V> {
+        public InnerProviderCache(final String serverUrl) {
+            super(serverUrl);
+        }
+    }
+
+    /** An enum implementing {@link Cache}, which has no reflective constructors for factory instantiation. */
+    public enum EnumProviderCache implements Cache<String, Object> {
+        INSTANCE;
+
+        @Override
+        public com.landawn.abacus.util.u.Optional<Object> get(final String key) {
+            return com.landawn.abacus.util.u.Optional.empty();
+        }
+
+        @Override
+        public Object getOrNull(final String key) {
+            return null;
+        }
+
+        @Override
+        public boolean put(final String key, final Object value) {
+            return false;
+        }
+
+        @Override
+        public boolean put(final String key, final Object value, final long liveTime, final long maxIdleTime) {
+            return false;
+        }
+
+        @Override
+        public void remove(final String key) {
+        }
+
+        @Override
+        public boolean containsKey(final String key) {
+            return false;
+        }
+
+        @Override
+        public com.landawn.abacus.util.ContinuableFuture<com.landawn.abacus.util.u.Optional<Object>> asyncGet(final String key) {
+            throw new UnsupportedOperationException();
+        }
+
+        @Override
+        public com.landawn.abacus.util.ContinuableFuture<Object> asyncGetOrNull(final String key) {
+            throw new UnsupportedOperationException();
+        }
+
+        @Override
+        public com.landawn.abacus.util.ContinuableFuture<Boolean> asyncPut(final String key, final Object value) {
+            throw new UnsupportedOperationException();
+        }
+
+        @Override
+        public com.landawn.abacus.util.ContinuableFuture<Boolean> asyncPut(final String key, final Object value, final long liveTime, final long maxIdleTime) {
+            throw new UnsupportedOperationException();
+        }
+
+        @Override
+        public com.landawn.abacus.util.ContinuableFuture<Void> asyncRemove(final String key) {
+            throw new UnsupportedOperationException();
+        }
+
+        @Override
+        public com.landawn.abacus.util.ContinuableFuture<Boolean> asyncContainsKey(final String key) {
+            throw new UnsupportedOperationException();
+        }
+
+        @Override
+        public java.util.Set<String> keySet() {
+            return java.util.Set.of();
+        }
+
+        @Override
+        public int size() {
+            return 0;
+        }
+
+        @Override
+        public void clear() {
+        }
+
+        @Override
+        public void close() {
+        }
+
+        @Override
+        public boolean isClosed() {
+            return false;
+        }
+
+        @Override
+        public com.landawn.abacus.util.Properties<String, Object> getProperties() {
+            return new com.landawn.abacus.util.Properties<>();
+        }
+
+        @Override
+        public <T> T getProperty(final String propName) {
+            return null;
+        }
+
+        @Override
+        public <T> T setProperty(final String propName, final Object propValue) {
+            return null;
+        }
+
+        @Override
+        public <T> T removeProperty(final String propName) {
+            return null;
         }
     }
 }

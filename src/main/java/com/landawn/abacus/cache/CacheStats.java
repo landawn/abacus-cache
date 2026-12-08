@@ -5,7 +5,7 @@
  * you may not use this file except in compliance with the License.
  * You may obtain a copy of the License at
  *
- *     http://www.apache.org/licenses/LICENSE-2.0
+ *     https://www.apache.org/licenses/LICENSE-2.0
  *
  * Unless required by applicable law or agreed to in writing, software
  * distributed under the License is distributed on an "AS IS" BASIS,
@@ -99,7 +99,7 @@ package com.landawn.abacus.cache;
  * // counters are sampled non-atomically and may be transiently inconsistent under concurrent load,
  * // so do not assert them.
  * double sampledRequestCount = (double) stats.hitCount() + stats.missCount();
- * System.out.println("Requests (sampled): " + sampledRequestCount + ", reported: " + stats.getCount());
+ * System.out.printf("Requests (sampled): %.0f, reported: %d%n", sampledRequestCount, stats.getCount());
  * }</pre>
  *
  * @param capacity the capacity reported by the cache adapter; depending on the backing cache this
@@ -155,10 +155,10 @@ public record CacheStats(int capacity, int size, long putCount, long getCount, l
 
     /**
      * Returns the cache hit rate as a fraction in {@code [0.0, 1.0]}.
-     * The rate is computed as {@code hitCount / (hitCount + missCount)}.
+     * The rate is computed as {@code hitCount / ((double) hitCount + missCount)}.
      *
-     * @return the ratio of hits to total get requests, or {@code 0.0} when no get requests have been
-     *         recorded (i.e. {@code hitCount + missCount == 0})
+     * @return the ratio of {@code hitCount} to {@code hitCount + missCount}, or {@code 0.0} when
+     *         {@code hitCount + missCount == 0}
      * @see #missRate()
      */
     public double hitRate() {
@@ -170,10 +170,10 @@ public record CacheStats(int capacity, int size, long putCount, long getCount, l
 
     /**
      * Returns the cache miss rate as a fraction in {@code [0.0, 1.0]}.
-     * The rate is computed as {@code missCount / (hitCount + missCount)}.
+     * The rate is computed as {@code missCount / ((double) hitCount + missCount)}.
      *
-     * @return the ratio of misses to total get requests, or {@code 0.0} when no get requests have been
-     *         recorded (i.e. {@code hitCount + missCount == 0})
+     * @return the ratio of {@code missCount} to {@code hitCount + missCount}, or {@code 0.0} when
+     *         {@code hitCount + missCount == 0}
      * @see #hitRate()
      */
     public double missRate() {

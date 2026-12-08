@@ -19,6 +19,8 @@ import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.LongAdder;
 
 import com.github.benmanes.caffeine.cache.Cache;
+import com.landawn.abacus.annotation.MayReturnNull;
+import com.landawn.abacus.annotation.UnsupportedOperation;
 import com.landawn.abacus.util.N;
 
 /**
@@ -151,6 +153,7 @@ public class CaffeineCache<K, V> extends AbstractCache<K, V> {
      * @throws IllegalArgumentException if {@code key} is {@code null}
      * @throws RuntimeException if the configured ticker or variable-expiration callback fails while reading the entry
      */
+    @MayReturnNull
     @Override
     public V getOrNull(final K key) throws IllegalStateException, IllegalArgumentException, RuntimeException {
         assertNotClosed();
@@ -172,8 +175,8 @@ public class CaffeineCache<K, V> extends AbstractCache<K, V> {
      * <p><b>Thread Safety:</b> This method is thread-safe and can be called concurrently
      * from multiple threads. The underlying Caffeine cache handles synchronization. If this
      * operation races with {@link #close()}, it removes its own late write when that mapping is
-     * still current and then throws {@link IllegalStateException}. If that cleanup itself fails (a
-     * synchronous {@code RemovalListener} or custom {@code Ticker} throws while probing or removing),
+     * still current and then throws {@link IllegalStateException}. If that cleanup itself fails (for
+     * example, a custom {@code Ticker} or delegate throws while probing or removing),
      * the late write can remain visible through the caller-owned Caffeine cache, and the cleanup
      * failure is attached to the {@code IllegalStateException} as suppressed. A newer mapping with a different
      * value instance written directly through the caller-owned Caffeine cache is left completely
@@ -248,8 +251,8 @@ public class CaffeineCache<K, V> extends AbstractCache<K, V> {
         if (isClosed.get()) {
             final IllegalStateException closedException = new IllegalStateException("This cache has been closed");
 
-            // A synchronous RemovalListener or custom Ticker can throw while probing or removing
-            // the late write; attach that failure as suppressed rather than masking the closed state.
+            // A custom Ticker or delegate can throw while probing or removing the late write;
+            // attach that failure as suppressed rather than masking the closed state.
             try {
                 if (cacheImpl.policy().getIfPresentQuietly(key) == value) {
                     cacheImpl.asMap().remove(key, value);
@@ -369,6 +372,7 @@ public class CaffeineCache<K, V> extends AbstractCache<K, V> {
      * @return this method never returns normally; it always throws
      * @throws UnsupportedOperationException always, because this wrapper does not support key enumeration
      */
+    @UnsupportedOperation
     @Override
     public Set<K> keySet() throws UnsupportedOperationException {
         throw new UnsupportedOperationException("keySet() is not supported by CaffeineCache");
@@ -379,8 +383,7 @@ public class CaffeineCache<K, V> extends AbstractCache<K, V> {
      * This is an approximation and may include entries that have expired but have not yet
      * been removed by Caffeine's housekeeping. Concurrent updates can also change the count
      * immediately after it is observed.
-     * If the underlying {@code long} estimate exceeds {@link Integer#MAX_VALUE}, it is clamped to
-     * {@code Integer.MAX_VALUE}.
+     * The underlying {@code long} estimate is clamped to {@code [0, Integer.MAX_VALUE]}.
      *
      * <p><b>Thread Safety:</b> This method is thread-safe and can be called concurrently
      * from multiple threads without blocking.
@@ -402,8 +405,7 @@ public class CaffeineCache<K, V> extends AbstractCache<K, V> {
     public int size() throws IllegalStateException {
         assertNotClosed();
 
-        final long estimatedSize = cacheImpl.estimatedSize();
-        return (estimatedSize > Integer.MAX_VALUE) ? Integer.MAX_VALUE : (int) estimatedSize;
+        return Math.clamp(cacheImpl.estimatedSize(), 0, Integer.MAX_VALUE);
     }
 
     /**
@@ -451,8 +453,8 @@ public class CaffeineCache<K, V> extends AbstractCache<K, V> {
      * <p><b>&#9888;&#65039; Shared-instance impact:</b> Invalidation affects every user of the supplied
      * Caffeine cache, not only this wrapper. Entries written directly to the delegate after that
      * invalidation are outside the closed wrapper's ownership and may remain present. An in-flight
-     * {@code remove} or {@code clear} may still affect them; stop all wrapper users before reusing
-     * the delegate.
+     * {@code put}, {@code remove}, or {@code clear} may still affect them; stop all wrapper users before
+     * reusing the delegate.
      * Application-wide wrappers normally remain active for the application lifetime; use this
      * method only for deliberate early decommissioning after all wrapper users have stopped.
      *
@@ -541,7 +543,7 @@ public class CaffeineCache<K, V> extends AbstractCache<K, V> {
      * cache (a weight, not an entry count) — clamped to {@link Integer#MAX_VALUE} when the configured
      * maximum exceeds it (possible for either bound, because Caffeine accepts {@code long} maximums).
      * It is {@code 0} when the cache is unbounded, or when it is explicitly bounded at zero
-     * ({@code maximumSize(0)}). {@code maxMemory}
+     * ({@code maximumSize(0)} or {@code maximumWeight(0)}). {@code maxMemory}
      * and {@code dataSize} are reported as {@code -1} ("not tracked") because Caffeine does not expose
      * byte-level usage.
      * For the full set of Caffeine-native metrics (load counts, average load penalty, etc.), use
@@ -574,13 +576,12 @@ public class CaffeineCache<K, V> extends AbstractCache<K, V> {
         final com.github.benmanes.caffeine.cache.stats.CacheStats caffeineStats = cacheImpl.stats();
 
         final var eviction = cacheImpl.policy().eviction();
-        final long maximum = eviction.isPresent() ? eviction.get().getMaximum() : 0L;
-        final int capacity = maximum > Integer.MAX_VALUE ? Integer.MAX_VALUE : (int) maximum;
+        final int capacity = eviction.isPresent() ? Math.clamp(eviction.get().getMaximum(), 0, Integer.MAX_VALUE) : 0;
+        final int size = Math.clamp(cacheImpl.estimatedSize(), 0, Integer.MAX_VALUE);
+        final long puts = putCount.sum();
+        final long safePutCount = puts >= 0L ? puts : Long.MAX_VALUE;
 
-        final long estimatedSize = cacheImpl.estimatedSize();
-        final int size = estimatedSize > Integer.MAX_VALUE ? Integer.MAX_VALUE : (int) estimatedSize;
-
-        return new CacheStats(capacity, size, putCount.sum(), caffeineStats.requestCount(), caffeineStats.hitCount(), caffeineStats.missCount(),
+        return new CacheStats(capacity, size, safePutCount, caffeineStats.requestCount(), caffeineStats.hitCount(), caffeineStats.missCount(),
                 caffeineStats.evictionCount(), -1L, -1L);
     }
 

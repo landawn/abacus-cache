@@ -23,10 +23,13 @@ import org.ehcache.spi.loaderwriter.BulkCacheWritingException;
 import org.ehcache.spi.loaderwriter.CacheLoadingException;
 import org.ehcache.spi.loaderwriter.CacheWritingException;
 
+import com.landawn.abacus.annotation.MayReturnNull;
+import com.landawn.abacus.annotation.UnsupportedOperation;
 import com.landawn.abacus.util.N;
 
 /**
- * A wrapper implementation that adapts Ehcache 3.x to the Abacus Cache interface.
+ * A wrapper implementation that adapts Ehcache 3.x to the Abacus
+ * {@link com.landawn.abacus.cache.Cache Cache} interface.
  * Ehcache is a widely-used, standards-based caching library for Java with support for
  * multiple tiers of storage (on-heap, off-heap, disk) and enterprise features.
  * This class provides a bridge between Ehcache's API and the standardized Cache interface,
@@ -66,7 +69,8 @@ import com.landawn.abacus.util.N;
  *         CacheConfigurationBuilder.newCacheConfigurationBuilder(String.class, Person.class,
  *             ResourcePoolsBuilder.heap(100)))
  *     .build(true);
- * Cache<String, Person> ehcache = cacheManager.getCache("personCache", String.class, Person.class);
+ * org.ehcache.Cache<String, Person> ehcache =
+ *     cacheManager.getCache("personCache", String.class, Person.class);
  *
  * // Wrap with Abacus Cache interface
  * Ehcache<String, Person> cache = new Ehcache<>(ehcache);
@@ -82,11 +86,11 @@ import com.landawn.abacus.util.N;
  */
 public class Ehcache<K, V> extends AbstractCache<K, V> {
 
-    /** The underlying Ehcache 3.x instance that this wrapper delegates supported operations to. */
-    private final Cache<K, V> cacheImpl;
-
-    /** Flag indicating whether this cache wrapper has been closed via {@link #close()}. */
-    private volatile boolean isClosed = false;
+    /**
+     * The underlying Ehcache 3.x instance that this wrapper delegates supported operations to,
+     * or {@code null} once {@link #close()} has retired this wrapper (releasing the delegate graph).
+     */
+    private volatile Cache<K, V> cacheImpl;
 
     /**
      * Creates a new Ehcache wrapper instance.
@@ -100,12 +104,13 @@ public class Ehcache<K, V> extends AbstractCache<K, V> {
      *         CacheConfigurationBuilder.newCacheConfigurationBuilder(String.class, User.class,
      *             ResourcePoolsBuilder.heap(1000)))
      *     .build(true);   // build the cache manager
-     * Cache<String, User> ehcache = cacheManager.getCache("userCache", String.class, User.class);
+     * org.ehcache.Cache<String, User> ehcache =
+     *     cacheManager.getCache("userCache", String.class, User.class);
      *
      * Ehcache<String, User> cache = new Ehcache<>(ehcache);   // wraps the Ehcache instance
      * boolean closed = cache.isClosed();                      // returns false (freshly created)
      *
-     * new Ehcache<>((Cache<String, User>) null);              // throws IllegalArgumentException (null cache)
+     * new Ehcache<>((org.ehcache.Cache<String, User>) null);  // throws IllegalArgumentException (null cache)
      * }</pre>
      *
      * @param cache the underlying Ehcache instance to wrap (must not be {@code null})
@@ -143,13 +148,14 @@ public class Ehcache<K, V> extends AbstractCache<K, V> {
      * @throws CacheLoadingException if the cache loader fails
      * @throws RuntimeException if a configured copier or resilience strategy fails while retrieving the entry
      */
+    @MayReturnNull
     @Override
     public V getOrNull(final K key) throws IllegalStateException, IllegalArgumentException, ClassCastException, CacheLoadingException, RuntimeException {
-        assertNotClosed();
+        final Cache<K, V> cache = openCache();
 
         N.checkArgNotNull(key, cs.key);
 
-        return cacheImpl.get(key);
+        return cache.get(key);
     }
 
     /**
@@ -200,12 +206,12 @@ public class Ehcache<K, V> extends AbstractCache<K, V> {
     @Override
     public boolean put(final K key, final V value, final long liveTime, final long maxIdleTime)
             throws IllegalStateException, IllegalArgumentException, ClassCastException, CacheWritingException, RuntimeException {
-        assertNotClosed();
+        final Cache<K, V> cache = openCache();
 
         N.checkArgNotNull(key, cs.key);
         N.checkArgNotNull(value, cs.value);
 
-        cacheImpl.put(key, value);
+        cache.put(key, value);
 
         return true;
     }
@@ -239,11 +245,11 @@ public class Ehcache<K, V> extends AbstractCache<K, V> {
      */
     @Override
     public void remove(final K key) throws IllegalStateException, IllegalArgumentException, ClassCastException, CacheWritingException, RuntimeException {
-        assertNotClosed();
+        final Cache<K, V> cache = openCache();
 
         N.checkArgNotNull(key, cs.key);
 
-        cacheImpl.remove(key);
+        cache.remove(key);
     }
 
     /**
@@ -276,11 +282,11 @@ public class Ehcache<K, V> extends AbstractCache<K, V> {
      */
     @Override
     public boolean containsKey(final K key) throws IllegalStateException, IllegalArgumentException, ClassCastException, RuntimeException {
-        assertNotClosed();
+        final Cache<K, V> cache = openCache();
 
         N.checkArgNotNull(key, cs.key);
 
-        return cacheImpl.containsKey(key);
+        return cache.containsKey(key);
     }
 
     /**
@@ -324,14 +330,15 @@ public class Ehcache<K, V> extends AbstractCache<K, V> {
      * @throws CacheWritingException if the cache writer fails
      * @throws RuntimeException if a configured copier or resilience strategy fails while conditionally storing the entry
      */
+    @MayReturnNull
     public V putIfAbsent(final K key, final V value)
             throws IllegalStateException, IllegalArgumentException, ClassCastException, CacheLoadingException, CacheWritingException, RuntimeException {
-        assertNotClosed();
+        final Cache<K, V> cache = openCache();
 
         N.checkArgNotNull(key, cs.key);
         N.checkArgNotNull(value, cs.value);
 
-        return cacheImpl.putIfAbsent(key, value);
+        return cache.putIfAbsent(key, value);
     }
 
     /**
@@ -349,17 +356,9 @@ public class Ehcache<K, V> extends AbstractCache<K, V> {
      *       without consulting the loader.</li>
      * </ul>
      *
-     * <p>The shape of the returned map depends on whether a cache loader is configured on the
-     * underlying Ehcache instance:
-     * <ul>
-     *   <li>With NO cache loader (the common case), Ehcache 3 returns a map that contains an
-     *       entry for every requested key, with a {@code null} value for any key not currently
-     *       in the cache.</li>
-     *   <li>With a cache loader, missing keys may be loaded; the returned map contains the
-     *       values produced (which may still be {@code null} for keys the loader could not
-     *       resolve).</li>
-     * </ul>
-     * In other words, do not rely on {@code result.containsKey(k)} == false meaning "absent" —
+     * <p>In both configurations (with or without a cache loader), Ehcache 3 returns a map that
+     * contains an entry for every requested key, mapping unresolved or absent keys to {@code null}.
+     * In other words, do not rely on {@code result.containsKey(k) == false} meaning "absent" —
      * check {@code result.get(k) == null} instead.
      *
      * <p><b>&#9888;&#65039; Partial result:</b> If bulk loading fails, some requested keys may
@@ -401,12 +400,12 @@ public class Ehcache<K, V> extends AbstractCache<K, V> {
      */
     public Map<K, V> getAll(final Set<? extends K> keys)
             throws IllegalStateException, IllegalArgumentException, ClassCastException, BulkCacheLoadingException, RuntimeException {
-        assertNotClosed();
+        final Cache<K, V> cache = openCache();
 
         N.checkArgNotNull(keys, cs.keys);
         N.checkElementNotNull(keys, cs.keys);
 
-        return cacheImpl.getAll(keys);
+        return cache.getAll(keys);
     }
 
     /**
@@ -457,23 +456,23 @@ public class Ehcache<K, V> extends AbstractCache<K, V> {
      */
     public void putAll(final Map<? extends K, ? extends V> entries)
             throws IllegalStateException, IllegalArgumentException, ClassCastException, BulkCacheWritingException, RuntimeException {
-        assertNotClosed();
+        final Cache<K, V> cache = openCache();
 
         N.checkArgNotNull(entries, cs.entries);
 
         if (!entries.isEmpty()) {
-            for (final Map.Entry<? extends K, ? extends V> entry : entries.entrySet()) {
-                if (entry.getKey() == null) {
+            entries.forEach((key, value) -> {
+                if (key == null) {
                     throw new IllegalArgumentException("null key is found in entries");
                 }
 
-                if (entry.getValue() == null) {
+                if (value == null) {
                     throw new IllegalArgumentException("null value is found in entries");
                 }
-            }
+            });
         }
 
-        cacheImpl.putAll(entries);
+        cache.putAll(entries);
     }
 
     /**
@@ -526,12 +525,12 @@ public class Ehcache<K, V> extends AbstractCache<K, V> {
      */
     public void removeAll(final Set<? extends K> keys)
             throws IllegalStateException, IllegalArgumentException, ClassCastException, BulkCacheWritingException, RuntimeException {
-        assertNotClosed();
+        final Cache<K, V> cache = openCache();
 
         N.checkArgNotNull(keys, cs.keys);
         N.checkElementNotNull(keys, cs.keys);
 
-        cacheImpl.removeAll(keys);
+        cache.removeAll(keys);
     }
 
     /**
@@ -553,8 +552,7 @@ public class Ehcache<K, V> extends AbstractCache<K, V> {
      * </ul>
      *
      * <p><b>Alternatives:</b> Use the underlying Ehcache entry iterator when a scan is acceptable,
-     * or a cache implementation that supports key iteration. An external key set must also track
-     * expiration and eviction to reflect the cache accurately.
+     * or a cache implementation that supports key iteration (such as {@link LocalCache}).
      *
      * <p><b>Usage Examples:</b>
      * <pre>{@code
@@ -562,18 +560,14 @@ public class Ehcache<K, V> extends AbstractCache<K, V> {
      * try {
      *     cache.keySet();   // throws UnsupportedOperationException (the wrapper avoids a full scan)
      * } catch (UnsupportedOperationException expected) {
-     *     // Fall back to application-maintained key tracking if enumeration is required.
+     *     // Use LocalCache or iterate the underlying org.ehcache.Cache directly when a scan is acceptable.
      * }
-     *
-     * // Alternative: maintain the key set yourself if you must enumerate keys
-     * Set<String> trackedKeys = new java.util.HashSet<>();
-     * cache.put("user:123", user, 0, 0);   // returns true
-     * trackedKeys.add("user:123");         // record the key in the external set
      * }</pre>
      *
      * @return this method never returns normally; it always throws
      * @throws UnsupportedOperationException always thrown, because materializing a key set would require a full scan of all Ehcache storage tiers
      */
+    @UnsupportedOperation
     @Override
     public Set<K> keySet() throws UnsupportedOperationException {
         throw new UnsupportedOperationException(
@@ -597,9 +591,9 @@ public class Ehcache<K, V> extends AbstractCache<K, V> {
      * <li>Result would be stale immediately in highly concurrent scenarios</li>
      * </ul>
      *
-     * <p><b>Alternatives:</b> Use a different cache implementation that supports size reporting.
-     * An application-maintained counter must account for replacements, expiration, eviction,
-     * removals, and failed writes; incrementing it for each put does not measure cache size.
+     * <p><b>Alternatives:</b> Use a cache implementation that supports size reporting (such as
+     * {@link LocalCache} or {@link CaffeineCache}), or query Ehcache's {@code StatisticsService}
+     * registered on your {@code CacheManager}.
      *
      * <p><b>Usage Examples:</b>
      * <pre>{@code
@@ -607,18 +601,14 @@ public class Ehcache<K, V> extends AbstractCache<K, V> {
      * try {
      *     cache.size();   // throws UnsupportedOperationException (Ehcache 3.x has no size API)
      * } catch (UnsupportedOperationException expected) {
-     *     // Fall back to an application-maintained count if one is required.
+     *     // Use LocalCache/CaffeineCache or query Ehcache's StatisticsService on the CacheManager.
      * }
-     *
-     * // Alternative: maintain the entry count yourself with an atomic counter
-     * java.util.concurrent.atomic.AtomicInteger counter = new java.util.concurrent.atomic.AtomicInteger(0);
-     * cache.put("user:123", user, 0, 0);   // returns true
-     * counter.incrementAndGet();           // tracked size is now 1
      * }</pre>
      *
      * @return this method never returns normally; it always throws
      * @throws UnsupportedOperationException always thrown, because the underlying Ehcache 3.x API does not provide size reporting
      */
+    @UnsupportedOperation
     @Override
     public int size() throws UnsupportedOperationException {
         throw new UnsupportedOperationException("size() is not supported by Ehcache - the underlying Ehcache 3.x API does not provide size reporting");
@@ -650,24 +640,23 @@ public class Ehcache<K, V> extends AbstractCache<K, V> {
      */
     @Override
     public void clear() throws IllegalStateException, RuntimeException {
-        assertNotClosed();
-
-        cacheImpl.clear();
+        openCache().clear();
     }
 
     /**
-     * Closes this wrapper. The underlying Ehcache instance is NOT cleared or disposed
+     * Closes this wrapper and releases its reference to the underlying Ehcache instance.
+     * The underlying Ehcache instance is NOT cleared or disposed
      * because its lifecycle is owned by the {@code CacheManager} that created it —
      * multiple wrappers may share the same Ehcache instance, and the manager is free to
      * keep using it directly after this wrapper is closed. After closing, supported entry
      * operations reject calls with {@link IllegalStateException}; {@link #isClosed()} remains
      * available, while {@link #keySet()} and {@link #size()} remain unsupported.
      *
-     * <p><b>Thread Safety:</b> This method is synchronized, thread-safe, and idempotent.
+     * <p><b>Thread Safety:</b> This method is lock-free, thread-safe, and idempotent.
      * Calling it multiple times has no additional effect beyond the first invocation and will not throw exceptions.
      * Closing is a wrapper-state transition, not a quiescence barrier for the caller-owned Ehcache:
-     * an operation that passed its open-state check before a concurrent close may finish afterward.
-     * Calls that start after close returns observe the volatile closed state and are rejected.
+     * an operation that captured the delegate before a concurrent close may finish afterward.
+     * Calls that start after close returns observe the cleared volatile reference and are rejected.
      * Application-wide wrappers normally remain active for the application lifetime; use this
      * method only for deliberate early decommissioning after all wrapper users have stopped.
      *
@@ -684,12 +673,8 @@ public class Ehcache<K, V> extends AbstractCache<K, V> {
      *
      */
     @Override
-    public synchronized void close() {
-        if (isClosed) {
-            return;
-        }
-
-        isClosed = true;
+    public void close() {
+        cacheImpl = null;
     }
 
     /**
@@ -699,7 +684,7 @@ public class Ehcache<K, V> extends AbstractCache<K, V> {
      * though most operations will throw {@link IllegalStateException} if the cache is closed.
      *
      * <p><b>Thread Safety:</b> This method is thread-safe and can be called concurrently.
-     * The field is declared volatile to ensure visibility across threads.
+     * The backing reference is declared {@code volatile} to ensure visibility across threads.
      *
      * <p><b>Usage Examples:</b>
      * <pre>{@code
@@ -718,14 +703,14 @@ public class Ehcache<K, V> extends AbstractCache<K, V> {
      */
     @Override
     public boolean isClosed() {
-        return isClosed;
+        return cacheImpl == null;
     }
 
     /**
      * Asserts that this cache has not been closed.
      * This utility method is invoked by cache operations that need to verify the cache
      * is still operational; it provides a consistent way to enforce the closed-state
-     * contract across cache methods. It reads the {@code volatile isClosed} field to
+     * contract across cache methods. It reads the {@code volatile} delegate reference to
      * ensure visibility across threads.
      *
      * <p>Note: {@link #keySet()} and {@link #size()} do not call this method because
@@ -733,13 +718,24 @@ public class Ehcache<K, V> extends AbstractCache<K, V> {
      * the cache is open.
      *
      * <p><b>Thread Safety:</b> This method is thread-safe due to the {@code volatile}
-     * {@code isClosed} field.
+     * delegate reference.
      *
      * @throws IllegalStateException if the cache has been closed via {@link #close()}
      */
     protected void assertNotClosed() throws IllegalStateException {
-        if (isClosed) {
+        if (cacheImpl == null) {
             throw new IllegalStateException("This cache has been closed");
         }
+    }
+
+    private Cache<K, V> openCache() throws IllegalStateException {
+        assertNotClosed();
+
+        final Cache<K, V> cache = cacheImpl;
+        if (cache == null) {
+            throw new IllegalStateException("This cache has been closed");
+        }
+
+        return cache;
     }
 }

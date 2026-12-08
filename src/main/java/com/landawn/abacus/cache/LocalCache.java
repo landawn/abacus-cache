@@ -17,6 +17,7 @@ package com.landawn.abacus.cache;
 import java.util.Set;
 import java.util.concurrent.RejectedExecutionException;
 
+import com.landawn.abacus.annotation.MayReturnNull;
 import com.landawn.abacus.pool.KeyedObjectPool;
 import com.landawn.abacus.pool.PoolFactory;
 import com.landawn.abacus.pool.PoolStats;
@@ -40,8 +41,8 @@ import com.landawn.abacus.util.N;
  *
  * <p><b>Capacity eviction:</b> when the cache is full, storing a <i>new</i> key makes the default
  * pool evict a batch of entries before admitting it: {@code max(1, 20%)} of the current entries,
- * choosing those with the oldest last-access time (as updated by {@link #getOrNull(Object)}, not by
- * {@link #containsKey(Object)}). A single insert into a full cache of 1000 entries therefore leaves
+ * choosing those with the oldest last-access time (as updated by {@link #get(Object)} and
+ * {@link #getOrNull(Object)}, not by {@link #containsKey(Object)}). A single insert into a full cache of 1000 entries therefore leaves
  * 801 entries (200 evicted plus the new one), and the evicted ones are counted in {@link #stats()}.
  * Replacing an existing key never evicts other entries. A custom pool supplied via
  * {@link #LocalCache(long, long, KeyedObjectPool)} applies its own eviction policy.
@@ -125,7 +126,7 @@ public class LocalCache<K, V> extends AbstractCache<K, V> {
      * This constructor allows complete control over cache behavior including
      * capacity, eviction timing, and default expiration settings. Entries exceeding
      * either the TTL or idle timeout are reclaimed when next accessed via
-     * {@link #getOrNull(Object)} or {@link #containsKey(Object)}, and otherwise during the
+     * {@link #get(Object)}, {@link #getOrNull(Object)}, or {@link #containsKey(Object)}, and otherwise during the
      * periodic eviction process (only if {@code evictDelay > 0}).
      *
      * <p>The defaultLiveTime and defaultMaxIdleTime parameters set the default expiration
@@ -249,6 +250,7 @@ public class LocalCache<K, V> extends AbstractCache<K, V> {
      * @throws IllegalStateException if the cache has been closed
      * @throws IllegalArgumentException if {@code key} is {@code null}
      */
+    @MayReturnNull
     @Override
     public V getOrNull(final K key) throws IllegalStateException, IllegalArgumentException {
         assertNotClosed();
@@ -263,7 +265,7 @@ public class LocalCache<K, V> extends AbstractCache<K, V> {
      * Stores a key-value pair in the cache with custom expiration settings.
      * If the key already exists, its value and expiration settings will be replaced.
      * The entry will be evicted when either the TTL expires (time since creation)
-     * or the idle time is exceeded (time since last access, e.g. via {@link #getOrNull(Object)}).
+     * or the idle time is exceeded (time since last access via {@link #get(Object)} or {@link #getOrNull(Object)}).
      *
      * <p>A liveTime of 0 or negative means the entry never expires based on age.
      * A maxIdleTime of 0 or negative means the entry never expires due to inactivity.
@@ -377,7 +379,7 @@ public class LocalCache<K, V> extends AbstractCache<K, V> {
     /**
      * Checks if the cache contains a mapping for the specified key.
      * This method verifies that the key exists and has not expired. Returns {@code false}
-     * if the entry has expired or been evicted. Unlike {@link #getOrNull(Object)}, this method
+     * if the entry has expired or been evicted. Unlike {@link #get(Object)} and {@link #getOrNull(Object)}, this method
      * peeks at the entry without updating its last-access time, so it does not reset the idle
      * timer or otherwise extend the entry's lifetime.
      *

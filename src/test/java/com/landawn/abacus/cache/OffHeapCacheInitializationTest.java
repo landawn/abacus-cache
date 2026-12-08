@@ -53,8 +53,109 @@ class OffHeapCacheInitializationTest {
                 assertSame(jsonParser.getClass(), classes.field("PARSER").get(null).getClass());
                 assertTrue(cache.put("key", "a value with \"quotes\""));
                 assertEquals("a value with \"quotes\"", cache.getOrNull("key"));
+
+                assertTrue(cache.put("enum", java.util.concurrent.TimeUnit.SECONDS));
+                assertEquals(java.util.concurrent.TimeUnit.SECONDS, cache.getOrNull("enum"));
+
+                assertTrue(cache.put("bodyEnum", ConstantBodyEnum.ALPHA));
+                assertEquals(ConstantBodyEnum.ALPHA, cache.getOrNull("bodyEnum"));
+
+                assertTrue(cache.put("list", List.of("a", "b")));
+                assertEquals(List.of("a", "b"), cache.getOrNull("list"));
+
+                assertTrue(cache.put("set", java.util.Set.of("x", "y")));
+                assertEquals(java.util.Set.of("x", "y"), cache.getOrNull("set"));
+
+                assertTrue(cache.put("map", java.util.Map.of("k1", "v1")));
+                assertEquals(java.util.Map.of("k1", "v1"), cache.getOrNull("map"));
+
+                // Regression: the JSON writer emits an enum constant's JSON name, which Enum.valueOf
+                // (constant names only) rejected on read after a successful put.
+                assertTrue(cache.put("aliasedEnum", AliasedEnum.ORIGINAL));
+                assertEquals(AliasedEnum.ORIGINAL, cache.getOrNull("aliasedEnum"));
+                assertTrue(cache.put("unaliasedEnum", AliasedEnum.PLAIN));
+                assertEquals(AliasedEnum.PLAIN, cache.getOrNull("unaliasedEnum"));
+
+                // Regression: plain Collection wrappers were not mapped to an instantiable type, so
+                // the read failed with "no default constructor" after a successful put.
+                assertTrue(cache.put("unmodifiableCollection", java.util.Collections.unmodifiableCollection(new ArrayList<>(List.of("a", "b")))));
+                assertEquals(List.of("a", "b"), new ArrayList<>((java.util.Collection<?>) cache.getOrNull("unmodifiableCollection")));
+                assertTrue(cache.put("synchronizedCollection", java.util.Collections.synchronizedCollection(new ArrayList<>(List.of("c")))));
+                assertEquals(List.of("c"), new ArrayList<>((java.util.Collection<?>) cache.getOrNull("synchronizedCollection")));
+
+                // Documented limitation: only the top-level type is restored, so elements come back
+                // in their JSON-native form.
+                assertTrue(cache.put("enumSet", java.util.EnumSet.of(java.util.concurrent.TimeUnit.SECONDS)));
+                assertEquals(java.util.Set.of("SECONDS"), cache.getOrNull("enumSet"));
+                // Regression: classes the parser cannot instantiate were written fine but failed to read
+                // back, top-level (EnumMap: no enum key type) or as an array's component type (abstract
+                // EnumSet). They come back as their standard interface types.
+                final java.util.EnumMap<java.util.concurrent.TimeUnit, String> enumMap = new java.util.EnumMap<>(java.util.concurrent.TimeUnit.class);
+                enumMap.put(java.util.concurrent.TimeUnit.SECONDS, "s");
+                assertTrue(cache.put("enumMap", enumMap));
+                assertEquals(java.util.Map.of("SECONDS", "s"), cache.getOrNull("enumMap"));
+                assertTrue(cache.put("enumSetArray", new java.util.EnumSet<?>[] { java.util.EnumSet.of(java.util.concurrent.TimeUnit.SECONDS) }));
+                final Object enumSets = cache.getOrNull("enumSetArray");
+                assertEquals(java.util.Set[].class, enumSets.getClass(), "a HashSet does not fit EnumSet[], so the array stays a Set[]");
+                assertEquals(java.util.List.of(java.util.Set.of("SECONDS")), java.util.Arrays.asList((java.util.Set<?>[]) enumSets));
+
+                // Regression: an array declared with a collection or map interface newer than the classic
+                // ones was written fine but failed to read back. It is now read through a class
+                // implementing that interface (keeping insertion order) and copied back into an array of
+                // the declared type: a narrower ArrayList[] rejected other implementations with
+                // ArrayStoreException.
+                assertTrue(cache.put("sequencedSets", new java.util.SequencedSet<?>[] { new java.util.LinkedHashSet<>(List.of("b", "a")) }));
+                final Object sequencedSets = cache.getOrNull("sequencedSets");
+                assertEquals(java.util.SequencedSet[].class, sequencedSets.getClass());
+                assertEquals(List.of("b", "a"), new ArrayList<>(((java.util.SequencedSet<?>[]) sequencedSets)[0]));
+
+                assertTrue(cache.put("sequencedCollections", new java.util.SequencedCollection<?>[] { new ArrayList<>(List.of("b", "a")) }));
+                final Object sequencedCollections = cache.getOrNull("sequencedCollections");
+                assertEquals(java.util.SequencedCollection[].class, sequencedCollections.getClass());
+                assertEquals(List.of("b", "a"), new ArrayList<>(((java.util.SequencedCollection<?>[]) sequencedCollections)[0]));
+                ((java.util.SequencedCollection<?>[]) sequencedCollections)[0] = new java.util.LinkedList<>(List.of("c")); // no ArrayStoreException
+
+                assertTrue(cache.put("nestedSequencedSets", new java.util.SequencedSet<?>[][] { { new java.util.LinkedHashSet<>(List.of("x")) } }));
+                final Object nestedSequencedSets = cache.getOrNull("nestedSequencedSets");
+                assertEquals(java.util.SequencedSet[][].class, nestedSequencedSets.getClass());
+                assertEquals(java.util.SequencedSet[].class, ((Object[]) nestedSequencedSets)[0].getClass());
+                assertEquals(java.util.Set.of("x"), ((java.util.SequencedSet<?>[][]) nestedSequencedSets)[0][0]);
+
+                final java.util.LinkedHashMap<String, String> ordered = new java.util.LinkedHashMap<>();
+                ordered.put("b", "1");
+                ordered.put("a", "2");
+                assertTrue(cache.put("sequencedMaps", new java.util.SequencedMap<?, ?>[] { ordered }));
+                final Object sequencedMaps = cache.getOrNull("sequencedMaps");
+                assertEquals(java.util.SequencedMap[].class, sequencedMaps.getClass());
+                assertEquals(ordered, ((java.util.SequencedMap<?, ?>[]) sequencedMaps)[0]);
+                assertEquals(List.of("b", "a"), new ArrayList<>(((java.util.SequencedMap<?, ?>[]) sequencedMaps)[0].keySet()));
+
+                assertTrue(cache.put("transferQueues",
+                        new java.util.concurrent.TransferQueue<?>[] { new java.util.concurrent.LinkedTransferQueue<>(List.of("b", "a")) }));
+                final Object transferQueues = cache.getOrNull("transferQueues");
+                assertEquals(java.util.concurrent.TransferQueue[].class, transferQueues.getClass());
+                assertEquals(List.of("b", "a"), new ArrayList<>(((java.util.concurrent.TransferQueue<?>[]) transferQueues)[0]));
+
+                // ...while an array keeps its component type.
+                assertTrue(cache.put("enumArray", new java.util.concurrent.TimeUnit[] { java.util.concurrent.TimeUnit.SECONDS }));
+                assertArrayEquals(new java.util.concurrent.TimeUnit[] { java.util.concurrent.TimeUnit.SECONDS },
+                        (java.util.concurrent.TimeUnit[]) cache.getOrNull("enumArray"));
             } finally {
                 cache.close();
+            }
+        }
+    }
+
+    enum AliasedEnum {
+        @com.landawn.abacus.annotation.JsonXmlField(name = "renamed")
+        ORIGINAL, PLAIN
+    }
+
+    enum ConstantBodyEnum {
+        ALPHA {
+            @Override
+            public String toString() {
+                return super.toString();
             }
         }
     }

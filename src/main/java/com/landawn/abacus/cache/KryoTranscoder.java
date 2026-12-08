@@ -22,6 +22,7 @@ import java.util.List;
 import java.util.Objects;
 
 import com.esotericsoftware.kryo.KryoException;
+import com.landawn.abacus.annotation.MayReturnNull;
 import com.landawn.abacus.exception.UncheckedIOException;
 import com.landawn.abacus.parser.KryoParser;
 import com.landawn.abacus.parser.KryoSerConfig;
@@ -43,7 +44,7 @@ import net.spy.memcached.transcoders.Transcoder;
  * SpyMemcached transcoder's format, even though this transcoder stores a flag value of zero.
  * Invalidate existing entries or use a separate key namespace when changing formats.
  *
- * <p><b>&#9888;&#65039; Circular references are not supported by default:</b> the default {@link KryoParser}
+ * <p><b>&#9888;&#65039; Circular references are not supported:</b> {@link KryoParser}
  * creates its Kryo instances with reference tracking disabled (Kryo's default), so encoding an
  * object graph with a cycle (e.g., a bidirectional parent/child link) recurses until the stack
  * overflows (the {@link StackOverflowError} may surface wrapped inside a Kryo serialization
@@ -222,6 +223,13 @@ public class KryoTranscoder<T> implements Transcoder<T> {
      * bundled parsers pool Kryo/Output/Input instances internally. Complete all registrations and
      * configuration before passing this transcoder to concurrent clients.
      *
+     * <p><b>Usage Examples:</b>
+     * <pre>{@code
+     * KryoParser parser = ParserFactory.createKryoParser();
+     * parser.register(User.class, 100);
+     * KryoTranscoder<User> transcoder = new KryoTranscoder<>(parser);
+     * }</pre>
+     *
      * @param kryoParser the Kryo parser to use for serialization; must not be {@code null}
      * @throws IllegalArgumentException if {@code kryoParser} is {@code null}
      * @see #KryoTranscoder(int, KryoParser)
@@ -336,18 +344,18 @@ public class KryoTranscoder<T> implements Transcoder<T> {
      *
      * @param o the object to encode and serialize (may be {@code null})
      * @return a {@link CachedData} containing the serialized bytes and metadata; never {@code null}
+     * @throws IllegalArgumentException if the serialized size exceeds the configured {@code maxSize},
+     *         or if the parser's Kryo registrations assign one registration ID to two different classes
      * @throws RuntimeException if a Kryo serializer cannot encode {@code o}; normally a
      *         {@link KryoException}, including for cycles through object fields and for a serializer that
      *         fails with an I/O cause (for example, Kryo's {@code JavaSerializer} meeting a non-serializable field)
      * @throws StackOverflowError if the object graph contains a cycle made only of collections, maps,
      *         or arrays (their serializers do not wrap the overflow)
-     * @throws IllegalArgumentException if the serialized size exceeds the configured {@code maxSize},
-     *         or if the parser's Kryo registrations assign one registration ID to two different classes
      * @see #decode(CachedData)
      * @see CachedData
      */
     @Override
-    public CachedData encode(final T o) throws RuntimeException, StackOverflowError, IllegalArgumentException {
+    public CachedData encode(final T o) throws IllegalArgumentException, RuntimeException, StackOverflowError {
         final SizeLimitedOutputStream output = new SizeLimitedOutputStream(maxSize);
 
         try {
@@ -365,6 +373,15 @@ public class KryoTranscoder<T> implements Transcoder<T> {
             if (sizeFailure != null) {
                 if (!isCausedBy(e, sizeFailure)) {
                     sizeFailure.addSuppressed(e);
+                } else if (e != sizeFailure) {
+                    // Carry a wrapper's suppressed failures (e.g. a close failure) over to the
+                    // rejection. Bug fix: skipped when the stream's rejection propagated unwrapped,
+                    // which copied its own suppressed failures onto itself a second time.
+                    for (final Throwable suppressed : e.getSuppressed()) {
+                        if (suppressed != sizeFailure) {
+                            sizeFailure.addSuppressed(suppressed);
+                        }
+                    }
                 }
                 throw sizeFailure;
             }
@@ -472,7 +489,7 @@ public class KryoTranscoder<T> implements Transcoder<T> {
 
             final int remainingBudget = maxSize - size;
             final int target = Math.max(minNeeded, Math.min(nextChunkSize, remainingBudget));
-            activeChunk = new byte[Math.min(target, remainingBudget)];
+            activeChunk = new byte[target];
             activeChunkPos = 0;
         }
 
@@ -508,13 +525,19 @@ public class KryoTranscoder<T> implements Transcoder<T> {
         }
 
         private void checkSize(final int length) {
-            if (sizeFailure == null && length > maxSize - size) {
+            if (sizeFailure == null) {
+                if (length <= maxSize - size) {
+                    return;
+                }
                 // Serialization stops here, so the full size is unknown; report what it reached.
                 sizeFailure = new IllegalArgumentException(
                         "Encoded data size (at least " + ((long) size + length) + " bytes) exceeds maxSize (" + maxSize + " bytes)");
+                throw sizeFailure;
             }
 
-            throwIfRejected();
+            // Throw a distinct instance on subsequent writes (e.g. FilterOutputStream.close() flushing
+            // in try-with-resources) so primaryException.addSuppressed(closeException) never self-suppresses.
+            throw new IllegalArgumentException(sizeFailure.getMessage());
         }
 
         void throwIfRejected() {
@@ -528,8 +551,8 @@ public class KryoTranscoder<T> implements Transcoder<T> {
      * Decodes cached data back into an object using Kryo deserialization.
      * Reconstructs the original object from its serialized byte-array representation. Supports
      * any object type that Kryo can handle, including complex object graphs with nested
-     * structures — but not circular references with the default parser (see the class-level note:
-     * reference tracking is disabled by default, so cyclic graphs fail at encode time and shared
+     * structures — but not circular references (see the class-level note:
+     * reference tracking is disabled, so cyclic graphs fail at encode time and shared
      * references are duplicated rather than preserved).
      *
      * <p>This method is thread-safe. The underlying {@link KryoParser} maintains internal pools of
@@ -577,15 +600,17 @@ public class KryoTranscoder<T> implements Transcoder<T> {
      *         with Java serialization, GZIP compression, or primitive packing by another transcoder,
      *         including zero-length packed values), is corrupt or truncated,
      *         uses an unavailable or incompatible class, or was not written with compatible Kryo serializers
-     *         (for example, a counter's ASCII digits); normally a {@link KryoException}. A bare
-     *         {@link IncompatibleClassChangeError} or an {@link InstantiationError} raised while decoding is
-     *         converted to a {@code KryoException} with that error as its cause: foreign bytes and an
-     *         incompatibly changed application class can raise the same error, and its type cannot tell them
-     *         apart. The other {@code IncompatibleClassChangeError} subclasses (such as {@link NoSuchMethodError}),
-     *         which only an application class incompatibility raises, propagate unchanged.
+     *         (for example, a counter's ASCII digits); normally a {@link KryoException}. A
+     *         {@link NoClassDefFoundError}, a bare {@link IncompatibleClassChangeError}, or an
+     *         {@link InstantiationError} raised while decoding is converted to a {@code KryoException} with
+     *         that error as its cause: foreign bytes, a missing payload class, and an incompatibly changed
+     *         application class can raise those errors. The other {@code IncompatibleClassChangeError}
+     *         subclasses (such as {@link NoSuchMethodError}), which only an application class incompatibility
+     *         raises, propagate unchanged.
      * @see #encode(Object)
      * @see CachedData#getData()
      */
+    @MayReturnNull
     @Override
     public T decode(final CachedData d) throws RuntimeException {
         if (d == null) {
@@ -606,6 +631,8 @@ public class KryoTranscoder<T> implements Transcoder<T> {
 
         try {
             return kryoParser.decode(data);
+        } catch (final NoClassDefFoundError e) {
+            throw KryoFailures.ofDecode(e);
         } catch (final IncompatibleClassChangeError e) {
             // Kryo's generated (ReflectASM) constructor accessor executes `new` directly, so a foreign
             // payload whose leading bytes resolve to an abstract registered class (e.g. the ASCII
@@ -646,10 +673,10 @@ public class KryoTranscoder<T> implements Transcoder<T> {
             return new KryoException("Cannot decode CachedData with unsupported flags (" + flags + "): KryoTranscoder only decodes entries with flags == 0");
         }
 
-        static RuntimeException ofDecode(final IncompatibleClassChangeError e) {
+        static RuntimeException ofDecode(final LinkageError e) {
             return new KryoException("Cannot decode the cached bytes as a Kryo payload (" + e.getMessage()
                     + "): either the entry was not written by a compatible KryoTranscoder (e.g. an incr/decr counter), or a class used while decoding"
-                    + " is binary-incompatible with the code that uses it", e);
+                    + " is missing or binary-incompatible with the code that uses it", e);
         }
     }
 

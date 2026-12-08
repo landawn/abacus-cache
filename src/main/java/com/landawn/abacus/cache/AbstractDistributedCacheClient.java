@@ -259,9 +259,10 @@ public abstract class AbstractDistributedCacheClient<T> implements DistributedCa
      * </ul>
      *
      * <p><b>Implementation Note:</b> If you override this method, you should typically also
-     * override {@link #getBulk(String...)} and delegate to this method using {@code Arrays.asList(keys)}
-     * after validating that {@code keys} is non-null (throwing {@link IllegalArgumentException},
-     * since {@code Arrays.asList(null)} throws {@link NullPointerException}).
+     * override {@link #getBulk(String...)} and delegate to this method on a private copy of the caller's
+     * array (for example, {@code Arrays.asList(keys.clone())}) after validating that {@code keys} is
+     * non-null (throwing {@link IllegalArgumentException}, since {@code Arrays.asList(null)} throws
+     * {@link NullPointerException}).
      *
      * <p><b>Thread Safety:</b> Implementations must be thread-safe and handle
      * concurrent access safely across distributed cache clients.
@@ -455,8 +456,8 @@ public abstract class AbstractDistributedCacheClient<T> implements DistributedCa
     /**
      * Validates a bulk-operation key array, rejecting a {@code null} array, {@code null} elements,
      * and keys containing unpaired UTF-16 surrogates.
-     * Shared by concrete clients so that {@link #getBulk(String...)} validates its input identically
-     * across implementations.
+     * Provided for custom subclasses implementing {@link #getBulk(String...)} (the built-in clients
+     * perform single-pass snapshotting and validation together).
      *
      * @param keys the keys to validate; must not be {@code null} or contain {@code null} elements
      * @throws IllegalArgumentException if {@code keys} is {@code null}, contains a {@code null} element,
@@ -477,8 +478,8 @@ public abstract class AbstractDistributedCacheClient<T> implements DistributedCa
     /**
      * Validates a bulk-operation key collection, rejecting a {@code null} collection, {@code null} elements,
      * and keys containing unpaired UTF-16 surrogates.
-     * Shared by concrete clients so that {@link #getBulk(Collection)} validates its input identically
-     * across implementations.
+     * Provided for custom subclasses implementing {@link #getBulk(Collection)} (the built-in clients
+     * perform single-pass snapshotting and validation together).
      *
      * @param keys the keys to validate; must not be {@code null} or contain {@code null} elements
      * @throws IllegalArgumentException if {@code keys} is {@code null}, contains a {@code null} element,

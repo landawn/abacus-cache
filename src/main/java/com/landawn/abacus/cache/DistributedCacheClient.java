@@ -14,9 +14,13 @@
 
 package com.landawn.abacus.cache;
 
+import java.lang.reflect.Method;
+import java.lang.reflect.Modifier;
 import java.util.Collection;
 import java.util.IdentityHashMap;
 import java.util.Map;
+
+import com.landawn.abacus.annotation.MayReturnNull;
 
 /**
  * Interface for distributed cache client implementations.
@@ -116,7 +120,9 @@ public interface DistributedCacheClient<T> {
      * User user = client.get("user:123");
      * if (user == null) {
      *     user = database.findUser(123);
-     *     client.put("user:123", user, 3600000);
+     *     if (user != null) {
+     *         client.put("user:123", user, 3600000);
+     *     }
      * }
      * }</pre>
      *
@@ -129,6 +135,7 @@ public interface DistributedCacheClient<T> {
      * @throws RuntimeException if submitting or executing the backend operation fails, the response
      *         wait times out or is interrupted, or a returned value cannot be decoded (when applicable)
      */
+    @MayReturnNull
     T get(String key) throws IllegalStateException, IllegalArgumentException, RuntimeException;
 
     /**
@@ -225,7 +232,8 @@ public interface DistributedCacheClient<T> {
      * converts such longer TTLs to an absolute expiration time, rejecting (with
      * {@link IllegalArgumentException}) only values large enough to overflow Memcached's 32-bit
      * expiration field (roughly beyond the year 2038). The bundled Redis clients instead honor the
-     * millisecond {@code liveTime} exactly via the {@code SET ... PX} command.
+     * millisecond {@code liveTime} exactly via the {@code SET ... PX} command (Redis rejects an extreme
+     * out-of-range value on the server with a {@link RuntimeException}).
      *
      * <p>This method is thread-safe and can be called concurrently from multiple threads.
      * The implementation handles concurrent access safely across distributed cache clients.
@@ -956,7 +964,10 @@ final class DistributedCacheClientCompatibilitySupport {
 
     private static boolean isDeclaredOutsideInterface(final Class<?> type, final String methodName, final Class<?>... parameterTypes) {
         try {
-            return type.getMethod(methodName, parameterTypes).getDeclaringClass() != DistributedCacheClient.class;
+            final Method method = type.getMethod(methodName, parameterTypes);
+            // Ignore abstract redeclarations on intermediate classes/subinterfaces so invoking the
+            // counterpart default method throws UnsupportedOperationException rather than AbstractMethodError.
+            return method.getDeclaringClass() != DistributedCacheClient.class && !Modifier.isAbstract(method.getModifiers());
         } catch (final NoSuchMethodException | SecurityException e) {
             // All four methods are declared by the interface. Treat an unusual proxy/class-loader
             // lookup failure as missing so callers receive the documented bounded failure.

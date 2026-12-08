@@ -22,6 +22,7 @@ import java.util.Collections;
 import java.util.Deque;
 import java.util.HashMap;
 import java.util.IdentityHashMap;
+import java.util.Iterator;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
@@ -31,6 +32,7 @@ import java.util.function.LongSupplier;
 import java.util.function.Supplier;
 
 import com.esotericsoftware.kryo.KryoException;
+import com.landawn.abacus.annotation.MayReturnNull;
 import com.landawn.abacus.parser.KryoParser;
 import com.landawn.abacus.parser.ParserFactory;
 import com.landawn.abacus.util.AddrUtil;
@@ -211,6 +213,12 @@ abstract class AbstractJedisCacheClient<T> extends AbstractDistributedCacheClien
             throw new IllegalArgumentException("No valid server addresses found in: " + serverUrl);
         }
 
+        for (final InetSocketAddress address : addressList) {
+            if (address.getPort() <= 0) {
+                throw new IllegalArgumentException("Invalid port in serverUrl: " + serverUrl);
+            }
+        }
+
         return addressList;
     }
 
@@ -265,6 +273,7 @@ abstract class AbstractJedisCacheClient<T> extends AbstractDistributedCacheClien
      * @see #put(String, Object, long)
      * @see #remove(String)
      */
+    @MayReturnNull
     @Override
     public T get(final String key) throws IllegalStateException, IllegalArgumentException, RuntimeException {
         assertNotShutdown();
@@ -278,10 +287,12 @@ abstract class AbstractJedisCacheClient<T> extends AbstractDistributedCacheClien
      * Retrieves multiple values from the cache, returning a map of only the keys that were found.
      * Keys that are absent, expired, or decode to {@code null} are omitted from the result.
      *
-     * <p><b>Behavior:</b> This method issues one {@code GET} per <em>distinct</em> key (each routed to
-     * its owning client) and assembles the results. Duplicate input keys therefore produce one map
-     * entry and one backend lookup, rather than observing the same key repeatedly at different
-     * instants. The keys are validated up-front, before any network call is made.
+     * <p><b>Behavior:</b> Each <em>distinct</em> key is looked up once on its owning client (standalone
+     * shards batch every lookup per shard via {@code MGET}, so a key holding a non-string value reads
+     * as a miss; cluster clients issue one {@code GET} per distinct key, which fails with
+     * {@code WRONGTYPE} for such a key) and the found values are assembled into the returned map. Duplicate input keys
+     * therefore produce one map entry and one backend lookup, rather than observing the same key
+     * repeatedly at different instants. The keys are validated up-front, before any network call is made.
      *
      * <p><b>Usage Examples:</b>
      * <pre>{@code
@@ -300,10 +311,10 @@ abstract class AbstractJedisCacheClient<T> extends AbstractDistributedCacheClien
      * @throws IllegalStateException if this client has been disconnected or is being disconnected
      * @throws IllegalArgumentException if {@code keys} is {@code null}, contains a {@code null} element,
      *         or contains a key with an unpaired UTF-16 surrogate
-     * @throws RuntimeException if acquiring a Redis connection or executing GET fails, Redis rejects the
+     * @throws RuntimeException if acquiring a Redis connection or executing the read command fails, Redis rejects the
      *         command, or the returned bytes cannot be decoded by the configured Kryo serializers
      * @see #get(String)
-     * @see #getBulk(Collection)
+     * @see DistributedCacheClient#getBulk(Collection)
      */
     @Override
     public Map<String, T> getBulk(final String... keys) throws IllegalStateException, IllegalArgumentException, RuntimeException {
@@ -320,7 +331,7 @@ abstract class AbstractJedisCacheClient<T> extends AbstractDistributedCacheClien
 
     /**
      * Retrieves multiple values from the cache, returning a map of only the keys that were found.
-     * Collection-based counterpart of {@link #getBulk(String...)}.
+     * Collection-based counterpart of {@link DistributedCacheClient#getBulk(String...)}.
      *
      * <p><b>Usage Examples:</b>
      * <pre>{@code
@@ -339,10 +350,10 @@ abstract class AbstractJedisCacheClient<T> extends AbstractDistributedCacheClien
      * @throws IllegalStateException if this client has been disconnected or is being disconnected
      * @throws IllegalArgumentException if {@code keys} is {@code null}, contains a {@code null} element,
      *         or contains a key with an unpaired UTF-16 surrogate
-     * @throws RuntimeException if acquiring a Redis connection or executing GET fails, Redis rejects the
+     * @throws RuntimeException if acquiring a Redis connection or executing the read command fails, Redis rejects the
      *         command, or the returned bytes cannot be decoded by the configured Kryo serializers
      * @see #get(String)
-     * @see #getBulk(String...)
+     * @see DistributedCacheClient#getBulk(String...)
      */
     @Override
     public Map<String, T> getBulk(final Collection<String> keys) throws IllegalStateException, IllegalArgumentException, RuntimeException {
@@ -364,21 +375,26 @@ abstract class AbstractJedisCacheClient<T> extends AbstractDistributedCacheClien
     private Map<String, byte[]> snapshotBulkKeys(final Collection<String> keys) throws IllegalArgumentException {
         N.checkArgNotNull(keys, cs.keys);
 
+        final Iterator<String> it = keys.iterator();
+        if (!it.hasNext()) {
+            return Map.of();
+        }
+
         // Deduplicate and encode via getKeyBytes(key) once per distinct key so subclass
         // getKeyBytes overrides validate up-front (before any network call) and the default
         // path avoids scanning each key twice. LinkedHashMap preserves first-occurrence order.
-        final Map<String, byte[]> keyBytesSnapshot = new LinkedHashMap<>();
-        // Bug fix: retain a private copy. getKeyBytes is overridable and its contract never promised
-        // a fresh array; an encoder that reuses a (per-thread) buffer was safe while each result was
-        // consumed immediately, but retaining it here made every snapshot entry alias the last key's
-        // bytes, so getBulk("a", "b") read b's value for a. One small copy per distinct key is
-        // negligible next to the GET round trip each key costs.
-        // Hoisted: a capturing lambda allocates on every evaluation, which would make a request
-        // repeating one key allocate per occurrence.
-        final Function<String, byte[]> encoder = key -> getKeyBytes(key).clone();
+        // Cap initial table size so huge duplicate-heavy collections do not over-allocate.
+        final Map<String, byte[]> keyBytesSnapshot = LinkedHashMap.newLinkedHashMap(Math.min(keys.size(), 64));
+        // Unsubclassed JRedis/JRedisCluster already produce a fresh UTF-8 byte[] from String.getBytes;
+        // custom subclasses keep a defensive clone because an overridden getKeyBytes may reuse a buffer.
+        final Class<?> runtimeClass = getClass();
+        final Function<String, byte[]> encoder = (runtimeClass == JRedis.class || runtimeClass == JRedisCluster.class)
+                ? AbstractJedisCacheClient::utf8KeyBytes
+                : key -> getKeyBytes(key).clone();
         int index = 0;
 
-        for (final String key : keys) {
+        while (it.hasNext()) {
+            final String key = it.next();
             if (key == null) {
                 throw new IllegalArgumentException("'keys' cannot contain a null element at index: " + index);
             }
@@ -391,6 +407,11 @@ abstract class AbstractJedisCacheClient<T> extends AbstractDistributedCacheClien
         return keyBytesSnapshot;
     }
 
+    private static byte[] utf8KeyBytes(final String key) {
+        checkUtf8Key(key);
+        return key.getBytes(Charsets.UTF_8);
+    }
+
     /**
      * Fetches each distinct key from an already validated and encoded snapshot.
      *
@@ -399,8 +420,12 @@ abstract class AbstractJedisCacheClient<T> extends AbstractDistributedCacheClien
      * @throws RuntimeException if acquiring a Redis connection or executing GET fails, Redis rejects
      *         the command, or a returned payload cannot be decoded by the configured Kryo serializers
      */
-    private Map<String, T> fetchBulk(final Map<String, byte[]> keyBytesByKey) throws RuntimeException {
-        final Map<String, T> result = new HashMap<>();
+    protected Map<String, T> fetchBulk(final Map<String, byte[]> keyBytesByKey) throws RuntimeException {
+        if (keyBytesByKey.isEmpty()) {
+            return new HashMap<>();
+        }
+
+        final Map<String, T> result = HashMap.newHashMap(keyBytesByKey.size());
 
         for (final Map.Entry<String, byte[]> entry : keyBytesByKey.entrySet()) {
             final byte[] keyBytes = entry.getValue();
@@ -455,7 +480,7 @@ abstract class AbstractJedisCacheClient<T> extends AbstractDistributedCacheClien
      * @throws RuntimeException if serialization of {@code value} fails, a network error or timeout occurs,
      *         or Redis rejects {@code liveTime} as an out-of-range expiration
      * @throws StackOverflowError if {@code value}'s object graph contains a cycle made only of
-     *         collections, maps, or arrays (see the class documentation)
+     *         collections, maps, or arrays (Kryo tracks no object references by default)
      * @see #get(String)
      * @see #remove(String)
      */
@@ -466,17 +491,19 @@ abstract class AbstractJedisCacheClient<T> extends AbstractDistributedCacheClien
 
         final byte[] keyBytes = getKeyBytes(key);
         final byte[] valueBytes = encode(value);
-        final UnifiedJedis jedis = clientFor(keyBytes);
 
+        // Bug fix: clientFor runs inside runCommand, like every other operation's, so a routing
+        // override that fails with a Jedis exception carrying a consumed interrupt gets the
+        // caller's interrupt flag restored.
         if (liveTime <= 0) {
             // liveTime <= 0 means no expiration, use a plain SET.
-            return "OK".equals(runCommand(() -> jedis.set(keyBytes, valueBytes)));
+            return "OK".equals(runCommand(() -> clientFor(keyBytes).set(keyBytes, valueBytes)));
         }
 
         // SET ... PX atomically sets the value and a millisecond-precision expiration, honoring the
         // requested liveTime exactly. The previous SET ... EX (seconds) silently rounded sub-second
         // TTLs up to a full second - 10x or more longer than requested for short-lived entries.
-        return "OK".equals(runCommand(() -> jedis.set(keyBytes, valueBytes, SetParams.setParams().px(liveTime))));
+        return "OK".equals(runCommand(() -> clientFor(keyBytes).set(keyBytes, valueBytes, SetParams.setParams().px(liveTime))));
     }
 
     /**
@@ -924,6 +951,7 @@ abstract class AbstractJedisCacheClient<T> extends AbstractDistributedCacheClien
      *         incompatible payloads)
      * @see #encode(Object)
      */
+    @MayReturnNull
     protected T decode(final byte[] bytes) throws RuntimeException {
         if (bytes == null || bytes.length == 0) {
             return null;
@@ -931,6 +959,11 @@ abstract class AbstractJedisCacheClient<T> extends AbstractDistributedCacheClien
 
         try {
             return KryoParserHolder.KRYO_PARSER.decode(bytes);
+        } catch (final NoClassDefFoundError e) {
+            // Foreign payloads whose bytes look like a class name differing only in letter case on a
+            // case-insensitive file system (or referencing a class whose dependency is absent) trigger
+            // NoClassDefFoundError inside Class.forName; convert to KryoException like other decode errors.
+            throw KryoDecodeFailure.of(e);
         } catch (final IncompatibleClassChangeError e) {
             // InstantiationError (counter digits) and the bare parent thrown by a type-confused graph
             // decoded from foreign text are the foreign-payload signatures, though an incompatibly
@@ -955,10 +988,10 @@ abstract class AbstractJedisCacheClient<T> extends AbstractDistributedCacheClien
         private KryoDecodeFailure() {
         }
 
-        static RuntimeException of(final IncompatibleClassChangeError e) {
+        static RuntimeException of(final LinkageError e) {
             return new KryoException("Cannot decode the cached bytes as a Kryo payload (" + e.getMessage()
                     + "): either the entry was not written by this client's Kryo encoding (e.g. an incr/decr counter), or a class used while decoding"
-                    + " is binary-incompatible with the code that uses it", e);
+                    + " is unavailable or binary-incompatible with the code that uses it", e);
         }
     }
 }

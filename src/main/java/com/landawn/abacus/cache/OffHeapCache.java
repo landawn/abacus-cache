@@ -60,6 +60,15 @@ import lombok.experimental.Accessors;
  * <ul>
  * <li>Not designed for tiny objects (&lt; 128 bytes after serialization)</li>
  * <li>Objects are copied, so modifications don't affect cached values</li>
+ * <li>Without Kryo on the classpath (and with no custom serializer), values are serialized as JSON,
+ *     which restores a value's runtime class but not its erased type arguments: the elements of a
+ *     collection or map value come back in their JSON-native forms. JDK collection and map classes
+ *     the JSON parser cannot instantiate come back as their standard interface types, also as an
+ *     array's component type. For example, an {@code EnumSet<TimeUnit>} reads back as a
+ *     {@code Set<String>} (a caller expecting an {@code EnumSet} gets a {@link ClassCastException}),
+ *     an {@code EnumMap} as a {@code Map} with {@code String} keys, and an {@code EnumSet<?>[]} as a
+ *     {@code Set<?>[]}. Other arrays keep their component type and bean properties their declared
+ *     generic types</li>
  * <li>{@link java.nio.ByteBuffer} values store bytes from index 0 to the current position. Reads
  *     return independent writable, array-backed heap buffers for all inputs, including direct,
  *     read-only, and file-mapped buffers. A returned buffer's position and limit both equal the
@@ -176,9 +185,10 @@ public class OffHeapCache<K, V> extends AbstractOffHeapCache<K, V> {
      * }</pre>
      *
      * @param capacityInMB the total off-heap memory to allocate in megabytes. Must be positive.
-     *                     The actual capacity will be capacityInMB * 1048576 bytes.
+     *                     The actual capacity will be {@code capacityInMB * 1048576L} bytes.
      * @throws IllegalArgumentException if {@code capacityInMB} is not positive
-     * @throws OutOfMemoryError if native memory allocation fails
+     * @throws OutOfMemoryError if native memory allocation fails, or if the Java heap cannot hold the
+     *         per-megabyte segment bookkeeping
      * @throws RejectedExecutionException if the maintenance scheduler rejects the maintenance task (this constructor
      *         always schedules one, using a 3000 ms eviction delay)
      * @throws IllegalStateException if the JVM is already shutting down when the cache registers its shutdown hook
@@ -721,7 +731,7 @@ public class OffHeapCache<K, V> extends AbstractOffHeapCache<K, V> {
          * Whether to collect detailed disk I/O timing statistics.
          * When {@code true}, tracks min/max/average read and write times to disk.
          * This has minimal performance overhead and is useful for monitoring disk performance.
-         * Only applies when {@link #offHeapStore} is configured.
+         * Only applies when {@link #offHeapStore(OffHeapStore)} is configured.
          *
          * <p>Default: {@code false}
          */
@@ -738,7 +748,7 @@ public class OffHeapCache<K, V> extends AbstractOffHeapCache<K, V> {
          * Return {@code true} to promote the value from disk to memory.
          * Treat the supplied live {@link ActivityPrint} as read-only. A successful promotion preserves
          * the original TTL deadline, latest access time, idle limit, and access count.
-         * Only applies when {@link #offHeapStore} is configured.
+         * Only applies when {@link #offHeapStore(OffHeapStore)} is configured.
          *
          * <p>Default: {@code null} (automatic promotion disabled)
          */
@@ -750,17 +760,112 @@ public class OffHeapCache<K, V> extends AbstractOffHeapCache<K, V> {
          * <ul>
          * <li>0 - default routing (try memory first, fallback to disk if memory unavailable)</li>
          * <li>1 - memory only (never store to disk, operation fails if memory unavailable)</li>
-         * <li>2 - disk only (always store to disk via {@link #offHeapStore}, skip memory; the value is
-         * also never promoted into memory by {@link #testerForLoadingItemFromDiskToMemory})</li>
+         * <li>2 - disk only (always store to disk via {@link #offHeapStore(OffHeapStore)}, skip memory; the value is
+         * also never promoted into memory by {@link #testerForLoadingItemFromDiskToMemory(TriPredicate)})</li>
          * </ul>
          * The selector is evaluated for every put. Disk routing requires an
-         * {@link #offHeapStore}; without one, disk-only puts return {@code false}.
+         * {@link #offHeapStore(OffHeapStore)}; without one, disk-only puts return {@code false}.
          * Any other return value, including {@code null}, makes the put throw
          * {@link IllegalArgumentException}.
          *
          * <p>Default: {@code null} (default routing behavior)
          */
         private TriFunction<K, V, Integer, Integer> storeSelector;
+
+        /**
+         * Sets the total off-heap memory capacity in megabytes ({@code capacityInMB * 1048576L} bytes).
+         * Must be set to a positive value before calling {@link #build()}.
+         *
+         * @param capacityInMB the total off-heap memory capacity in megabytes
+         * @return this builder
+         */
+        public Builder<K, V> capacityInMB(final int capacityInMB) {
+            this.capacityInMB = capacityInMB;
+            return this;
+        }
+
+        /**
+         * Sets the maximum size of a single memory block in bytes.
+         * Must be {@code 0} (replaced with the default {@code 8192} by {@link #build()}) or between
+         * {@code 1024} and {@code 1,048,576} (rounded up to a multiple of {@code 64} bytes).
+         *
+         * @param maxBlockSizeInBytes the maximum block size in bytes
+         * @return this builder
+         */
+        public Builder<K, V> maxBlockSizeInBytes(final int maxBlockSizeInBytes) {
+            this.maxBlockSizeInBytes = maxBlockSizeInBytes;
+            return this;
+        }
+
+        /**
+         * Sets the delay in milliseconds between background expiration sweeps and empty-segment reclamation passes.
+         * Use {@code 0} or negative to disable background maintenance (lazy expiration on access still applies).
+         *
+         * @param evictDelay the maintenance delay in milliseconds
+         * @return this builder
+         */
+        public Builder<K, V> evictDelay(final long evictDelay) {
+            this.evictDelay = evictDelay;
+            return this;
+        }
+
+        /**
+         * Sets the default time-to-live (TTL) for cache entries in milliseconds.
+         * Use {@code 0} or negative for no default TTL expiration.
+         *
+         * @param defaultLiveTime the default TTL in milliseconds
+         * @return this builder
+         */
+        public Builder<K, V> defaultLiveTime(final long defaultLiveTime) {
+            this.defaultLiveTime = defaultLiveTime;
+            return this;
+        }
+
+        /**
+         * Sets the default maximum idle time for cache entries in milliseconds.
+         * Use {@code 0} or negative for no default idle timeout.
+         *
+         * @param defaultMaxIdleTime the default maximum idle time in milliseconds
+         * @return this builder
+         */
+        public Builder<K, V> defaultMaxIdleTime(final long defaultMaxIdleTime) {
+            this.defaultMaxIdleTime = defaultMaxIdleTime;
+            return this;
+        }
+
+        /**
+         * Sets the fraction in {@code [0.0, 1.0]} of memory-resident entries evicted (LRU first) when a
+         * memory-pressure vacate pass runs; {@code 0.0f} selects the default ({@code 0.2f}).
+         *
+         * @param vacatingFactor the vacating fraction in {@code [0.0, 1.0]}
+         * @return this builder
+         */
+        public Builder<K, V> vacatingFactor(final float vacatingFactor) {
+            this.vacatingFactor = vacatingFactor;
+            return this;
+        }
+
+        /**
+         * Sets the optional disk spillover store, or {@code null} for memory-only mode.
+         *
+         * @param offHeapStore the spillover store, or {@code null}
+         * @return this builder
+         */
+        public Builder<K, V> offHeapStore(final OffHeapStore<K> offHeapStore) {
+            this.offHeapStore = offHeapStore;
+            return this;
+        }
+
+        /**
+         * Sets whether disk read and write timing statistics are recorded when an {@link OffHeapStore} is configured.
+         *
+         * @param statsTimeOnDisk {@code true} to record disk I/O timing statistics, {@code false} otherwise
+         * @return this builder
+         */
+        public Builder<K, V> statsTimeOnDisk(final boolean statsTimeOnDisk) {
+            this.statsTimeOnDisk = statsTimeOnDisk;
+            return this;
+        }
 
         /**
          * Sets the serializer used to convert values to byte streams.
@@ -792,7 +897,7 @@ public class OffHeapCache<K, V> extends AbstractOffHeapCache<K, V> {
 
         /**
          * Sets the predicate used to decide whether an item should be loaded from disk to memory.
-         * It is never consulted for values the {@link #storeSelector} routed disk-only ({@code 2}):
+         * It is never consulted for values the {@link #storeSelector(TriFunction)} routed disk-only ({@code 2}):
          * those always stay on disk.
          *
          * @param testerForLoadingItemFromDiskToMemory the predicate to use

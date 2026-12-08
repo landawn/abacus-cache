@@ -519,6 +519,25 @@ class MemcachedLockTest {
         when(delegate.remove("held")).thenReturn(true);
         assertTrue(lock.tryUnlock("held"));
         assertTrue(lock.unlockQuietly("held"));
+
+        // When close() lands concurrently during an in-flight tryLock or tryUnlock, IllegalStateException
+        // must propagate unwrapped per the documented contract rather than wrapped in RuntimeException.
+        final SpyMemcached<String> closingOnAdd = mock(SpyMemcached.class);
+        final MemcachedLock<String, String> lockClosingOnAdd = lockWithDelegate(closingOnAdd);
+        final IllegalStateException shuttingDown = new IllegalStateException("Shutting down");
+        when(closingOnAdd.add("k", "holder", 1_000L)).thenAnswer(inv -> {
+            lockClosingOnAdd.close();
+            throw shuttingDown;
+        });
+        assertSame(shuttingDown, assertThrows(IllegalStateException.class, () -> lockClosingOnAdd.tryLock("k", "holder", 1_000L)));
+
+        final SpyMemcached<String> closingOnRemove = mock(SpyMemcached.class);
+        final MemcachedLock<String, String> lockClosingOnRemove = lockWithDelegate(closingOnRemove);
+        when(closingOnRemove.remove("k")).thenAnswer(inv -> {
+            lockClosingOnRemove.close();
+            throw shuttingDown;
+        });
+        assertSame(shuttingDown, assertThrows(IllegalStateException.class, () -> lockClosingOnRemove.tryUnlock("k")));
     }
 
     @ParameterizedTest

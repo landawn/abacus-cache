@@ -477,6 +477,151 @@ class JRedisTest {
         verify(mockJedis).del(utf8("legacy"));
     }
 
+    @Test
+    void getBulkBatchesMultiKeyReadsPerShardViaMget() {
+        final com.landawn.abacus.parser.KryoParser kryo = com.landawn.abacus.parser.ParserFactory.createKryoParser();
+        final JRedis<Object> sharded = newShardedCache("127.0.0.1:6379,127.0.0.1:6380");
+        final redis.clients.jedis.RedisClient shard0 = shards.get(0);
+        final redis.clients.jedis.RedisClient shard1 = shards.get(1);
+
+        // Pick three keys landing on shard 0 and one key landing on shard 1 using JRedis's actual shard router.
+        final List<String> shard0Keys = new java.util.ArrayList<>();
+        String shard1Key = null;
+        for (int i = 0; i < 200 && (shard0Keys.size() < 3 || shard1Key == null); i++) {
+            final String candidate = "key-" + i;
+            if (sharded.clientFor(utf8(candidate)) == shard0) {
+                if (shard0Keys.size() < 3) {
+                    shard0Keys.add(candidate);
+                }
+            } else if (shard1Key == null) {
+                shard1Key = candidate;
+            }
+        }
+
+        when(shard0.mget(any(byte[][].class))).thenReturn(java.util.Arrays.asList(kryo.encode("v0"), null, new byte[0]));
+        when(shard1.mget(any(byte[][].class))).thenReturn(java.util.Arrays.asList(kryo.encode("v1")));
+
+        final java.util.Map<String, Object> result = sharded.getBulk(shard0Keys.get(0), shard1Key, shard0Keys.get(1), shard0Keys.get(2), shard0Keys.get(0));
+
+        assertEquals(2, result.size());
+        assertEquals("v0", result.get(shard0Keys.get(0)));
+        assertEquals("v1", result.get(shard1Key));
+        org.junit.jupiter.api.Assertions.assertFalse(result.containsKey(shard0Keys.get(1)));
+        org.junit.jupiter.api.Assertions.assertFalse(result.containsKey(shard0Keys.get(2)));
+        assertEquals(1, invocationCount(shard0, "mget"));
+        assertEquals(0, invocationCount(shard0, "get"));
+        // A shard's sole key is read with MGET as well (see the next test).
+        assertEquals(1, invocationCount(shard1, "mget"));
+        assertEquals(0, invocationCount(shard1, "get"));
+        Mockito.verify(shard1).mget(new byte[][] { utf8(shard1Key) });
+    }
+
+    /**
+     * Regression: a shard's only requested key was read with GET and several keys with MGET. Redis
+     * answers a key holding a non-string value with a WRONGTYPE error for GET but with nil for MGET,
+     * so such a key failed the whole bulk read or read as a miss depending on the other keys in the
+     * request. Every bulk read now uses MGET.
+     */
+    @Test
+    void getBulkReadsASoleShardKeyWithMgetLikeSeveralKeys() {
+        final com.landawn.abacus.parser.KryoParser kryo = com.landawn.abacus.parser.ParserFactory.createKryoParser();
+        when(mockJedis.get(any(byte[].class))).thenThrow(new redis.clients.jedis.exceptions.JedisDataException("WRONGTYPE simulated"));
+        when(mockJedis.mget(any(byte[][].class))).thenAnswer(invocation -> {
+            final java.util.List<byte[]> replies = new ArrayList<>();
+            for (final Object rawKey : invocation.getArguments()) {
+                replies.add(java.util.Arrays.equals((byte[]) rawKey, utf8("hash")) ? null : kryo.encode("value"));
+            }
+            return replies;
+        });
+
+        assertEquals(java.util.Map.of(), cache.getBulk("hash"));
+        assertEquals(java.util.Map.of("string", "value"), cache.getBulk("hash", "string"));
+        assertEquals(0, invocationCount(mockJedis, "get"));
+        assertEquals(2, invocationCount(mockJedis, "mget"));
+    }
+
+    /**
+     * Regression: getBulk and put called the {@code clientFor} hook outside {@code runCommand}, so a
+     * routing override failing with a Jedis exception that carries a consumed interrupt left the
+     * caller's interrupt flag clear, while get (whose clientFor call ran inside runCommand) restored it.
+     */
+    @Test
+    void routingFailureCarryingAConsumedInterruptRestoresTheFlagOnEveryPath() {
+        final JedisException interrupted = new JedisException("interrupted while routing", new InterruptedException());
+        final JRedis<Object> failingRoute = new JRedis<>("localhost:6379") {
+            @Override
+            protected RedisClient clientFor(final byte[] keyBytes) {
+                throw interrupted;
+            }
+        };
+        additionalCaches.add(failingRoute);
+
+        final List<org.junit.jupiter.api.function.Executable> operations = List.of(() -> failingRoute.get("k"), () -> failingRoute.getBulk("k"),
+                () -> failingRoute.getBulk("k", "other"), () -> failingRoute.put("k", "v", 0L), () -> failingRoute.put("k", "v", 60_000L));
+
+        try {
+            for (int i = 0; i < operations.size(); i++) {
+                Thread.interrupted();
+                assertSame(interrupted, assertThrows(JedisException.class, operations.get(i)));
+                assertTrue(Thread.currentThread().isInterrupted(), "operation " + i + " must restore the consumed interrupt");
+            }
+        } finally {
+            Thread.interrupted();
+        }
+    }
+
+    /**
+     * Regression: getBulk grouped keys by the private shard index (or read the sole shard directly)
+     * instead of asking the protected {@code clientFor} hook, so a subclass that overrides routing
+     * wrote a value to one backend and bulk-read it from another: {@code get("k")} found it while
+     * {@code getBulk("k")} returned an empty map.
+     */
+    @Test
+    void getBulkHonorsASubclassRoutingOverride() {
+        final com.landawn.abacus.parser.KryoParser kryo = com.landawn.abacus.parser.ParserFactory.createKryoParser();
+        final RedisClient alternate = Mockito.mock(RedisClient.class);
+        final JRedis<Object> rerouted = new JRedis<>("localhost:6379") {
+            @Override
+            protected RedisClient clientFor(final byte[] keyBytes) {
+                return java.util.Arrays.equals(keyBytes, utf8("k")) ? alternate : super.clientFor(keyBytes);
+            }
+        };
+        additionalCaches.add(rerouted);
+        final RedisClient defaultShard = shards.get(shards.size() - 1);
+
+        when(alternate.get(utf8("k"))).thenReturn(kryo.encode("alternate"));
+        when(alternate.mget(any(byte[][].class))).thenReturn(java.util.Arrays.asList(kryo.encode("alternate")));
+        when(defaultShard.mget(any(byte[][].class))).thenReturn(java.util.Arrays.asList(kryo.encode("default")));
+
+        assertEquals("alternate", rerouted.get("k"));
+        assertEquals(java.util.Map.of("k", "alternate"), rerouted.getBulk("k"));
+        assertEquals(java.util.Map.of("k", "alternate", "other", "default"), rerouted.getBulk("k", "other"));
+        Mockito.verify(alternate, Mockito.times(2)).mget(new byte[][] { utf8("k") });
+        Mockito.verify(defaultShard).mget(new byte[][] { utf8("other") });
+    }
+
+    @Test
+    void constructorRestoresInterruptFlagAndRejectsInvalidTimeoutBeforeResolving() {
+        assertThrows(IllegalArgumentException.class, () -> new JRedis<>("unresolvable-host.invalid:6379", 0));
+
+        final JedisException interruptedFailure = new JedisException("interrupted", new InterruptedException());
+        ctorIntercept.close();
+        try {
+            ctorIntercept = Mockito.mockConstruction(RedisClient.class, (client, ctx) -> {
+                Thread.interrupted(); // simulate consumed interrupt
+                throw interruptedFailure;
+            });
+            Thread.interrupted();
+            final RuntimeException thrown = assertThrows(RuntimeException.class, () -> new JRedis<>("127.0.0.1:6379", 1000));
+            assertSame(interruptedFailure, thrown.getCause());
+            assertTrue(Thread.currentThread().isInterrupted());
+        } finally {
+            Thread.interrupted();
+            ctorIntercept.close();
+            ctorIntercept = Mockito.mockConstruction(RedisClient.class, (poolMock, context) -> shards.add(poolMock));
+        }
+    }
+
     /**
      * Builds a multi-node {@link JRedis} and resets {@link #shards} first so that
      * {@code shards.get(0)} / {@code shards.get(1)} line up with the new cache's shard order.

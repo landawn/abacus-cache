@@ -15,21 +15,39 @@
 package com.landawn.abacus.cache;
 
 import java.io.ByteArrayInputStream;
+import java.lang.reflect.Array;
+import java.lang.reflect.Modifier;
 import java.nio.ByteBuffer;
+import java.nio.charset.StandardCharsets;
 import java.util.ArrayDeque;
 import java.util.ArrayList;
+import java.util.Arrays;
 import java.util.BitSet;
+import java.util.Collection;
 import java.util.Collections;
 import java.util.Deque;
 import java.util.HashSet;
 import java.util.IdentityHashMap;
-import java.util.Iterator;
 import java.util.LinkedHashMap;
+import java.util.LinkedHashSet;
 import java.util.List;
 import java.util.Map;
+import java.util.NavigableMap;
+import java.util.NavigableSet;
+import java.util.Queue;
 import java.util.Set;
+import java.util.SortedMap;
+import java.util.SortedSet;
 import java.util.TreeMap;
+import java.util.TreeSet;
+import java.util.concurrent.BlockingDeque;
+import java.util.concurrent.BlockingQueue;
 import java.util.concurrent.ConcurrentHashMap;
+import java.util.concurrent.ConcurrentMap;
+import java.util.concurrent.ConcurrentNavigableMap;
+import java.util.concurrent.ConcurrentSkipListMap;
+import java.util.concurrent.LinkedBlockingDeque;
+import java.util.concurrent.LinkedTransferQueue;
 import java.util.concurrent.RejectedExecutionException;
 import java.util.concurrent.ScheduledExecutorService;
 import java.util.concurrent.ScheduledFuture;
@@ -37,11 +55,13 @@ import java.util.concurrent.ScheduledThreadPoolExecutor;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicIntegerFieldUpdater;
+import java.util.concurrent.atomic.AtomicLong;
 import java.util.concurrent.atomic.LongAdder;
 import java.util.concurrent.locks.ReentrantReadWriteLock;
 import java.util.function.BiConsumer;
 import java.util.function.BiFunction;
 
+import com.landawn.abacus.annotation.MayReturnNull;
 import com.landawn.abacus.cache.OffHeapCacheStats.MinMaxAvg;
 import com.landawn.abacus.logging.Logger;
 import com.landawn.abacus.parser.Parser;
@@ -127,7 +147,12 @@ import com.landawn.abacus.util.function.TriPredicate;
  * read-only status, and the original file mapping are not preserved. Use {@code ByteBuffer} as the
  * cache's buffer value type; {@code V = MappedByteBuffer} is unsupported because the
  * {@link java.nio.MappedByteBuffer} subtype is not preserved. All other types go through the configured
- * serializer/deserializer, defaulting to Kryo when available, otherwise JSON. For disk reads that
+ * serializer/deserializer, defaulting to Kryo when available, otherwise JSON (which restores a
+ * value's runtime class but not its erased type arguments: the elements of a collection or map value
+ * come back in their JSON-native forms, and JDK collection and map classes the parser cannot
+ * instantiate come back as their standard interface types, so for example an
+ * {@code EnumSet<TimeUnit>} reads back as a {@code Set<String>}; other arrays keep their component
+ * type and bean properties their declared generic types). For disk reads that
  * may be promoted to memory, the deserializer receives a private copy so even an in-place decoder
  * cannot alter the bytes installed in the memory tier.
  *
@@ -143,11 +168,17 @@ abstract class AbstractOffHeapCache<K, V> extends AbstractCache<K, V> {
     /** Default fraction of entries evicted by a vacate pass triggered by memory pressure. */
     static final float DEFAULT_VACATING_FACTOR = 0.2f;
 
+    private static final boolean KRYO_AVAILABLE = ParserFactory.isKryoParserAvailable();
+
+    private static final Type<byte[]> BYTE_ARRAY_TYPE = N.typeOf(byte[].class);
+
+    private static final Type<ByteBuffer> BYTE_BUFFER_TYPE = N.typeOf(ByteBuffer.class);
+
     /**
      * Default parser used for serialization when no custom serializer is configured.
      * Uses Kryo if it is on the classpath, otherwise falls back to JSON.
      */
-    static final Parser<?, ?> PARSER = ParserFactory.isKryoParserAvailable() ? ParserFactory.createKryoParser() : ParserFactory.createJsonParser();
+    static final Parser<?, ?> PARSER = KRYO_AVAILABLE ? ParserFactory.createKryoParser() : ParserFactory.createJsonParser();
 
     /** Default serializer used when no custom serializer is configured. Delegates to {@link #PARSER}. */
     static final BiConsumer<Object, ByteArrayOutputStream> SERIALIZER = PARSER::serialize;
@@ -162,10 +193,181 @@ abstract class AbstractOffHeapCache<K, V> extends AbstractCache<K, V> {
             return bytes;
         } else if (type.isByteBuffer()) {
             return ByteBufferType.valueOf(bytes);
-        } else {
+        } else if (KRYO_AVAILABLE) {
             return PARSER.deserialize(new ByteArrayInputStream(bytes), type.javaType());
+        } else {
+            return deserializeJsonFallback(PARSER, bytes, type);
         }
     };
+
+    /**
+     * Deserializes a JSON-encoded cache value when Kryo is unavailable, resolving enum constants and
+     * mapping JDK collection and map classes the JSON parser cannot instantiate (non-public wrappers
+     * and immutable collections such as {@code List.of(...)}, abstract classes such as
+     * {@code EnumSet}, and classes without a public no-argument constructor such as {@code EnumMap})
+     * to their standard collection/map interfaces, also as an array's component type. An array
+     * declared with a collection or map interface the parser cannot instantiate (one newer than the
+     * classic {@code java.util} interfaces, such as {@code SequencedSet}) is read as an array of a
+     * class implementing it ({@code LinkedHashSet[]}) and then copied into an array of the declared
+     * type, so it keeps its component type like any other array.
+     *
+     * <p>Best effort beyond the runtime class: the cache records only a value's runtime class, whose
+     * type arguments are erased, so the elements of a collection or map value (including collections
+     * held in an array value) come back in their JSON-native forms ({@code String}, numbers,
+     * {@code Boolean}, {@code List}, {@code Map}). For example, an {@code EnumSet<TimeUnit>} reads
+     * back as a {@code Set<String>}, an {@code EnumMap} as a {@code Map} with {@code String} keys,
+     * and an {@code EnumSet<?>[]} as a {@code Set<?>[]}. An array otherwise keeps its component type
+     * ({@code TimeUnit[]} round-trips) and a bean's properties keep their declared generic types. Put
+     * Kryo on the classpath, or configure a serializer/deserializer, for such values.
+     */
+    static Object deserializeJsonFallback(final Parser<?, ?> jsonParser, final byte[] bytes, final Type<?> type) {
+        final Class<?> rawType = type.javaType();
+        if (Enum.class.isAssignableFrom(rawType)) {
+            final Class<?> enumType = rawType.isEnum() ? rawType : rawType.getSuperclass();
+            // Bug fix: Enum.valueOf knows only constant names, but the JSON writer emits a constant's
+            // JSON name (@JsonXmlField, @JSONField or @JsonProperty), which the enum's own Type
+            // resolves, together with ordinals and annotated values.
+            return N.typeOf(enumType).valueOf(readJsonScalar(jsonParser, bytes));
+        }
+
+        final Class<?> targetType = jsonTargetClass(rawType);
+        final Object value = jsonParser.deserialize(new ByteArrayInputStream(bytes), targetType);
+        return targetType == rawType ? value : restoreDeclaredArrayType(value, rawType);
+    }
+
+    /**
+     * Copies an array read with a stand-in component type into an array of the declared type, when
+     * every element fits it: bug fix, a {@code SequencedCollection<?>[]} read back as an
+     * {@code ArrayList[]} rejected other implementations with {@code ArrayStoreException}. An array
+     * whose stand-in type does not fit the declared one (e.g. {@code Set[]} for {@code EnumSet[]}) is
+     * returned as read. Nested arrays are restored at every level.
+     */
+    private static Object restoreDeclaredArrayType(final Object value, final Class<?> declaredType) {
+        if (value == null || !declaredType.isArray() || value.getClass() == declaredType || !declaredType.isInstance(value)) {
+            return value;
+        }
+
+        final Class<?> componentType = declaredType.getComponentType();
+        final int length = Array.getLength(value);
+        final Object restored = Array.newInstance(componentType, length);
+
+        for (int i = 0; i < length; i++) {
+            Array.set(restored, i, restoreDeclaredArrayType(Array.get(value, i), componentType));
+        }
+
+        return restored;
+    }
+
+    /**
+     * Decodes a top-level JSON scalar (a quoted string, with any escapes, or a bare token such as a
+     * number) by parsing it as the only element of a JSON array.
+     *
+     * @throws IllegalArgumentException if {@code bytes} do not hold exactly one JSON scalar
+     */
+    private static String readJsonScalar(final Parser<?, ?> jsonParser, final byte[] bytes) throws IllegalArgumentException {
+        final byte[] array = new byte[bytes.length + 2];
+        array[0] = '[';
+        System.arraycopy(bytes, 0, array, 1, bytes.length);
+        array[array.length - 1] = ']';
+
+        final String[] tokens = jsonParser.deserialize(new ByteArrayInputStream(array), String[].class);
+
+        if (tokens == null || tokens.length != 1) {
+            throw new IllegalArgumentException("Expected a single JSON enum token, but found: " + new String(bytes, StandardCharsets.UTF_8));
+        }
+
+        return tokens[0];
+    }
+
+    /** The classic collection and map interfaces the JSON parser instantiates itself. */
+    private static final Set<Class<?>> JSON_READABLE_INTERFACES = Set.of(Collection.class, List.class, Set.class, SortedSet.class, NavigableSet.class,
+            Queue.class, Deque.class, BlockingQueue.class, BlockingDeque.class, Map.class, SortedMap.class, NavigableMap.class, ConcurrentMap.class,
+            ConcurrentNavigableMap.class);
+
+    /**
+     * Concrete classes, in order of preference, that stand in for any other java.util collection or
+     * map interface: the first one implementing the interface is used.
+     */
+    private static final List<Class<?>> JSON_INTERFACE_IMPLEMENTATIONS = List.of(ArrayList.class, LinkedHashSet.class, TreeSet.class, ArrayDeque.class,
+            LinkedBlockingDeque.class, LinkedTransferQueue.class, LinkedHashMap.class, TreeMap.class, ConcurrentHashMap.class, ConcurrentSkipListMap.class);
+
+    /** The class the JSON parser is asked for, per value class; computed once per class (it reflects). */
+    private static final ClassValue<Class<?>> JSON_TARGET_CLASSES = new ClassValue<>() {
+        @Override
+        protected Class<?> computeValue(final Class<?> type) {
+            return computeJsonTargetClass(type);
+        }
+    };
+
+    private static Class<?> jsonTargetClass(final Class<?> rawType) {
+        return JSON_TARGET_CLASSES.get(rawType);
+    }
+
+    private static Class<?> computeJsonTargetClass(final Class<?> rawType) {
+        if (rawType.isArray()) {
+            // Bug fix: an array of such a class (e.g. EnumSet<?>[]) was written fine but failed to
+            // read back, the parser being unable to create its elements; map the component type too.
+            final Class<?> component = rawType.getComponentType();
+            final Class<?> mappedComponent = jsonTargetClass(component);
+            return mappedComponent == component ? rawType : mappedComponent.arrayType();
+        }
+
+        if (rawType.isInterface()) {
+            // Only an array's component type can be an interface (a value's runtime class is not).
+            // Bug fix: the parser instantiates the classic collection/map interfaces but not newer
+            // ones (SequencedCollection, SequencedSet, SequencedMap, TransferQueue), so such an array
+            // was written fine but failed to read back. Map them to a concrete class implementing
+            // them: the array stays assignable to the declared type, and insertion order is kept.
+            if (rawType.getPackageName().startsWith("java.util") && (Collection.class.isAssignableFrom(rawType) || Map.class.isAssignableFrom(rawType))
+                    && !JSON_READABLE_INTERFACES.contains(rawType)) {
+                for (final Class<?> implementation : JSON_INTERFACE_IMPLEMENTATIONS) {
+                    if (rawType.isAssignableFrom(implementation)) {
+                        return implementation;
+                    }
+                }
+            }
+
+            return rawType;
+        }
+
+        // java.util collection/map implementations the JSON parser cannot instantiate: non-public or
+        // enclosed ones (ImmutableCollections$ListN, Collections$UnmodifiableList, Arrays$ArrayList,
+        // etc.) and, bug fix, abstract ones (EnumSet) or ones without a public no-argument constructor
+        // (EnumMap, whose read failed for want of an enum key type). Map them to their standard
+        // public interfaces.
+        if (rawType.getPackageName().startsWith("java.util")
+                && (!Modifier.isPublic(rawType.getModifiers()) || rawType.getEnclosingClass() != null || Modifier.isAbstract(rawType.getModifiers())
+                        || !hasPublicNoArgConstructor(rawType))) {
+            if (SortedSet.class.isAssignableFrom(rawType)) {
+                return SortedSet.class;
+            } else if (Set.class.isAssignableFrom(rawType)) {
+                return Set.class;
+            } else if (List.class.isAssignableFrom(rawType)) {
+                return List.class;
+            } else if (Queue.class.isAssignableFrom(rawType)) {
+                return Queue.class;
+            } else if (Collection.class.isAssignableFrom(rawType)) {
+                // Bug fix: a plain Collection wrapper (Collections.unmodifiableCollection,
+                // synchronizedCollection, checkedCollection) was passed through unmapped and failed
+                // on read with "no default constructor" after a successful put.
+                return List.class;
+            } else if (SortedMap.class.isAssignableFrom(rawType)) {
+                return SortedMap.class;
+            } else if (Map.class.isAssignableFrom(rawType)) {
+                return Map.class;
+            }
+        }
+        return rawType;
+    }
+
+    private static boolean hasPublicNoArgConstructor(final Class<?> type) {
+        try {
+            type.getConstructor();
+            return true;
+        } catch (final NoSuchMethodException | SecurityException e) {
+            return false;
+        }
+    }
 
     /** Size of each memory segment in bytes (1 MB). */
     static final int SEGMENT_SIZE = 1024 * 1024;
@@ -279,10 +481,16 @@ abstract class AbstractOffHeapCache<K, V> extends AbstractCache<K, V> {
     private final BitSet dedicatedSegments;
     private final Segment[] segments;
     /**
-     * Per size class, only the dedicated segments with free slots; full segments stay indexed by
-     * dedicatedSegments. A class's queue is created on its first use and is {@code null} until then.
+     * Per size class, the head and tail of its vacancy list: only the dedicated segments with free
+     * slots, linked through {@link Segment#prev}/{@link Segment#next}; full segments are unlinked and
+     * stay indexed by dedicatedSegments. The list is intrusive so that linking and unlinking never
+     * allocate. Bug fix: an {@code ArrayDeque} stores an added element BEFORE growing its array, so
+     * an OutOfMemoryError from that growth left the deque reading as empty to {@code isEmpty()} and
+     * its iterator while {@code peekFirst()} still returned the element; a still-full segment then
+     * became the class's allocation head and handed out a slot past its own end.
      */
-    private final Deque<Segment>[] segmentQueues;
+    private final Segment[] vacancyHeads;
+    private final Segment[] vacancyTails;
     /** Lower bound for the next free-segment scan. */
     private int nextFreeSegmentHint = 0;
     /** Number of dedicated segments with no occupied slot; lets reclamation skip a futile scan. */
@@ -432,10 +640,10 @@ abstract class AbstractOffHeapCache<K, V> extends AbstractCache<K, V> {
         segments = new Segment[(int) (capacityInBytes / SEGMENT_SIZE)];
         dedicatedSegments = new BitSet(segments.length);
 
-        // Queues are created on first use (see vacancyQueueOf): most of the possible size classes
-        // (up to 16384 per cache) are never used.
-        segmentQueues = new Deque[this.maxBlockSize / MIN_BLOCK_SIZE];
-        classesWithEmptySegments = new BitSet(segmentQueues.length);
+        // One head and one tail reference per possible size class (up to 16384 per cache).
+        vacancyHeads = new Segment[this.maxBlockSize / MIN_BLOCK_SIZE];
+        vacancyTails = new Segment[vacancyHeads.length];
+        classesWithEmptySegments = new BitSet(vacancyHeads.length);
 
         baseAddress = allocate(capacityInBytes);
 
@@ -478,7 +686,7 @@ abstract class AbstractOffHeapCache<K, V> extends AbstractCache<K, V> {
         lifecycleLock.readLock().lock();
         try {
             if (!closed) {
-                sweepExpiredEntries();
+                sweepExpiredEntries(false);
                 reclaimEmptySegments();
             }
         } catch (final Throwable e) {
@@ -576,6 +784,7 @@ abstract class AbstractOffHeapCache<K, V> extends AbstractCache<K, V> {
      * @throws RuntimeException if the backing-store read, value deserialization, promotion predicate,
      *         or native-memory copy throws an unchecked exception
      */
+    @MayReturnNull
     @Override
     public V getOrNull(final K key) throws IllegalStateException, IllegalArgumentException, RuntimeException {
         lifecycleLock.readLock().lock();
@@ -887,7 +1096,9 @@ abstract class AbstractOffHeapCache<K, V> extends AbstractCache<K, V> {
         final long effectiveMaxIdleTime = maxIdleTime > 0 ? maxIdleTime : Long.MAX_VALUE;
 
         @SuppressWarnings("unchecked")
-        final Type<V> type = N.typeOf((Class<V>) value.getClass());
+        final Type<V> type = value instanceof byte[] ? (Type<V>) BYTE_ARRAY_TYPE
+                : value instanceof ByteBuffer ? (Type<V>) BYTE_BUFFER_TYPE
+                        : value instanceof final Enum<?> enumValue ? (Type<V>) N.typeOf(enumValue.getDeclaringClass()) : N.typeOf((Class<V>) value.getClass());
 
         ByteArrayOutputStream os = null;
 
@@ -897,13 +1108,14 @@ abstract class AbstractOffHeapCache<K, V> extends AbstractCache<K, V> {
             final int size;
             final boolean isPrivateByteArray;
 
-            if (type.isPrimitiveByteArray()) {
+            if (type == BYTE_ARRAY_TYPE) {
                 bytes = (byte[]) value;
                 bytesOffset = 0;
                 size = bytes.length;
                 isPrivateByteArray = false;
-            } else if (type.isByteBuffer()) {
+            } else if (type == BYTE_BUFFER_TYPE) {
                 final ByteBuffer bb = (ByteBuffer) value;
+                final int pos = bb.position();
 
                 if (bb.hasArray()) {
                     // Heap-backed writable ByteBuffer: copy directly from its backing array into
@@ -911,16 +1123,17 @@ abstract class AbstractOffHeapCache<K, V> extends AbstractCache<K, V> {
                     // takes a private copy when spilling to disk).
                     bytes = bb.array();
                     bytesOffset = bb.arrayOffset();
-                    size = bb.position();
+                    size = pos;
                     isPrivateByteArray = false;
                 } else {
-                    // Moving a buffer's position to zero to read [0, position) would invalidate its
-                    // mark. Operate on a duplicate so put() is observationally read-only for the
-                    // caller's buffer, independent of how ByteBufferType reads it. The result is a new,
-                    // exactly sized array that nothing else references (see putToDisk).
-                    bytes = ByteBufferType.byteArrayOf(bb.duplicate());
+                    // Absolute bulk get reads [0, position) directly without mutating position,
+                    // limit, or mark and without allocating a duplicate ByteBuffer wrapper.
+                    bytes = pos == 0 ? N.EMPTY_BYTE_ARRAY : new byte[pos];
+                    if (pos > 0) {
+                        bb.get(0, bytes, 0, pos);
+                    }
                     bytesOffset = 0;
-                    size = bytes.length;
+                    size = pos;
                     isPrivateByteArray = true;
                 }
             } else {
@@ -941,10 +1154,11 @@ abstract class AbstractOffHeapCache<K, V> extends AbstractCache<K, V> {
 
             if (canBeStoredInMemory) {
                 final boolean singleSlot = size <= maxBlockSize;
-                // Bug fix: allocated before any slot is reserved. Created after createMemoryEntry, an
-                // OutOfMemoryError here escaped before the cleanup below and stranded the new entry's
-                // slots until close().
+                // Bug fix: both holders are allocated before any slot is reserved. Created after
+                // createMemoryEntry, an OutOfMemoryError here escaped before the cleanup below and
+                // stranded the new entry's slots until close().
                 final boolean[] installed = { false };
+                final Throwable[] deferredReleaseFailure = new Throwable[1];
                 final long firstSlot;
                 final long[] extraSlots;
 
@@ -962,7 +1176,17 @@ abstract class AbstractOffHeapCache<K, V> extends AbstractCache<K, V> {
                     try {
                         entries.compute(key, (k, old) -> {
                             if (old != null) {
-                                free(k, old, FreeCause.REPLACED, true);
+                                try {
+                                    free(k, old, FreeCause.REPLACED, true);
+                                } catch (final Throwable releaseFailure) {
+                                    // free() marks a memory-backed prior freed and reverses its counters
+                                    // before rethrowing a slot-release failure; complete the replacement
+                                    // so neither entry is lost, then surface the failure after compute.
+                                    if (!old.freed) {
+                                        rethrowUnchecked(releaseFailure);
+                                    }
+                                    deferredReleaseFailure[0] = releaseFailure;
+                                }
                             }
 
                             install(entry);
@@ -970,6 +1194,9 @@ abstract class AbstractOffHeapCache<K, V> extends AbstractCache<K, V> {
                             return entry;
                         });
                     } catch (final Throwable e) {
+                        if (deferredReleaseFailure[0] != null && deferredReleaseFailure[0] != e) {
+                            e.addSuppressed(deferredReleaseFailure[0]);
+                        }
                         // Throwable, as in runMaintenance: code written in Kotlin (or using sneaky
                         // throws) can throw a checked exception undeclared, and it must not strand the
                         // slots either. Rethrown afterwards, so nothing is swallowed.
@@ -992,6 +1219,11 @@ abstract class AbstractOffHeapCache<K, V> extends AbstractCache<K, V> {
                     }
 
                     putCount.increment();
+
+                    if (deferredReleaseFailure[0] != null) {
+                        rethrowUnchecked(deferredReleaseFailure[0]);
+                    }
+
                     return true;
                 }
             }
@@ -1101,8 +1333,10 @@ abstract class AbstractOffHeapCache<K, V> extends AbstractCache<K, V> {
                             retireOverwrittenDiskEntry(k, old, e);
 
                             if (!old.freed) {
-                                // Even the store-free fallback failed (e.g. an OOM while recording
-                                // the key), so old is still live: abort with the mapping unchanged.
+                                // Defensive: the store-free retirement (free(..., false)) has no
+                                // failing step before it marks old freed, and recording the orphaned
+                                // key runs only after it. Should old still be live, abort with the
+                                // mapping unchanged rather than drop a live entry.
                                 rethrowUnchecked(e);
                             }
 
@@ -1123,7 +1357,14 @@ abstract class AbstractOffHeapCache<K, V> extends AbstractCache<K, V> {
                     final Entry<V> entry = new Entry<>(type, size, liveTime, maxIdleTime, diskOnly);
 
                     if (old != null) {
-                        free(k, old, FreeCause.REPLACED, true);
+                        try {
+                            free(k, old, FreeCause.REPLACED, true);
+                        } catch (final Throwable releaseFailure) {
+                            if (!old.freed) {
+                                rethrowUnchecked(releaseFailure);
+                            }
+                            deferredFailure[0] = releaseFailure;
+                        }
                     }
 
                     install(entry);
@@ -1132,6 +1373,9 @@ abstract class AbstractOffHeapCache<K, V> extends AbstractCache<K, V> {
                 }
             });
         } catch (final Throwable e) {
+            if (deferredFailure[0] != null && deferredFailure[0] != e) {
+                e.addSuppressed(deferredFailure[0]);
+            }
             // Throwable for the same reason as doPut's memory path; rethrown afterwards.
             if (installed[0] != null) {
                 final boolean[] stored = { false };
@@ -1148,7 +1392,7 @@ abstract class AbstractOffHeapCache<K, V> extends AbstractCache<K, V> {
                     try {
                         removeStoreBytesIfUnowned(key);
                     } catch (final Throwable cleanupFailure) {
-                        recordOrphanedStoreKey(key);
+                        recordOrphanedStoreKeyAfter(key, cleanupFailure);
                         throw cleanupFailure;
                     }
                 });
@@ -1158,7 +1402,10 @@ abstract class AbstractOffHeapCache<K, V> extends AbstractCache<K, V> {
         }
 
         if (deferredFailure[0] != null) {
-            // The prior mapping and its overwritten bytes were retired inside the compute.
+            if (installed[0] != null) {
+                recordDiskPut(writeMillis[0]);
+            }
+            // The prior mapping was retired inside the compute; surface the deferred failure.
             rethrowUnchecked(deferredFailure[0]);
         }
 
@@ -1202,7 +1449,7 @@ abstract class AbstractOffHeapCache<K, V> extends AbstractCache<K, V> {
                 try {
                     offHeapStore.remove(key);
                 } catch (final Throwable cleanupFailure) {
-                    recordOrphanedStoreKey(key);
+                    recordOrphanedStoreKeyAfter(key, cleanupFailure);
                     throw cleanupFailure;
                 }
             });
@@ -1547,15 +1794,43 @@ abstract class AbstractOffHeapCache<K, V> extends AbstractCache<K, V> {
      * per-key compute, immediately before the entry is returned as the new mapping.
      */
     private void install(final Entry<V> entry) {
-        if (entry.isMemory()) {
-            totalOccupiedMemorySize.add(occupiedMemoryOf(entry.size));
-        } else {
-            sizeOnDisk.increment();
-            dataSizeOnDisk.add(entry.size);
-        }
+        final boolean isMemory = entry.isMemory();
+        final long occupied = isMemory ? occupiedMemoryOf(entry.size) : 0L;
+        int stage = 0;
 
-        totalDataSize.add(entry.size);
-        entryCount.increment();
+        try {
+            if (isMemory) {
+                totalOccupiedMemorySize.add(occupied);
+                stage = 1;
+            } else {
+                sizeOnDisk.increment();
+                stage = 2;
+                dataSizeOnDisk.add(entry.size);
+                stage = 3;
+            }
+
+            totalDataSize.add(entry.size);
+            stage = 4;
+            entryCount.increment();
+        } catch (final Throwable e) {
+            // Roll back partial LongAdder updates if cell allocation throws OutOfMemoryError.
+            if (stage >= 4) {
+                totalDataSize.add(-entry.size);
+            }
+            if (isMemory) {
+                if (stage >= 1) {
+                    totalOccupiedMemorySize.add(-occupied);
+                }
+            } else {
+                if (stage >= 3) {
+                    dataSizeOnDisk.add(-entry.size);
+                }
+                if (stage >= 2) {
+                    sizeOnDisk.decrement();
+                }
+            }
+            throw e;
+        }
     }
 
     /**
@@ -1703,7 +1978,7 @@ abstract class AbstractOffHeapCache<K, V> extends AbstractCache<K, V> {
             try {
                 removeStoreBytesIfUnowned(key);
             } catch (final Throwable e) {
-                recordOrphanedStoreKey(key);
+                recordOrphanedStoreKeyAfter(key, e);
                 throw e;
             }
         }
@@ -1750,6 +2025,28 @@ abstract class AbstractOffHeapCache<K, V> extends AbstractCache<K, V> {
                 + "hashCode, equals, or compareTo keeps failing, or a failing OffHeapStore.remove, is retaining them");
     }
 
+    /**
+     * Records {@code key} after removing its store bytes failed with {@code removalFailure}, which the
+     * caller rethrows. A failure to record the key (e.g. an {@link OutOfMemoryError} growing the set)
+     * is attached to {@code removalFailure} as suppressed instead of replacing it, so the store's own
+     * error always reaches the put's failure; the bytes are then untracked until the key is rewritten.
+     */
+    private void recordOrphanedStoreKeyAfter(final K key, final Throwable removalFailure) {
+        try {
+            recordOrphanedStoreKey(key);
+        } catch (final Throwable recordFailure) {
+            if (recordFailure != removalFailure) {
+                removalFailure.addSuppressed(recordFailure);
+            }
+        }
+    }
+
+    private static void addSuppressedIfDistinct(final Throwable primary, final Throwable other) {
+        if (other != null && other != primary) {
+            primary.addSuppressed(other);
+        }
+    }
+
     private List<K> drainOrphanedStoreKeys() {
         synchronized (orphanedStoreKeys) {
             if (orphanedStoreKeys.isEmpty()) {
@@ -1766,8 +2063,14 @@ abstract class AbstractOffHeapCache<K, V> extends AbstractCache<K, V> {
      * Retries the guarded removal for every recorded key. A key that fails again stays recorded.
      * Failures other than the first {@link Error} are reported by one summary warning per call, so
      * a set of persistently failing keys does not log a line per key on every clear(); the first
-     * Error is rethrown once every key has been tried. The high-water warning mark restarts only
-     * once the set is empty: re-recording keys that keep failing must not repeat its warnings.
+     * Error is rethrown once every key has been tried. A failure to re-record a key (e.g. an
+     * {@link OutOfMemoryError} growing the set) aborts the retry instead, re-inserts that key and the
+     * unprocessed ones best-effort, and is thrown carrying that key's removal failure plus the first
+     * earlier {@link Error} and the first earlier other removal failure, if any, as suppressed. As in
+     * the summary warning, later removal failures are not kept, so a large set of failing keys cannot
+     * pile thousands of suppressed exceptions onto a failure that is likely an OutOfMemoryError.
+     * The high-water warning mark restarts only once the set is empty: re-recording keys that keep
+     * failing must not repeat its warnings.
      */
     private void retryOrphanedStoreKeys() {
         final List<K> keys;
@@ -1783,25 +2086,55 @@ abstract class AbstractOffHeapCache<K, V> extends AbstractCache<K, V> {
         Error error = null;
         Throwable firstFailure = null;
         int failedCount = 0;
+        int index = 0;
 
         try {
-            for (final K key : keys) {
+            while (index < keys.size()) {
+                final K key = keys.get(index);
                 try {
                     removeStoreBytesIfUnowned(key);
                 } catch (final Throwable e) {
-                    recordOrphanedStoreKey(key);
+                    try {
+                        recordOrphanedStoreKey(key);
+                    } catch (final Throwable recordFailure) {
+                        // Bug fix: the bookkeeping failure aborts the retry (the finally re-inserts this
+                        // key and the unprocessed ones) and used to reach the caller alone. It now
+                        // carries this key's removal failure and the first earlier Error and other
+                        // failure (bounded, like the summary warning) as suppressed.
+                        addSuppressedIfDistinct(recordFailure, e);
+                        if (error != e) {
+                            addSuppressedIfDistinct(recordFailure, error);
+                        }
+                        if (firstFailure != e) {
+                            addSuppressedIfDistinct(recordFailure, firstFailure);
+                        }
+                        throw recordFailure;
+                    }
+
                     failedCount++;
 
                     if (e instanceof final Error err && error == null) {
                         error = err;
-                    } else if (firstFailure == null) {
+                    } else if (firstFailure == null && e != error) {
+                        // Bug fix: a store that rethrows one Error instance filled both slots with it,
+                        // so the first distinct failure was lost (and attached twice on an abort).
                         firstFailure = e;
                     }
                 }
+                index++;
             }
         } finally {
             synchronized (orphanedStoreKeys) {
                 orphanedStoreKeysInRetry -= keys.size();
+
+                // Re-insert any keys not yet processed if re-recording threw mid-loop (e.g. OutOfMemoryError).
+                for (int i = index; i < keys.size(); i++) {
+                    try {
+                        orphanedStoreKeys.add(keys.get(i));
+                    } catch (final Throwable ignored) {
+                        // Best-effort preservation under severe memory exhaustion.
+                    }
+                }
 
                 if (orphanedStoreKeys.isEmpty() && orphanedStoreKeysInRetry == 0) {
                     orphanedStoreKeysWarnAt = ORPHANED_STORE_KEYS_WARN_THRESHOLD;
@@ -1883,19 +2216,23 @@ abstract class AbstractOffHeapCache<K, V> extends AbstractCache<K, V> {
     }
 
     /**
-     * Removes and frees every expired entry. Called by the periodic maintenance pass. An entry whose
-     * removal fails (a throwing key method, or an {@link Error} from the store's {@code remove}) stays
-     * in place for the next pass; the sweep goes on with the remaining entries and reports such
-     * failures by one summary warning.
+     * Removes and frees every expired entry. An entry whose removal fails (a throwing key method, or
+     * an {@link Error} from the store's {@code remove}) stays in place for the next pass; the sweep
+     * goes on with the remaining entries and reports such failures by one summary warning.
+     *
+     * @param memoryOnly {@code true} for the vacate pass, which sweeps only memory-resident entries:
+     *                   removing a disk-backed entry frees no native memory, and its store
+     *                   {@code remove} (disk I/O) would only delay the eviction that relieves the
+     *                   pressure. The periodic maintenance pass passes {@code false}.
      */
-    private void sweepExpiredEntries() {
+    private void sweepExpiredEntries(final boolean memoryOnly) {
         Throwable firstFailure = null;
         int failedCount = 0;
 
         for (final Map.Entry<K, Entry<V>> mapEntry : entries.entrySet()) {
             final Entry<V> entry = mapEntry.getValue();
 
-            if (!entry.freed && entry.activityPrint.isExpired()) {
+            if (!entry.freed && (!memoryOnly || entry.isMemory()) && entry.activityPrint.isExpired()) {
                 try {
                     removeIfCurrent(mapEntry.getKey(), entry, FreeCause.EXPIRED);
                 } catch (final Throwable e) {
@@ -1945,7 +2282,17 @@ abstract class AbstractOffHeapCache<K, V> extends AbstractCache<K, V> {
                 lifecycleLock.readLock().lock();
                 try {
                     if (!closed) {
-                        evictLeastRecentlyAccessed();
+                        // Reclaim already-expired memory entries first so caches with evictDelay <= 0
+                        // do not evict live working-set entries when expired entries already satisfy
+                        // the target memory reduction. Expired disk entries are left to the
+                        // maintenance pass (or to their next read): they free no native memory.
+                        final long occupiedBeforeSweep = Math.max(0L, totalOccupiedMemorySize.sum());
+                        sweepExpiredEntries(true);
+                        final long freedBySweep = occupiedBeforeSweep - Math.max(0L, totalOccupiedMemorySize.sum());
+
+                        if (occupiedBeforeSweep == 0L || freedBySweep < Math.max(1L, (long) (occupiedBeforeSweep * (double) vacatingFactor))) {
+                            evictLeastRecentlyAccessed();
+                        }
                         reclaimEmptySegments();
                     }
                 } catch (final Throwable e) {
@@ -1984,33 +2331,48 @@ abstract class AbstractOffHeapCache<K, V> extends AbstractCache<K, V> {
      * warning.
      */
     private void evictLeastRecentlyAccessed() {
-        // Each candidate carries a frozen copy of its access time: sorting on the live (volatile,
-        // concurrently touched) field would make comparisons inconsistent mid-sort, which TimSort
-        // rejects with an IllegalArgumentException. Size from estimated memory entries rather than
-        // entries.size() so disk-heavy caches do not over-allocate.
-        final int estimatedMemoryEntries = (int) Math.min(Integer.MAX_VALUE, Math.max(16L, entryCount.sum() - sizeOnDisk.sum()));
-        final List<EvictCandidate<K, V>> candidates = new ArrayList<>(estimatedMemoryEntries);
+        // Each candidate carries a frozen copy of its access time: selecting on the live (volatile,
+        // concurrently touched) field would make comparisons inconsistent mid-selection. Candidates
+        // are collected straight into the array the selection works on (no second full copy). Size
+        // from estimated memory entries rather than entries.size() so disk-heavy caches do not
+        // over-allocate.
+        final int estimatedMemoryEntries = (int) Math.min(MAX_CANDIDATE_ARRAY_LENGTH, Math.max(16L, entryCount.sum() - sizeOnDisk.sum()));
+        @SuppressWarnings("unchecked")
+        EvictCandidate<K, V>[] candidates = new EvictCandidate[estimatedMemoryEntries];
+        int candidateCount = 0;
 
         for (final Map.Entry<K, Entry<V>> mapEntry : entries.entrySet()) {
             final Entry<V> entry = mapEntry.getValue();
 
             if (entry.isMemory() && !entry.freed) {
-                candidates.add(new EvictCandidate<>(entry.activityPrint.getLastAccessTime(), mapEntry.getKey(), entry));
+                if (candidateCount == candidates.length) {
+                    if (candidateCount == MAX_CANDIDATE_ARRAY_LENGTH) {
+                        break; // Only a multi-terabyte region holds this many entries: select among these.
+                    }
+
+                    candidates = Arrays.copyOf(candidates, newCandidateArrayLength(candidateCount));
+                }
+
+                candidates[candidateCount++] = new EvictCandidate<>(entry.activityPrint.getLastAccessTime(), mapEntry.getKey(), entry);
             }
         }
 
-        if (candidates.isEmpty()) {
+        if (candidateCount == 0) {
             return;
         }
 
-        candidates.sort((a, b) -> Long.compare(a.lastAccessTime, b.lastAccessTime));
+        final int evictTargetCount = evictTargetCountOf(candidateCount);
+        if (evictTargetCount < candidateCount) {
+            // O(N) Quickselect partitions the k smallest lastAccessTime entries into [0, evictTargetCount)
+            // without sorting all N candidates or allocating TimSort merge buffers.
+            selectSmallestByAccessTime(candidates, candidateCount, evictTargetCount);
+        }
 
-        final int evictTargetCount = evictTargetCountOf(candidates.size());
         Throwable firstFailure = null;
         int failedCount = 0;
 
         for (int i = 0; i < evictTargetCount; i++) {
-            final EvictCandidate<K, V> victim = candidates.get(i);
+            final EvictCandidate<K, V> victim = candidates[i];
 
             try {
                 removeIfCurrent(victim.key, victim.entry, FreeCause.EVICTED);
@@ -2032,6 +2394,68 @@ abstract class AbstractOffHeapCache<K, V> extends AbstractCache<K, V> {
                             + " off-heap cache entries selected by the vacate pass could not be evicted; a later put under memory pressure will retry",
                     firstFailure);
         }
+    }
+
+    /** Partitions the {@code k} smallest access times of {@code array[0, length)} into {@code [0, k)}. */
+    private static <K, V> void selectSmallestByAccessTime(final EvictCandidate<K, V>[] array, final int length, final int k) {
+        int left = 0;
+        int right = length - 1;
+        final int targetIndex = k - 1;
+
+        while (left < right) {
+            final int mid = (left + right) >>> 1;
+            // Median-of-three pivot selection avoids O(N^2) behavior on monotonic insertion-order timestamps.
+            if (array[mid].lastAccessTime < array[left].lastAccessTime) {
+                swapCandidates(array, left, mid);
+            }
+            if (array[right].lastAccessTime < array[left].lastAccessTime) {
+                swapCandidates(array, left, right);
+            }
+            if (array[mid].lastAccessTime < array[right].lastAccessTime) {
+                swapCandidates(array, mid, right);
+            }
+
+            final long pivot = array[right].lastAccessTime;
+            int lt = left;
+            int gt = right;
+            int i = left;
+            // 3-way Dutch National Flag partition handles coarse millisecond timestamp ties in O(N).
+            while (i <= gt) {
+                final long accessTime = array[i].lastAccessTime;
+                if (accessTime < pivot) {
+                    swapCandidates(array, lt++, i++);
+                } else if (accessTime > pivot) {
+                    swapCandidates(array, i, gt--);
+                } else {
+                    i++;
+                }
+            }
+
+            if (targetIndex < lt) {
+                right = lt - 1;
+            } else if (targetIndex > gt) {
+                left = gt + 1;
+            } else {
+                return;
+            }
+        }
+    }
+
+    /** The longest candidate array a vacate pass allocates (the usual VM array-length headroom). */
+    private static final int MAX_CANDIDATE_ARRAY_LENGTH = Integer.MAX_VALUE - 8;
+
+    /**
+     * Grows a full candidate array by half, capped at {@link #MAX_CANDIDATE_ARRAY_LENGTH}. Computed in
+     * {@code long}: in {@code int}, {@code length + (length >> 1)} wraps negative from 1,431,655,766 on.
+     */
+    static int newCandidateArrayLength(final int length) {
+        return (int) Math.min(MAX_CANDIDATE_ARRAY_LENGTH, (long) length + (length >> 1) + 1L);
+    }
+
+    private static <K, V> void swapCandidates(final EvictCandidate<K, V>[] array, final int i, final int j) {
+        final EvictCandidate<K, V> tmp = array[i];
+        array[i] = array[j];
+        array[j] = tmp;
     }
 
     private static final class EvictCandidate<K, V> {
@@ -2087,7 +2511,7 @@ abstract class AbstractOffHeapCache<K, V> extends AbstractCache<K, V> {
                 try {
                     slot = allocateSlotLocked(i < lastIndex ? maxBlockSize : lastSlotSize);
                 } catch (final Throwable e) {
-                    // Bug fix: allocateSlotLocked can throw OutOfMemoryError (new Segment, vacancy-queue
+                    // Bug fix: allocateSlotLocked can throw OutOfMemoryError (new Segment, slot BitSet
                     // growth). Without this rollback the chunks already reserved stayed occupied while
                     // no entry owned them, permanently losing that capacity.
                     final int reserved = i;
@@ -2124,8 +2548,8 @@ abstract class AbstractOffHeapCache<K, V> extends AbstractCache<K, V> {
 
     /**
      * Releases {@code slots[0..count)}, continuing past a slot whose release throws (that slot stays
-     * allocated: releaseSlotLocked changes no state before its only allocating step). Caller holds
-     * the allocator lock.
+     * allocated: releaseSlotLocked changes no state before its first step that could throw). Caller
+     * holds the allocator lock.
      *
      * @return the first release failure, with later ones suppressed, or {@code null}
      * @throws AssertionError immediately, without releasing further slots, if a handle is stale (see
@@ -2142,9 +2566,9 @@ abstract class AbstractOffHeapCache<K, V> extends AbstractCache<K, V> {
     }
 
     /**
-     * Releases one slot as a best-effort cleanup step: a resource failure (such as an
-     * OutOfMemoryError re-queueing the segment) is returned, or suppressed onto {@code earlierFailure},
-     * so the caller can go on releasing other slots. An AssertionError is different: it is the
+     * Releases one slot as a best-effort cleanup step: a failure (releaseSlotLocked allocates
+     * nothing, so this is defensive) is returned, or suppressed onto {@code earlierFailure}, so the
+     * caller can go on releasing other slots. An AssertionError is different: it is the
      * stale-handle bug detector in releaseSlotLocked, which must fail loudly without any further state
      * change, so it propagates at once (with {@code earlierFailure} attached as suppressed).
      *
@@ -2173,10 +2597,18 @@ abstract class AbstractOffHeapCache<K, V> extends AbstractCache<K, V> {
         }
     }
 
-    /** Allocates one slot of the given class. Caller holds the allocator lock. */
+    /**
+     * Allocates one slot of the given class. Caller holds the allocator lock.
+     *
+     * <p>Failure atomicity: the only heap allocations are a segment's first {@code new Segment}
+     * and the growth of a segment's slot {@link BitSet} on {@code set}; both happen before this
+     * method changes any allocator state, and every later step (the pre-sized allocator BitSets,
+     * the intrusive vacancy list) allocates nothing. An {@link OutOfMemoryError} therefore leaves
+     * the allocator exactly as it was.
+     */
     private long allocateSlotLocked(final int slotSize) {
-        final Deque<Segment> queue = segmentQueues[slotSize / MIN_BLOCK_SIZE - 1];
-        final Segment available = queue == null ? null : queue.peekFirst();
+        final int classIndex = classIndexOf(slotSize);
+        final Segment available = vacancyHeads[classIndex];
 
         if (available != null) {
             final int slotIndex = available.slotBits.nextClearBit(available.nextFreeSlotHint);
@@ -2187,10 +2619,10 @@ abstract class AbstractOffHeapCache<K, V> extends AbstractCache<K, V> {
                 emptyDedicatedSegmentCount--;
             }
 
-            // Removing full segments keeps selection constant-time even when a class spans
-            // many thousands of full segments. The first release puts the segment back.
+            // Unlinking full segments keeps selection constant-time even when a class spans
+            // many thousands of full segments. The first release links the segment back.
             if (available.used == available.slotCount) {
-                queue.removeFirst();
+                unlinkVacancy(classIndex, available);
             }
 
             return packSlot(available.index, slotIndex);
@@ -2213,48 +2645,84 @@ abstract class AbstractOffHeapCache<K, V> extends AbstractCache<K, V> {
 
         Segment segment = segments[segmentIndex];
         if (segment == null) {
+            // Allocates before any state change (see the method doc). A segment that is not yet
+            // dedicated is harmless in the array: reclaimed segments stay there the same way.
             segment = new Segment(segmentIndex);
+            segments[segmentIndex] = segment;
         }
 
         final int slotCount = SEGMENT_SIZE / slotSize;
-        final Deque<Segment> vacancyQueue = slotCount > 1 ? vacancyQueueOf(slotSize) : null;
 
-        // Complete all heap-allocating steps (Segment, the vacancy queue and its growth) before
-        // committing dedication state so an OutOfMemoryError leaves allocator invariants intact.
-        // (dedicatedSegments is pre-sized, so its set() cannot fail; the rollback stays defensive.)
+        // Nothing from here on allocates: a fresh or reclaimed segment's slot BitSet is empty and
+        // keeps at least one word, and dedicatedSegments is pre-sized.
         segment.slotBits.set(0);
-        try {
-            dedicatedSegments.set(segmentIndex);
-            if (vacancyQueue != null) {
-                vacancyQueue.addFirst(segment);
-            }
-        } catch (final Throwable e) {
-            dedicatedSegments.clear(segmentIndex);
-            segment.slotBits.clear(0);
-            throw e;
-        }
-
-        segments[segmentIndex] = segment;
+        dedicatedSegments.set(segmentIndex);
         nextFreeSegmentHint = segmentIndex + 1;
         segment.slotSize = slotSize;
         segment.slotCount = slotCount;
         segment.nextFreeSlotHint = 1;
         segment.used = 1;
 
+        if (slotCount > 1) {
+            linkVacancyFirst(classIndex, segment); // a single-slot segment is full right away
+        }
+
         return packSlot(segmentIndex, 0);
     }
 
-    /** Returns the vacancy queue of a slot-size class, creating it on first use. Caller holds the allocator lock. */
-    private Deque<Segment> vacancyQueueOf(final int slotSize) {
-        final int classIndex = slotSize / MIN_BLOCK_SIZE - 1;
-        Deque<Segment> queue = segmentQueues[classIndex];
+    private static int classIndexOf(final int slotSize) {
+        return slotSize / MIN_BLOCK_SIZE - 1;
+    }
 
-        if (queue == null) {
-            queue = new ArrayDeque<>();
-            segmentQueues[classIndex] = queue;
+    /** Links {@code segment} at the head of its class's vacancy list. Caller holds the allocator lock. */
+    private void linkVacancyFirst(final int classIndex, final Segment segment) {
+        final Segment head = vacancyHeads[classIndex];
+        segment.prev = null;
+        segment.next = head;
+
+        if (head == null) {
+            vacancyTails[classIndex] = segment;
+        } else {
+            head.prev = segment;
         }
 
-        return queue;
+        vacancyHeads[classIndex] = segment;
+    }
+
+    /** Links {@code segment} at the tail of its class's vacancy list. Caller holds the allocator lock. */
+    private void linkVacancyLast(final int classIndex, final Segment segment) {
+        final Segment tail = vacancyTails[classIndex];
+        segment.next = null;
+        segment.prev = tail;
+
+        if (tail == null) {
+            vacancyHeads[classIndex] = segment;
+        } else {
+            tail.next = segment;
+        }
+
+        vacancyTails[classIndex] = segment;
+    }
+
+    /** Unlinks {@code segment}, which must be in its class's vacancy list. Caller holds the allocator lock. */
+    private void unlinkVacancy(final int classIndex, final Segment segment) {
+        final Segment prev = segment.prev;
+        final Segment next = segment.next;
+
+        if (prev == null) {
+            vacancyHeads[classIndex] = next;
+        } else {
+            prev.next = next;
+        }
+
+        if (next == null) {
+            vacancyTails[classIndex] = prev;
+        } else {
+            next.prev = prev;
+        }
+
+        segment.prev = null;
+        segment.next = null;
     }
 
     /** Releases every slot held by a memory entry. Safe to call at most once per entry. */
@@ -2326,17 +2794,18 @@ abstract class AbstractOffHeapCache<K, V> extends AbstractCache<K, V> {
             return;
         }
 
-        // A full segment is absent from its vacancy queue; add it exactly once when its first
-        // slot is freed. This also covers single-slot segments and partial-allocation rollback.
-        // Bug fix: queue creation/growth is the only step here that can allocate (and so throw
-        // OutOfMemoryError), so it runs before any state change. Clearing the bit first used to
-        // leave a cleared slot still counted in `used` when the queue insert failed, drifting the
-        // segment's count from its bits.
-        if (segment.used == segment.slotCount) {
-            vacancyQueueOf(segment.slotSize).addFirst(segment);
-        }
-
+        // No step below allocates (clearing a bit never grows the BitSet, the vacancy list is
+        // intrusive, and classesWithEmptySegments is pre-sized), so a release cannot stop part-way.
+        // The bit is cleared first all the same: if it ever threw, nothing would have changed yet.
+        final int classIndex = classIndexOf(segment.slotSize);
+        final boolean wasFull = segment.used == segment.slotCount;
         segment.slotBits.clear(slotIndex);
+
+        // A full segment is unlinked from its vacancy list; link it back exactly once, when its
+        // first slot is freed. This also covers single-slot segments and partial-allocation rollback.
+        if (wasFull) {
+            linkVacancyFirst(classIndex, segment);
+        }
 
         if (slotIndex < segment.nextFreeSlotHint) {
             segment.nextFreeSlotHint = slotIndex;
@@ -2344,7 +2813,15 @@ abstract class AbstractOffHeapCache<K, V> extends AbstractCache<K, V> {
 
         if (--segment.used == 0) {
             emptyDedicatedSegmentCount++;
-            classesWithEmptySegments.set(segment.slotSize / MIN_BLOCK_SIZE - 1);
+            classesWithEmptySegments.set(classIndex);
+
+            // Move a newly emptied head segment behind partially occupied segments of the same class
+            // so subsequent allocations fill partially occupied segments first and leave empty ones
+            // available for reclamation.
+            if (vacancyHeads[classIndex] == segment && segment.next != null) {
+                unlinkVacancy(classIndex, segment);
+                linkVacancyLast(classIndex, segment);
+            }
         }
     }
 
@@ -2366,19 +2843,14 @@ abstract class AbstractOffHeapCache<K, V> extends AbstractCache<K, V> {
             return;
         }
 
-        // Visit only size classes that had a segment become empty rather than scanning up to 16,384 queues.
+        // Visit only size classes that had a segment become empty rather than scanning up to 16,384 lists.
         for (int classIndex = classesWithEmptySegments.nextSetBit(0); classIndex >= 0; classIndex = classesWithEmptySegments.nextSetBit(classIndex + 1)) {
-            final Deque<Segment> queue = segmentQueues[classIndex];
-
-            if (queue == null || queue.isEmpty()) {
-                continue;
-            }
-
-            for (final Iterator<Segment> it = queue.iterator(); it.hasNext();) {
-                final Segment segment = it.next();
+            // Every empty dedicated segment is linked: a segment is unlinked only while full.
+            for (Segment segment = vacancyHeads[classIndex], next; segment != null; segment = next) {
+                next = segment.next;
 
                 if (segment.used == 0) {
-                    it.remove();
+                    unlinkVacancy(classIndex, segment);
                     dedicatedSegments.clear(segment.index);
                     segment.slotSize = 0;
                     segment.slotCount = 0;
@@ -2396,20 +2868,44 @@ abstract class AbstractOffHeapCache<K, V> extends AbstractCache<K, V> {
     }
 
     /** Builds the per-class, per-segment occupied-slot detail for {@link #stats()}. */
-    @SuppressWarnings("unused")
     private Map<Integer, Map<Integer, Integer>> snapshotOccupiedSlots() {
-        final Map<Integer, Map<Integer, Integer>> result = new TreeMap<>();
+        final int[] slotSizes;
+        final int[] segmentIndices;
+        final int[] usedCounts;
+        int count = 0;
 
         synchronized (allocatorLock) {
-            // Vacancy queues omit full segments. Traverse the dedication index instead so every
-            // segment is reported, already ordered by index without per-class sorting buffers.
+            final int cardinality = dedicatedSegments.cardinality();
+            if (cardinality == 0) {
+                return Map.of();
+            }
+
+            slotSizes = new int[cardinality];
+            segmentIndices = new int[cardinality];
+            usedCounts = new int[cardinality];
+
+            // Vacancy lists omit full segments. Copy the raw primitive fields under allocatorLock
+            // and build the nested Maps outside the lock to minimize allocator contention.
             for (int index = dedicatedSegments.nextSetBit(0); index >= 0; index = dedicatedSegments.nextSetBit(index + 1)) {
                 final Segment segment = segments[index];
-                result.computeIfAbsent(segment.slotSize, k -> new LinkedHashMap<>()).put(segment.index, segment.used);
+                slotSizes[count] = segment.slotSize;
+                segmentIndices[count] = segment.index;
+                usedCounts[count] = segment.used;
+                count++;
             }
         }
 
-        return result;
+        final Map<Integer, Map<Integer, Integer>> grouped = new TreeMap<>();
+        for (int i = 0; i < count; i++) {
+            grouped.computeIfAbsent(slotSizes[i], _ -> new LinkedHashMap<>()).put(segmentIndices[i], usedCounts[i]);
+        }
+
+        final Map<Integer, Map<Integer, Integer>> unmodifiable = LinkedHashMap.newLinkedHashMap(grouped.size());
+        for (final Map.Entry<Integer, Map<Integer, Integer>> entry : grouped.entrySet()) {
+            unmodifiable.put(entry.getKey(), Collections.unmodifiableMap(entry.getValue()));
+        }
+
+        return OffHeapCacheStats.wrapTrustedOccupiedSlots(Collections.unmodifiableMap(unmodifiable));
     }
 
     // ------------------------------------------------------------------------- copy and helpers
@@ -2732,6 +3228,9 @@ abstract class AbstractOffHeapCache<K, V> extends AbstractCache<K, V> {
         /** Lower bound for the next free-slot scan in {@link #slotBits}. */
         int nextFreeSlotHint;
         int used;
+        /** Neighbors in its class's vacancy list; both {@code null} while unlinked (full or not dedicated) or alone. */
+        Segment prev;
+        Segment next;
 
         Segment(final int index) {
             this.index = index;
@@ -2739,20 +3238,29 @@ abstract class AbstractOffHeapCache<K, V> extends AbstractCache<K, V> {
     }
 
     /**
-     * Thread-safe min/max/average accumulator for disk I/O times in milliseconds. Observations
+     * Lock-free min/max/average accumulator for disk I/O times in milliseconds. Observations
      * come from monotonic-clock differences and are therefore never negative.
      */
     private static final class TimingStats {
-        private long count;
-        private long min;
-        private long max;
-        private long sum;
+        private final LongAdder count = new LongAdder();
+        private final LongAdder sum = new LongAdder();
+        private final AtomicLong min = new AtomicLong(Long.MAX_VALUE);
+        private final AtomicLong max = new AtomicLong(0L);
 
-        synchronized void record(final long millis) {
-            count++;
-            sum += millis;
-            min = count == 1 ? millis : Math.min(min, millis);
-            max = count == 1 ? millis : Math.max(max, millis);
+        void record(final long millis) {
+            // Update extrema before publishing count so snapshot() never observes count > 0 with uninitialized min.
+            long prevMin = min.get();
+            while (millis < prevMin && !min.compareAndSet(prevMin, millis)) {
+                prevMin = min.get();
+            }
+
+            long prevMax = max.get();
+            while (millis > prevMax && !max.compareAndSet(prevMax, millis)) {
+                prevMax = max.get();
+            }
+
+            sum.add(millis);
+            count.increment();
         }
 
         /**
@@ -2761,8 +3269,28 @@ abstract class AbstractOffHeapCache<K, V> extends AbstractCache<K, V> {
          * @throws IllegalArgumentException if accumulator overflow produces a negative or non-finite
          *         value, or a mean outside the recorded minimum and maximum
          */
-        synchronized MinMaxAvg snapshot() throws IllegalArgumentException {
-            return count == 0 ? new MinMaxAvg(0.0D, 0.0D, 0.0D) : new MinMaxAvg(min, max, Numbers.round((double) sum / count, 2));
+        MinMaxAvg snapshot() throws IllegalArgumentException {
+            final long c = count.sum();
+            if (c == 0L) {
+                return OffHeapCacheStats.ZERO;
+            }
+
+            final long s = sum.sum();
+            if (c < 0L || s < 0L) {
+                throw new IllegalArgumentException("Disk timing accumulator overflowed: count=" + c + ", sum=" + s);
+            }
+
+            final long sampledMin = min.get();
+            final long sampledMax = max.get();
+            if (sampledMin == Long.MAX_VALUE || sampledMin > sampledMax) {
+                return OffHeapCacheStats.ZERO;
+            }
+
+            // Non-atomic LongAdder/AtomicLong sampling under concurrent writes can observe sum/count
+            // slightly outside [sampledMin, sampledMax]; clamp to preserve MinMaxAvg's ordering invariant.
+            final double rawAvg = Numbers.round((double) s / c, 2);
+            final double clampedAvg = Math.clamp(rawAvg, (double) sampledMin, (double) sampledMax);
+            return new MinMaxAvg(sampledMin, sampledMax, clampedAvg);
         }
     }
 }
