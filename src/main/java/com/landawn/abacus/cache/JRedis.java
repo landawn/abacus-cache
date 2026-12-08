@@ -223,9 +223,6 @@ public class JRedis<T> extends AbstractJedisCacheClient<T> {
                         .build());
             }
         } catch (final RuntimeException | Error e) {
-            if (e instanceof final RuntimeException re0) {
-                restoreInterruptIfConsumed(re0);
-            }
             // If a later shard's construction fails, close the already-built ones: each owns a
             // connection pool with a scheduled evictor task that would otherwise survive until JVM
             // exit with no reference left to close it.
@@ -248,6 +245,10 @@ public class JRedis<T> extends AbstractJedisCacheClient<T> {
             // cancels commons-pool2's shared evictor, whose EvictionTimer.cancel awaits termination and
             // swallows an InterruptedException, so a flag restored before the cleanup could be
             // cleared again.
+            if (e instanceof final RuntimeException re) {
+                restoreInterruptIfConsumed(re);
+            }
+
             throw e;
         }
 
