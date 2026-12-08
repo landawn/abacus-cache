@@ -351,6 +351,9 @@ class JRedisClusterTest {
     @Test
     void constructorValidatesTimeoutBeforeResolvingAndRestoresConsumedInterrupt() {
         assertThrows(IllegalArgumentException.class, () -> new JRedisCluster<>("unresolvable-host.invalid:7000", 0));
+        // Both arguments are invalid (port 0, timeout 0): the timeout is validated first.
+        final IllegalArgumentException bothInvalid = assertThrows(IllegalArgumentException.class, () -> new JRedisCluster<>("127.0.0.1:0", 0));
+        assertTrue(bothInvalid.getMessage().contains("timeout"), bothInvalid.getMessage());
 
         final JedisException interruptedFailure = new JedisException("cluster init interrupted", new InterruptedException());
         try (MockedConstruction<ClusterConnectionProvider> providerIntercept = Mockito.mockConstruction(ClusterConnectionProvider.class, (provider, ctx) -> {

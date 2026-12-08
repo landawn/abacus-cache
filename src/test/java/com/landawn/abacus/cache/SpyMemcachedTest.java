@@ -1144,32 +1144,104 @@ class SpyMemcachedTest {
         assertTrue(listNull.getMessage().contains("index: 2"), listNull.getMessage());
     }
 
+    /**
+     * A {@link java.util.Set} of keys skips deduplication (it cannot repeat a key) but every element is
+     * still validated, and its copy is dispatched in iteration order.
+     */
+    @Test
+    @SuppressWarnings("unchecked")
+    void bulkReadsOfASetValidateEveryKeyWithoutDeduplicating() throws Exception {
+        final MemcachedClient delegate = mock(MemcachedClient.class);
+        final SpyMemcached<Object> client = clientWithDelegate(delegate);
+        final BulkFuture<Map<String, Object>> future = mock(BulkFuture.class);
+        when(future.get(25L, TimeUnit.MILLISECONDS)).thenReturn(Map.of("a", "va", "b", "vb"));
+        when(delegate.asyncGetBulk(Mockito.<Collection<String>> any())).thenReturn(future);
+
+        assertEquals(Map.of("a", "va", "b", "vb"), client.getBulk(new java.util.LinkedHashSet<>(List.of("b", "a"))));
+        final ArgumentCaptor<Collection<String>> captor = ArgumentCaptor.forClass(Collection.class);
+        verify(delegate).asyncGetBulk(captor.capture());
+        assertEquals(List.of("b", "a"), new ArrayList<>(captor.getValue()));
+
+        final IllegalArgumentException nullKey = assertThrows(IllegalArgumentException.class,
+                () -> client.getBulk(new java.util.LinkedHashSet<>(Arrays.asList("a", null))));
+        assertTrue(nullKey.getMessage().contains("index: 1"), nullKey.getMessage());
+        assertThrows(IllegalArgumentException.class, () -> client.getBulk(new java.util.LinkedHashSet<>(List.of("a", "bad key"))));
+        assertThrows(IllegalArgumentException.class, () -> client.asyncGetBulk(java.util.Set.of("")));
+        verifyNoMoreInteractions(delegate);
+    }
+
     @Test
     void constructorRejectsPortZeroAndShutsDownConnectionIfMemcachedClientFailsAfterConnect() throws Exception {
         assertThrows(IllegalArgumentException.class, () -> new SpyMemcached<>("127.0.0.1:0", 1_000L));
-        assertThrows(IllegalArgumentException.class, () -> new SpyMemcached<>("unresolvable-host.invalid:11211", 0L));
+        // Both arguments are invalid (unresolvable host, timeout 0): the timeout is validated first.
+        final IllegalArgumentException bothInvalid = assertThrows(IllegalArgumentException.class,
+                () -> new SpyMemcached<>("unresolvable-host.invalid:11211", 0L));
+        assertTrue(bothInvalid.getMessage().contains("timeout"), bothInvalid.getMessage());
 
         // Simulates a MemcachedClient constructor step that fails after createConnection() returned
         // (e.g. creating the listener executor). Failures inside the MemcachedConnection constructor
         // itself (locator creation, I/O-thread start) cannot be cleaned up: it never returns the
         // half-built connection.
-        final IllegalStateException locatorFailure = new IllegalStateException("client failure after connection opened");
+        final IllegalStateException clientFailure = new IllegalStateException("client failure after connection opened");
         construction.close();
         final AtomicReference<MemcachedConnection> opened = new AtomicReference<>();
         construction = Mockito.mockConstruction(MemcachedClient.class, (client, context) -> {
             final ConnectionFactory cf = (ConnectionFactory) context.arguments().get(0);
             final MemcachedConnection conn = cf.createConnection((List<java.net.InetSocketAddress>) context.arguments().get(1));
             opened.set(conn);
-            throw locatorFailure;
+            throw clientFailure;
         });
 
         final RuntimeException thrown = assertThrows(RuntimeException.class, () -> new SpyMemcached<>("127.0.0.1:11211", 1_000L));
-        assertSame(locatorFailure, thrown.getCause());
+        assertSame(clientFailure, thrown.getCause());
         org.junit.jupiter.api.Assertions.assertNotNull(opened.get());
         final Field selectorField = MemcachedConnection.class.getDeclaredField("selector");
         selectorField.setAccessible(true);
         final java.nio.channels.Selector selector = (java.nio.channels.Selector) selectorField.get(opened.get());
         assertFalse(selector.isOpen(), "orphaned selector must be closed when MemcachedClient construction fails");
+    }
+
+    /**
+     * Regression: only this class's own connection factory recorded the connection it created, so
+     * when a caller-supplied factory failed after createConnection() had returned (here its
+     * operation timeout, which MemcachedClient reads again after connecting), the started
+     * connection's selector, channels and I/O thread leaked.
+     */
+    @Test
+    void customConnectionFactoryConnectionIsShutDownWhenMemcachedClientFailsAfterConnect() throws Exception {
+        construction.close();
+        final AtomicReference<MemcachedConnection> opened = new AtomicReference<>();
+        final IllegalStateException timeoutFailure = new IllegalStateException("operation timeout unavailable");
+        final DefaultConnectionFactory factory = new DefaultConnectionFactory() {
+            @Override
+            public MemcachedConnection createConnection(final List<java.net.InetSocketAddress> addresses) throws IOException {
+                final MemcachedConnection connection = super.createConnection(addresses);
+                opened.set(connection);
+                return connection;
+            }
+
+            @Override
+            public long getOperationTimeout() {
+                if (opened.get() != null) {
+                    throw timeoutFailure;
+                }
+                return super.getOperationTimeout();
+            }
+        };
+
+        try {
+            assertSame(timeoutFailure, assertThrows(IllegalStateException.class, () -> SpyMemcached.createSpyMemcachedClient("127.0.0.1:11211", factory)));
+            org.junit.jupiter.api.Assertions.assertNotNull(opened.get());
+            final Field selectorField = MemcachedConnection.class.getDeclaredField("selector");
+            selectorField.setAccessible(true);
+            final java.nio.channels.Selector selector = (java.nio.channels.Selector) selectorField.get(opened.get());
+            assertFalse(selector.isOpen(), "the custom factory's connection must be shut down when MemcachedClient construction fails");
+        } finally {
+            if (opened.get() != null) {
+                opened.get().shutdown(); // idempotent; keeps a failed assertion from leaking the I/O thread
+            }
+            construction = Mockito.mockConstruction(MemcachedClient.class);
+        }
     }
 
     private static boolean hasFutureBridge(final String name, final Class<?>... parameterTypes) {

@@ -195,6 +195,12 @@ public record OffHeapCacheStats(int capacity, int size, long sizeOnDisk, long pu
 
     static final MinMaxAvg ZERO = new MinMaxAvg(0.0D, 0.0D, 0.0D);
 
+    /**
+     * Marks an occupied-slots map that the cache itself built as already validated and deeply
+     * unmodifiable, so the canonical constructor stores it as is instead of validating and copying it
+     * a second time (stats() is called by monitoring code, often per scrape). The record never exposes
+     * this wrapper: {@link #immutableCopyOf} unwraps it.
+     */
     private static final class TrustedOccupiedSlots extends AbstractMap<Integer, Map<Integer, Integer>> {
         final Map<Integer, Map<Integer, Integer>> unmodifiableDelegate;
 
@@ -208,6 +214,13 @@ public record OffHeapCacheStats(int capacity, int size, long sizeOnDisk, long pu
         }
     }
 
+    /**
+     * Wraps an occupied-slots map for the copy-free path of the canonical constructor. The caller
+     * guarantees what the copying path would otherwise establish: valid entries (positive slot
+     * sizes, non-negative segment indices and counts, no {@code null}s) and a map that is deeply
+     * unmodifiable (the outer map and every nested map) and referenced by nothing else. Nothing checks
+     * this; only {@link AbstractOffHeapCache#stats()} calls it.
+     */
     static Map<Integer, Map<Integer, Integer>> wrapTrustedOccupiedSlots(final Map<Integer, Map<Integer, Integer>> unmodifiableSlots) {
         return unmodifiableSlots.isEmpty() ? Map.of() : new TrustedOccupiedSlots(unmodifiableSlots);
     }
@@ -215,7 +228,8 @@ public record OffHeapCacheStats(int capacity, int size, long sizeOnDisk, long pu
     /**
      * Canonical constructor that validates every component (numeric ranges, non-{@code null}
      * references, and the {@code occupiedSlots} entries) and stores a deeply unmodifiable
-     * defensive copy of {@code occupiedSlots}.
+     * defensive copy of {@code occupiedSlots}. (Statistics built by the cache itself skip the
+     * second validation and copy of a map the cache already built that way.)
      *
      * <p>All numeric components must be non-negative per the field documentation. The
      * cross-component invariants between counters (e.g. {@code getCount == hitCount + missCount})
@@ -289,8 +303,9 @@ public record OffHeapCacheStats(int capacity, int size, long sizeOnDisk, long pu
      * slot-size assignment is reclaimed by an allocation that needs a free segment, maintenance, a
      * vacate pass, or {@code clear()}.
      *
-     * <p>The map returned by this accessor is deeply unmodifiable: both the outer map and
-     * the nested maps are defensive copies captured during record construction.
+     * <p>The map returned by this accessor is deeply unmodifiable: both the outer map and the
+     * nested maps are defensive copies, captured during record construction or, for statistics
+     * the cache produced, when the cache took the snapshot.
      *
      * <p><b>Usage Examples:</b>
      * <pre>{@code

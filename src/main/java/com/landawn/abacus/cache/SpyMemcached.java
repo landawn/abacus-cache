@@ -15,6 +15,8 @@
 package com.landawn.abacus.cache;
 
 import java.io.IOException;
+import java.lang.reflect.InvocationTargetException;
+import java.lang.reflect.Proxy;
 import java.net.InetSocketAddress;
 import java.nio.charset.StandardCharsets;
 import java.util.ArrayList;
@@ -26,10 +28,13 @@ import java.util.Set;
 import java.util.concurrent.CancellationException;
 import java.util.concurrent.ExecutionException;
 import java.util.concurrent.Future;
+import java.util.concurrent.FutureTask;
 import java.util.concurrent.RejectedExecutionException;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.TimeoutException;
+import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicReference;
+import java.util.concurrent.locks.ReentrantReadWriteLock;
 
 import com.landawn.abacus.annotation.MayReturnNull;
 import com.landawn.abacus.exception.UncheckedIOException;
@@ -254,7 +259,7 @@ interface LegacySpyMemcachedAsyncApi<T> {
  * {@code get()} on a returned future bounds the wait for server responses by the configured
  * operation timeout. When that bound expires, a single-key future (get, store, or remove) throws
  * spymemcached's unchecked {@code RuntimeException} whose cause is a {@link TimeoutException}, a
- * flush future cancels the underlying per-server flush operations and rethrows that same
+ * flush future checks for a late reply before cancelling the per-server operations and rethrowing that
  * {@code RuntimeException} (see {@link #asyncFlushAll()}), and a bulk-get future cancels the
  * request and throws {@link ExecutionException} with a {@code TimeoutException} cause (see
  * {@link #asyncGetBulk(String...)}). Value decoding runs after that wait and is not bounded by
@@ -371,8 +376,8 @@ public class SpyMemcached<T> extends AbstractDistributedCacheClient<T> implement
      * @param serverUrl one or more {@code host:port} addresses separated by commas, whitespace,
      *                  or both; must not be {@code null}, empty, or blank
      * @throws IllegalArgumentException if {@code serverUrl} is {@code null}, empty, blank, or contains
-     *         no valid server addresses, or if a host named in {@code serverUrl} cannot be resolved
-     *         (rejected before any client resources are created)
+     *         no valid server addresses or an address with a port of 0, or if a host named in
+     *         {@code serverUrl} cannot be resolved (rejected before any client resources are created)
      * @throws UncheckedIOException if local client/socket setup fails. Note: connections are established
      *         asynchronously by the SpyMemcached IO thread — a resolvable but unreachable or down server
      *         does <b>not</b> fail construction; operations against it fail later with timeouts.
@@ -407,15 +412,18 @@ public class SpyMemcached<T> extends AbstractDistributedCacheClient<T> implement
      *                operations. Extremely large values (beyond a ~146-year safety cap) are clamped,
      *                because spymemcached's internal nanosecond arithmetic would otherwise overflow
      *                and fail every operation instantly.
-     * @throws IllegalArgumentException if {@code serverUrl} is {@code null}, empty, blank, or contains
-     *         no valid server addresses, if {@code timeout} is not positive, or if a host named in
-     *         {@code serverUrl} cannot be resolved (rejected before any client resources are created)
+     * @throws IllegalArgumentException if {@code serverUrl} is {@code null}, empty, or blank, if
+     *         {@code timeout} is not positive, or if {@code serverUrl} contains no valid server
+     *         addresses or an address with a port of 0 or names a host that cannot be resolved (checked
+     *         in that order, before any client resources are created)
      * @throws UncheckedIOException if local client/socket setup fails. Note: connections are established
      *         asynchronously by the SpyMemcached IO thread — a resolvable but unreachable or down server
      *         does <b>not</b> fail construction; operations against it fail later with timeouts.
      */
     public SpyMemcached(final String serverUrl, final long timeout) throws IllegalArgumentException, UncheckedIOException {
         super(serverUrl);
+        // Validated before the server list is parsed: parsing resolves every hostname (which can
+        // block on DNS), and an invalid timeout should fail at once, with its own message.
         N.checkArgPositive(timeout, cs.timeout);
 
         // The getAddressList call is the load-bearing part: it fails fast with a descriptive
@@ -430,7 +438,7 @@ public class SpyMemcached<T> extends AbstractDistributedCacheClient<T> implement
             throw new IllegalArgumentException("No valid server addresses found in: " + serverUrl);
         }
 
-        checkResolved(serverUrl, serverAddresses);
+        checkAddresses(serverUrl, serverAddresses);
 
         // Clamp to the spymemcached-safe maximum: see MAX_SAFE_OPERATION_TIMEOUT_MILLIS.
         final long effectiveTimeout = Math.min(timeout, MAX_SAFE_OPERATION_TIMEOUT_MILLIS);
@@ -573,7 +581,7 @@ public class SpyMemcached<T> extends AbstractDistributedCacheClient<T> implement
         } catch (final IllegalStateException e) {
             throw tagInterruptedEnqueue(e);
         }
-        return ContinuableFuture.wrap(future);
+        return ContinuableFuture.wrap(new CancellationContractFuture<>(future));
     }
 
     /**
@@ -841,10 +849,13 @@ public class SpyMemcached<T> extends AbstractDistributedCacheClient<T> implement
     /**
      * Takes ownership of a stable key-array view before validation and dispatch. A caller retains
      * ownership of a varargs array and may mutate it as soon as this method starts; dispatching the
-     * live array after validation would create a time-of-check/time-of-use gap.
+     * live array after validation would create a time-of-check/time-of-use gap. Repeated keys are
+     * dispatched once (and validated once): spymemcached's text protocol would otherwise send each
+     * repetition and decode its value again, while the result map has one entry per distinct key
+     * either way.
      *
      * @param keys the caller-supplied key array; must not be {@code null}
-     * @return a validated private copy of {@code keys}
+     * @return a validated private copy of {@code keys}, without repeated keys
      * @throws IllegalArgumentException if {@code keys} is {@code null}, contains a {@code null} element,
      *         or contains a key with an unpaired UTF-16 surrogate, an empty key, a key longer than
      *         250 UTF-8 bytes, or a key containing a space, CR, LF, or NUL byte
@@ -886,7 +897,8 @@ public class SpyMemcached<T> extends AbstractDistributedCacheClient<T> implement
      * Copies the collection, then validates and deduplicates the stable copy. The copy insulates the
      * asynchronous request from later caller mutations, and validating the copy (rather than the live
      * collection) means the validated view is exactly the dispatched view even for
-     * custom/concurrent collections.
+     * custom/concurrent collections. Repeated keys are dispatched once, as for the array variant; a
+     * {@link Set} cannot repeat a key, so its copy is only validated.
      *
      * @param keys the caller-supplied key collection; must not be {@code null}
      * @return a validated private copy of {@code keys}
@@ -902,12 +914,16 @@ public class SpyMemcached<T> extends AbstractDistributedCacheClient<T> implement
         if (size == 0) {
             return keySnapshot;
         }
-        if (size == 1) {
-            final String key = keySnapshot.get(0);
-            if (key == null) {
-                throw new IllegalArgumentException("'keys' cannot contain a null element at index: 0");
+        if (size == 1 || keys instanceof Set) {
+            // Efficiency: one key, or a set (whose copy cannot hold a repeated key), needs no
+            // deduplication set.
+            for (int i = 0; i < size; i++) {
+                final String key = keySnapshot.get(i);
+                if (key == null) {
+                    throw new IllegalArgumentException("'keys' cannot contain a null element at index: " + i);
+                }
+                checkKey(key);
             }
-            checkKey(key);
             return keySnapshot;
         }
 
@@ -939,36 +955,39 @@ public class SpyMemcached<T> extends AbstractDistributedCacheClient<T> implement
     }
 
     /**
-     * Delegating future that bounds only the no-argument {@code get()}: an expired default wait
-     * cancels the delegate and is reported as an {@link ExecutionException}. Every other method,
-     * including the caller-timed {@code get}, passes straight through.
+     * Gives a spymemcached operation future the {@link Future} contract's cancellation semantics,
+     * which its {@code OperationFuture}, {@code GetFuture} and {@code BulkGetFuture} lack. Bug fixes,
+     * as for {@link FlushFuture}:
+     * <ul>
+     * <li>{@code cancel} on a future that has already completed normally returns {@code false} and
+     * leaves it alone: spymemcached's {@code cancel} marks even a completed operation cancelled, so a
+     * result not yet read was lost and the future reported itself cancelled.</li>
+     * <li>{@code get} on a cancelled future throws the {@link CancellationException} itself rather
+     * than spymemcached's {@code ExecutionException(CancellationException)}.</li>
+     * </ul>
+     * Everything else passes straight through.
      */
-    private static final class DefaultTimeoutFuture<R> implements Future<R> {
+    private static class CancellationContractFuture<R> implements Future<R> {
 
-        private final Future<R> delegate;
-        private final long timeoutMillis;
+        final Future<R> delegate;
 
-        /**
-         * Creates a future that delegates to {@code delegate} but bounds no-argument {@code get()}
-         * waits to {@code timeoutMillis}.
-         *
-         * @param delegate the future to delegate to
-         * @param timeoutMillis the wait bound, in milliseconds, applied to no-argument {@code get()}
-         */
-        DefaultTimeoutFuture(final Future<R> delegate, final long timeoutMillis) {
+        CancellationContractFuture(final Future<R> delegate) {
             this.delegate = delegate;
-            this.timeoutMillis = timeoutMillis;
         }
 
         /**
-         * Cancels the delegate operation.
+         * Cancels the delegate operation unless it has already completed normally.
          *
          * @param mayInterruptIfRunning whether the delegate may interrupt work already in progress
-         * @return the delegate's cancellation result
+         * @return the delegate's cancellation result, or {@code false} if the operation already completed
          * @throws RejectedExecutionException if the delegate's listener executor rejects a cancellation notification
          */
         @Override
         public boolean cancel(final boolean mayInterruptIfRunning) throws RejectedExecutionException {
+            if (delegate.isDone() && !delegate.isCancelled()) {
+                return false;
+            }
+
             return delegate.cancel(mayInterruptIfRunning);
         }
 
@@ -982,26 +1001,12 @@ public class SpyMemcached<T> extends AbstractDistributedCacheClient<T> implement
             return delegate.isDone();
         }
 
-        /**
-         * Waits at most the configured timeout for the delegate's result. Unlike the standard
-         * contract, an expired wait is reported as an {@link ExecutionException} (after cancelling the
-         * delegate) rather than blocking indefinitely.
-         *
-         * @return the delegate's result
-         * @throws InterruptedException if the calling thread is interrupted while waiting
-         * @throws ExecutionException if the delegate completed exceptionally or was cancelled, or if the
-         *         configured timeout elapsed first (the cause is then a {@link TimeoutException})
-         * @throws CancellationException if the delegate reports cancellation directly
-         */
         @Override
         public R get() throws InterruptedException, ExecutionException, CancellationException {
             try {
-                return delegate.get(timeoutMillis, TimeUnit.MILLISECONDS);
-            } catch (final TimeoutException e) {
-                // A timed-out bulk request is no longer useful to this caller. Cancellation also
-                // keeps reconnect queues from retaining work that may never receive a response.
-                cancelAfterFailure(delegate, e);
-                throw new ExecutionException(e);
+                return delegate.get();
+            } catch (final ExecutionException e) {
+                throw unwrapCancellation(e);
             }
         }
 
@@ -1014,13 +1019,78 @@ public class SpyMemcached<T> extends AbstractDistributedCacheClient<T> implement
          * @throws NullPointerException if {@code unit} is {@code null}
          * @throws InterruptedException if the waiting thread is interrupted
          * @throws ExecutionException if the delegate operation or value decoding fails
-         * @throws CancellationException if the delegate reports cancellation directly
+         * @throws CancellationException if the operation was cancelled
          * @throws TimeoutException if the delegate cannot complete within {@code timeout}
          */
         @Override
         public R get(final long timeout, final TimeUnit unit)
                 throws NullPointerException, InterruptedException, ExecutionException, CancellationException, TimeoutException {
-            return delegate.get(timeout, unit);
+            try {
+                return delegate.get(timeout, unit);
+            } catch (final ExecutionException e) {
+                throw unwrapCancellation(e);
+            }
+        }
+
+        /** Returns spymemcached's wrapped {@code CancellationException} to throw instead, else {@code e}. */
+        static ExecutionException unwrapCancellation(final ExecutionException e) throws CancellationException {
+            if (e.getCause() instanceof final CancellationException cancellation) {
+                throw cancellation;
+            }
+
+            return e;
+        }
+    }
+
+    /**
+     * Delegating future that also bounds the no-argument {@code get()}: an expired default wait
+     * cancels the delegate (once, even when several callers time out together: spymemcached's
+     * operation {@code cancel()} reruns its completion callbacks) and is reported as an
+     * {@link ExecutionException}. The caller-timed {@code get} passes straight through.
+     */
+    private static final class DefaultTimeoutFuture<R> extends CancellationContractFuture<R> {
+
+        private final long timeoutMillis;
+        private final AtomicBoolean timeoutCancelled = new AtomicBoolean();
+
+        /**
+         * Creates a future that delegates to {@code delegate} but bounds no-argument {@code get()}
+         * waits to {@code timeoutMillis}.
+         *
+         * @param delegate the future to delegate to
+         * @param timeoutMillis the wait bound, in milliseconds, applied to no-argument {@code get()}
+         */
+        DefaultTimeoutFuture(final Future<R> delegate, final long timeoutMillis) {
+            super(delegate);
+            this.timeoutMillis = timeoutMillis;
+        }
+
+        /**
+         * Waits at most the configured timeout for the delegate's result. Unlike the standard
+         * contract, an expired wait is reported as an {@link ExecutionException} (after cancelling the
+         * delegate) rather than blocking indefinitely.
+         *
+         * @return the delegate's result
+         * @throws InterruptedException if the calling thread is interrupted while waiting
+         * @throws ExecutionException if the delegate completed exceptionally, or if the configured
+         *         timeout elapsed first (the cause is then a {@link TimeoutException})
+         * @throws CancellationException if the operation was cancelled
+         */
+        @Override
+        public R get() throws InterruptedException, ExecutionException, CancellationException {
+            try {
+                return delegate.get(timeoutMillis, TimeUnit.MILLISECONDS);
+            } catch (final ExecutionException e) {
+                throw unwrapCancellation(e);
+            } catch (final TimeoutException e) {
+                // A timed-out bulk request is no longer useful to this caller. Cancellation also
+                // keeps reconnect queues from retaining work that may never receive a response.
+                // Bug fix: only the first caller to time out cancels the delegate.
+                if (timeoutCancelled.compareAndSet(false, true)) {
+                    cancelAfterFailure(delegate, e);
+                }
+                throw new ExecutionException(e);
+            }
         }
     }
 
@@ -1174,7 +1244,7 @@ public class SpyMemcached<T> extends AbstractDistributedCacheClient<T> implement
         } catch (final IllegalStateException e) {
             throw tagInterruptedEnqueue(e);
         }
-        return ContinuableFuture.wrap(future);
+        return ContinuableFuture.wrap(new CancellationContractFuture<>(future));
     }
 
     /**
@@ -1341,7 +1411,7 @@ public class SpyMemcached<T> extends AbstractDistributedCacheClient<T> implement
         } catch (final IllegalStateException e) {
             throw tagInterruptedEnqueue(e);
         }
-        return ContinuableFuture.wrap(future);
+        return ContinuableFuture.wrap(new CancellationContractFuture<>(future));
     }
 
     /**
@@ -1485,7 +1555,7 @@ public class SpyMemcached<T> extends AbstractDistributedCacheClient<T> implement
         } catch (final IllegalStateException e) {
             throw tagInterruptedEnqueue(e);
         }
-        return ContinuableFuture.wrap(future);
+        return ContinuableFuture.wrap(new CancellationContractFuture<>(future));
     }
 
     /**
@@ -1595,7 +1665,7 @@ public class SpyMemcached<T> extends AbstractDistributedCacheClient<T> implement
         } catch (final IllegalStateException e) {
             throw tagInterruptedEnqueue(e);
         }
-        return ContinuableFuture.wrap(future);
+        return ContinuableFuture.wrap(new CancellationContractFuture<>(future));
     }
 
     /**
@@ -2322,15 +2392,20 @@ public class SpyMemcached<T> extends AbstractDistributedCacheClient<T> implement
      * flush. A {@code false} result likewise reflects the final response rather than a full tally.
      * As described for {@link #flushAll()}, an enqueue failure can leave earlier servers flushed, and
      * cancelling the returned future stops the flush only on servers it has not been sent to yet.
-     * Calling no-argument {@link Future#get()} is bounded by the configured operation timeout: if that
-     * wait expires, the underlying flush operations are cancelled (marking the future cancelled/done)
-     * and spymemcached's {@code RuntimeException} (with a {@link TimeoutException} cause) is rethrown;
-     * every later {@code get} on that future then throws a {@link CancellationException} caused by it
-     * (or, if the cancellation did not take effect, an {@link ExecutionException} wrapping it). If
-     * several no-argument calls time out together, only the one that cancels the flush rethrows its
-     * timeout; the others see the recorded outcome. Any {@code get} on a flush already reported
-     * cancelled throws {@code CancellationException} too, both before waiting and when its wait times
-     * out after the cancellation. A caller-timed {@code get(timeout, unit)} never cancels the flush.
+     * A cancellation that reaches the flush makes {@code cancel} return {@code true} even when every
+     * server had already been sent the command (spymemcached marks those operations cancelled but
+     * reports {@code false}); a flush that has already completed cannot be cancelled, and its
+     * {@code cancel} returns {@code false} without touching it.
+     * No-argument {@link Future#get()} waits for server responses up to the configured operation timeout.
+     * If the wait expires and a reply is already available during cleanup, the future keeps that result.
+     * Otherwise the first caller to attempt cancellation rethrows spymemcached's {@code RuntimeException}
+     * with its {@link TimeoutException} cause. Later callers see a {@link CancellationException} caused
+     * by that failure, or an {@link ExecutionException} wrapping it if cancellation did not take effect.
+     * An interrupt during cleanup throws {@link InterruptedException} with the wait failure suppressed.
+     * A caller-timed {@code get(timeout, unit)} never cancels the flush. It throws {@link TimeoutException}
+     * if its budget expires while cancellation is still being recorded. Once recorded, every get
+     * reports the same outcome. Independently running spymemcached callbacks hold per-operation
+     * monitors and can delay status checks or a poll for an immediately available result.
      *
      * <p><b>Thread Safety:</b> This method is thread-safe but its effects are visible immediately to all clients
      * once the flush completes.
@@ -2837,10 +2912,13 @@ public class SpyMemcached<T> extends AbstractDistributedCacheClient<T> implement
         /**
          * The connection {@link #createConnection} returned, for cleanup if the {@link MemcachedClient}
          * constructor fails afterwards. Set only once the {@code MemcachedConnection} constructor has
-         * returned: in spymemcached 2.12.3 that constructor itself opens the selector and channels,
-         * creates the node locator, and starts the I/O thread, so a failure inside it (in practice an
-         * OutOfMemoryError, since this factory's locator is the default one) never exposes the
-         * half-built connection and its selector cannot be closed from here.
+         * returned: in spymemcached 2.12.3 that constructor itself opens the selector, opens and
+         * configures a socket channel per server, creates the node locator, and starts the I/O
+         * thread, so a failure inside it (an {@code IOException} opening or configuring a channel, for
+         * example when file descriptors run out; a {@code NumberFormatException} from a malformed
+         * {@code net.spy.wakeupDelay} or {@code net.spy.retryQueueSize} system property; an
+         * {@code OutOfMemoryError}) never exposes the half-built connection, and its selector and
+         * channels cannot be closed from here.
          */
         private volatile MemcachedConnection createdConnection;
 
@@ -2870,9 +2948,10 @@ public class SpyMemcached<T> extends AbstractDistributedCacheClient<T> implement
     /**
      * Delegating future for {@link MemcachedClient#flush} operations. SpyMemcached's flush
      * {@code OperationFuture} leaves its {@code op} field {@code null}, so when its no-argument
-     * {@code get()} times out (or returns {@code false} for an unsent operation) it does not mark or
-     * cancel the underlying per-node flush operations (leaving {@code isDone() == false} and causing
-     * repeated {@code get()} calls to block again). Recording the first outcome and cancelling on
+     * {@code get()} times out it does not mark or cancel the underlying node operations (leaving
+     * {@code isDone() == false} and causing repeated {@code get()} calls to block again), and after
+     * an unsent operation's queue timeout it keeps reporting {@code isDone() == false} although its
+     * {@code get()} returns {@code false} at once. Recording the first outcome and cancelling on
      * timeout ensures {@code isDone()}/{@code isCancelled()} reflect termination and normalizes
      * {@code null} results to {@code false}.
      *
@@ -2892,21 +2971,34 @@ public class SpyMemcached<T> extends AbstractDistributedCacheClient<T> implement
      * <p>Bug fixes for concurrent and timed-out callers. A recorded outcome is final and is one of a
      * {@code Boolean}, an {@code ExecutionException}, or a {@code CancellationException}; it never
      * depends on the delegate again, so {@code isDone()}, {@code isCancelled()}, {@code get} and
-     * {@code Future.state()} always agree. Cancelling the delegate and recording the outcome that
-     * cancellation determines happen together under {@link #cancelLock}:
+     * {@code Future.state()} always agree. {@link #cancelLock} is a read-write lock: a cancellation of
+     * the delegate holds the write lock while it cancels and records the outcome that cancellation
+     * determines, and every reader that probes the delegate or records an outcome holds the read lock.
      * <ul>
      * <li>When the no-argument {@code get()} times out, the flush is cancelled once (two callers
-     * timing out together used to cancel each node twice, running spymemcached's completion callbacks
-     * twice) and only then is the outcome recorded: a {@code CancellationException} caused by the
-     * timeout, or, if the cancellation did not take effect, an {@code ExecutionException} wrapping it
-     * (so {@code state()} reports {@code FAILED} instead of rethrowing a bare timeout). The call that
-     * cancelled throws its timeout, as documented on {@code asyncFlushAll}; other callers get the
-     * recorded outcome.</li>
-     * <li>A caller that finds the delegate cancelled records a {@code CancellationException}, before
-     * waiting and when a wait of either {@code get} times out (the waiter is not woken early:
-     * spymemcached's latch still waits for the other nodes). It takes the lock, so during a timeout's
-     * node-by-node cancellation it waits for that outcome instead of recording a cancellation without
-     * the timeout as its cause.</li>
+     * timing out together used to cancel each node twice: spymemcached's {@code Operation.cancel()}
+     * reruns its completion callbacks) and only then is the outcome recorded: a
+     * {@code CancellationException} caused by the timeout, or, if the cancellation did not take
+     * effect, an {@code ExecutionException} wrapping it (so {@code state()} reports {@code FAILED}).
+     * The call that cancelled throws its timeout, as documented on {@code asyncFlushAll}; other
+     * callers get the recorded outcome. A reply that arrived after the wait expired but before the
+     * cancellation began is kept instead.</li>
+     * <li>A result or a cancellation the delegate reports is recorded under the read lock, so while a
+     * cancellation is in progress a reader waits for the outcome it records (caused by the timeout)
+     * instead of recording a cancellation without a cause, or a result that a concurrent
+     * {@code cancel()} would turn back into a cancellation. A cancellation the delegate reports by
+     * then wins over a result read just before it.</li>
+     * <li>{@code cancel} records the cancellation whenever the delegate then reports it:
+     * spymemcached's flush {@code cancel} marks every node operation cancelled but returns
+     * {@code false} for those already written, so a second {@code cancel} used to cancel them again.
+     * A flush that has already completed is not cancelled at all: cancelling it marked its
+     * operations cancelled and turned a successful flush into a cancelled one.</li>
+     * <li>Readers share the read lock, so they never wait for one another: a timed {@code get} that
+     * cannot get it within its deadline is waiting for a cancellation in progress and throws
+     * {@code TimeoutException}. A pending positive-time read runs separately from the thread enforcing
+     * the deadline, because after its response latch opens spymemcached takes each operation's
+     * monitor, which a running callback holds. An untimed {@code get} waits for the lock
+     * interruptibly.</li>
      * </ul>
      */
     private static final class FlushFuture implements Future<Boolean> {
@@ -2914,11 +3006,13 @@ public class SpyMemcached<T> extends AbstractDistributedCacheClient<T> implement
         /** The final outcome, set once: a {@code Boolean}, an {@code ExecutionException}, or a {@code CancellationException}. */
         private final AtomicReference<Object> outcome = new AtomicReference<>();
         /**
-         * Serializes every cancellation of the delegate with recording the outcome it determines. The
-         * delegate never calls back into this future (no listener is registered on it), so holding the
-         * lock across its {@code cancel} cannot deadlock.
+         * Write lock: held by a cancellation of the delegate ({@code cancel}, a no-argument
+         * {@code get()}'s timeout cleanup) while it cancels and records the outcome that determines.
+         * Read lock: held by readers that probe the delegate or record an outcome it reported. The
+         * delegate never calls back into this future (no listener is registered on it), so holding
+         * either lock across its {@code cancel} or {@code get} cannot deadlock.
          */
-        private final Object cancelLock = new Object();
+        private final ReentrantReadWriteLock cancelLock = new ReentrantReadWriteLock();
 
         FlushFuture(final Future<Boolean> delegate) {
             this.delegate = delegate;
@@ -2926,16 +3020,29 @@ public class SpyMemcached<T> extends AbstractDistributedCacheClient<T> implement
 
         @Override
         public boolean cancel(final boolean mayInterruptIfRunning) throws RejectedExecutionException {
-            synchronized (cancelLock) {
+            cancelLock.writeLock().lock();
+            try {
                 if (outcome.get() != null) {
                     return false; // Already completed: a completed future cannot be cancelled.
                 }
 
-                final boolean cancelled = delegate.cancel(mayInterruptIfRunning);
-                if (cancelled) {
+                if (delegate.isCancelled()) {
                     record(new CancellationException("Memcached flush was cancelled"));
+                    return false; // Already cancelled.
                 }
-                return cancelled && outcome.get() instanceof CancellationException;
+
+                if (delegate.isDone()) {
+                    // Completed normally, its result not read yet: cancelling would mark its operations
+                    // cancelled and lose that result.
+                    return false;
+                }
+
+                // spymemcached returns false for node operations already written, yet marks them
+                // cancelled: the future is cancelled whenever the delegate now says so.
+                final boolean cancelled = delegate.cancel(mayInterruptIfRunning) | delegate.isCancelled();
+                return cancelled && outcome.compareAndSet(null, new CancellationException("Memcached flush was cancelled"));
+            } finally {
+                cancelLock.writeLock().unlock();
             }
         }
 
@@ -2944,7 +3051,7 @@ public class SpyMemcached<T> extends AbstractDistributedCacheClient<T> implement
             final Object current = outcome.get();
 
             // A recorded outcome is final. Until one is recorded the delegate decides, and its answer
-            // cannot turn back to false: spymemcached's flush future ORs its per-node operations'
+            // cannot turn back to false: spymemcached's flush future ORs its node operations'
             // cancelled flags, which are never reset.
             return current == null ? delegate.isCancelled() : current instanceof CancellationException;
         }
@@ -2956,17 +3063,19 @@ public class SpyMemcached<T> extends AbstractDistributedCacheClient<T> implement
 
         @Override
         public Boolean get() throws InterruptedException, ExecutionException, CancellationException {
-            if (isRecordedOrCancelled()) {
+            if (recordedOrCancelled(false, 0L, 0L)) {
                 return report();
             }
 
+            final Boolean response;
             try {
                 // SpyMemcached's flush OperationFuture leaves op == null, so delegate.isDone() can
                 // stay false even after delegate.get() returns (e.g. false on an unsent timeout);
                 // record the outcome explicitly and normalize null to false to prevent unboxing NPEs.
-                record(Boolean.TRUE.equals(delegate.get()));
+                response = delegate.get();
             } catch (final ExecutionException | CancellationException e) {
-                record(unwrapCancellation(e));
+                recordDelegateFailure(e, false, 0L, 0L); // an untimed call always gets the lock
+                return report();
             } catch (final RuntimeException e) {
                 if (!(e.getCause() instanceof TimeoutException)) {
                     throw e;
@@ -2975,70 +3084,278 @@ public class SpyMemcached<T> extends AbstractDistributedCacheClient<T> implement
                 if (cancelAfterTimeout(e)) {
                     throw e; // The call that cancelled the flush sees its timeout, as documented.
                 }
+
+                return report();
             }
 
+            recordResponse(response, false, 0L, 0L); // an untimed call always gets the lock
             return report();
         }
 
         @Override
         public Boolean get(final long timeout, final TimeUnit unit) throws InterruptedException, ExecutionException, CancellationException, TimeoutException {
-            if (isRecordedOrCancelled()) {
+            final long startNanos = System.nanoTime();
+            final long timeoutNanos = Math.max(0L, unit.toNanos(timeout));
+            if (outcome.get() != null) {
                 return report();
             }
 
+            if (!lockRead(true, startNanos, timeoutNanos)) {
+                throw cancellationWaitTimedOut();
+            }
+
             try {
-                record(Boolean.TRUE.equals(delegate.get(timeout, unit)));
+                if (recordedOrCancelledUnderLock()) {
+                    return report();
+                }
+
+                if (remainingNanos(startNanos, timeoutNanos) == 0 || delegate.isDone()) {
+                    // A zero-time poll can read a response even when spymemcached's isDone() is false.
+                    // Keep cancellation out of the delegate's own synchronized per-operation status check.
+                    recordAvailableResponse();
+                    return report();
+                }
+            } finally {
+                cancelLock.readLock().unlock();
+            }
+
+            final Boolean response;
+            try {
+                response = awaitDelegate(startNanos, timeoutNanos);
             } catch (final ExecutionException | CancellationException e) {
-                record(unwrapCancellation(e));
+                if (!recordDelegateFailure(e, true, startNanos, timeoutNanos)) {
+                    // Bug fix: the deadline passed while a cancellation in progress held the lock; it
+                    // used to throw the delegate's cancellation unrecorded, without the timeout cause
+                    // that the recorded outcome carries.
+                    throw cancellationWaitTimedOut();
+                }
+                return report();
             } catch (final TimeoutException e) {
                 // A caller-timed wait is not an outcome, unless the flush was cancelled meanwhile.
-                if (!isRecordedOrCancelled()) {
+                if (!recordedOrCancelled(true, startNanos, timeoutNanos)) {
                     throw e;
                 }
+                return report();
+            }
+
+            if (!recordResponse(response, true, startNanos, timeoutNanos)) {
+                throw cancellationWaitTimedOut();
             }
 
             return report();
+        }
+
+        /** Polls the response latch under a lock. A caller timeout leaves the outcome open. */
+        private void recordAvailableResponse() throws InterruptedException, TimeoutException {
+            final Boolean response;
+            try {
+                response = delegate.get(0L, TimeUnit.NANOSECONDS);
+            } catch (final ExecutionException | CancellationException e) {
+                record(unwrapCancellation(e));
+                return;
+            } catch (final TimeoutException e) {
+                if (!recordedOrCancelledUnderLock()) {
+                    throw e;
+                }
+                return;
+            }
+
+            recordResponseUnderLock(response);
+        }
+
+        /**
+         * spymemcached times only its latch wait. After the latch opens it takes each operation's
+         * monitor, which a running callback (such as a simultaneous cancellation) can still hold.
+         * Bound the caller's wait independently: only a pending positive-time read needs a worker;
+         * interrupting it leaves the flush alone.
+         */
+        private Boolean awaitDelegate(final long startNanos, final long timeoutNanos) throws InterruptedException, ExecutionException, TimeoutException {
+            final FutureTask<Boolean> read = new FutureTask<>(() -> delegate.get(remainingNanos(startNanos, timeoutNanos), TimeUnit.NANOSECONDS));
+            Thread.startVirtualThread(read);
+            try {
+                return read.get(remainingNanos(startNanos, timeoutNanos), TimeUnit.NANOSECONDS);
+            } catch (final ExecutionException e) {
+                // Unwrap only the worker boundary. Preserve the delegate's original failure.
+                switch (e.getCause()) {
+                    case final ExecutionException failure -> throw failure;
+                    case final TimeoutException failure -> throw failure;
+                    case final InterruptedException failure -> throw failure;
+                    case final RuntimeException failure -> throw failure;
+                    case final Error failure -> throw failure;
+                    default -> throw e;
+                }
+            } finally {
+                read.cancel(true);
+            }
+        }
+
+        private static long remainingNanos(final long startNanos, final long timeoutNanos) {
+            return Math.max(0L, timeoutNanos - (System.nanoTime() - startNanos));
         }
 
         private void record(final Object first) {
             outcome.compareAndSet(null, first);
         }
 
+        private static TimeoutException cancellationWaitTimedOut() {
+            return new TimeoutException("Timed out waiting for the cancellation of the Memcached flush to complete");
+        }
+
         /**
-         * Returns whether an outcome is recorded, first recording a cancellation if the delegate
-         * reports the flush cancelled (spymemcached's own get would wait out the timeout first). Takes
-         * {@link #cancelLock} only while no outcome is recorded, so it waits for a timeout's
-         * cancellation in progress and then reports the outcome that cancellation recorded.
+         * Acquires the read lock: without a deadline (interruptibly) for an untimed call, otherwise
+         * only within what remains of {@code timeoutNanos} since {@code startNanos}. Only a
+         * cancellation in progress (the write lock) can keep it.
+         *
+         * @return {@code true} if the read lock is held
          */
-        private boolean isRecordedOrCancelled() {
-            if (outcome.get() != null) {
+        private boolean lockRead(final boolean timed, final long startNanos, final long timeoutNanos) throws InterruptedException {
+            if (!timed) {
+                // Bug fix: interruptible, as get() promises; lock() kept an interrupted reader waiting
+                // for the cancellation in progress and then reported its outcome instead.
+                cancelLock.readLock().lockInterruptibly();
                 return true;
             }
 
-            synchronized (cancelLock) {
-                if (outcome.get() == null && delegate.isCancelled()) {
-                    record(new CancellationException("Memcached flush was cancelled"));
-                }
+            return cancelLock.readLock().tryLock(remainingNanos(startNanos, timeoutNanos), TimeUnit.NANOSECONDS);
+        }
 
-                return outcome.get() != null;
+        /**
+         * Returns whether an outcome is recorded, first recording a cancellation if the delegate
+         * reports the flush cancelled (spymemcached's own get would wait out the timeout first). The
+         * probe runs under the read lock, which every wrapper-initiated cancellation excludes.
+         *
+         * @return whether an outcome was found within the available time
+         */
+        private boolean recordedOrCancelled(final boolean timed, final long startNanos, final long timeoutNanos) throws InterruptedException {
+            if (outcome.get() != null) {
+                return true;
+            } else if (!lockRead(timed, startNanos, timeoutNanos)) {
+                return false;
+            }
+
+            try {
+                return recordedOrCancelledUnderLock();
+            } finally {
+                cancelLock.readLock().unlock();
+            }
+        }
+
+        private boolean recordedOrCancelledUnderLock() {
+            if (outcome.get() == null && delegate.isCancelled()) {
+                record(new CancellationException("Memcached flush was cancelled"));
+            }
+            return outcome.get() != null;
+        }
+
+        /**
+         * Records a response spymemcached's get returned, under the read lock.
+         *
+         * @return {@code false} if a timed call's deadline passed before it got the lock (nothing is
+         *         recorded); always {@code true} for an untimed call
+         */
+        private boolean recordResponse(final Boolean response, final boolean timed, final long startNanos, final long timeoutNanos)
+                throws InterruptedException {
+            if (outcome.get() != null) {
+                return true;
+            } else if (!lockRead(timed, startNanos, timeoutNanos)) {
+                return false;
+            }
+
+            try {
+                recordResponseUnderLock(response);
+                return true;
+            } finally {
+                cancelLock.readLock().unlock();
             }
         }
 
         /**
-         * After the no-argument {@code get()} timed out: unless an outcome is recorded or the flush is
-         * cancelled already, cancels the delegate once and records the outcome that determines.
-         *
-         * @return {@code true} if this call cancelled the delegate (its caller then throws the timeout)
+         * Bug fix: a response is recorded under a lock, and a cancellation the delegate reports by now
+         * wins over it. Recorded without the lock, a response read just before a concurrent
+         * {@code cancel()} turned a future that observers already saw cancelled
+         * ({@code isCancelled() == true}, {@code state() == CANCELLED}) into a successful one, and that
+         * {@code cancel()}, having cancelled every node operation, returned {@code false}.
          */
-        private boolean cancelAfterTimeout(final RuntimeException timeout) {
-            synchronized (cancelLock) {
-                if (isRecordedOrCancelled()) {
-                    return false;
-                }
+        private void recordResponseUnderLock(final Boolean response) {
+            if (outcome.get() == null) {
+                record(delegate.isCancelled() ? new CancellationException("Memcached flush was cancelled") : Boolean.TRUE.equals(response));
+            }
+        }
 
-                cancelAfterFailure(delegate, timeout);
-                record(delegate.isCancelled() ? cancellationCausedBy(timeout) : new ExecutionException(timeout));
+        /**
+         * Records the failure spymemcached's get reported. A cancellation is recorded under the read
+         * lock: a waiter that a timeout's cancellation woke up would otherwise record it without the
+         * timeout as its cause before the timed-out caller records its outcome.
+         *
+         * @return {@code false} if a timed call's deadline passed before it got the lock (nothing is
+         *         recorded); always {@code true} for an untimed call
+         */
+        private boolean recordDelegateFailure(final Exception failure, final boolean timed, final long startNanos, final long timeoutNanos)
+                throws InterruptedException {
+            final Exception unwrapped = unwrapCancellation(failure);
+
+            if (!(unwrapped instanceof final CancellationException cancellation)) {
+                record(unwrapped);
                 return true;
+            } else if (!lockRead(timed, startNanos, timeoutNanos)) {
+                return false;
+            }
+
+            try {
+                record(cancellation);
+                return true;
+            } finally {
+                cancelLock.readLock().unlock();
+            }
+        }
+
+        /**
+         * After the no-argument {@code get()} timed out: unless an outcome is recorded, the flush is
+         * cancelled already, or it completed meanwhile, cancels the delegate once and records the
+         * outcome that determines. An interruption acquiring the lock or reading a late reply
+         * carries the original timeout as a suppressed exception.
+         *
+         * @return {@code true} if this caller should rethrow its original timeout
+         */
+        private boolean cancelAfterTimeout(final RuntimeException timeout) throws InterruptedException {
+            try {
+                cancelLock.writeLock().lockInterruptibly();
+                try {
+                    if (outcome.get() != null) {
+                        return false;
+                    }
+
+                    // isDone() also means that ANY node was cancelled. Check cancellation after
+                    // isDone so a partial cancellation cannot masquerade as an available reply.
+                    final boolean done = delegate.isDone();
+                    if (recordedOrCancelledUnderLock()) {
+                        return false;
+                    }
+
+                    if (done) {
+                        // Cleanup has already used the operation timeout. Only poll for the reply,
+                        // and never cancel a completed operation (its callbacks would run again).
+                        try {
+                            recordAvailableResponse();
+                        } catch (final TimeoutException | RuntimeException e) {
+                            if (e != timeout) {
+                                timeout.addSuppressed(e);
+                            }
+                            record(new ExecutionException(timeout));
+                            return true;
+                        }
+                        return false;
+                    }
+
+                    cancelAfterFailure(delegate, timeout);
+                    record(delegate.isCancelled() ? cancellationCausedBy(timeout) : new ExecutionException(timeout));
+                    return true;
+                } finally {
+                    cancelLock.writeLock().unlock();
+                }
+            } catch (final InterruptedException e) {
+                e.addSuppressed(timeout);
+                throw e;
             }
         }
 
@@ -3131,7 +3448,7 @@ public class SpyMemcached<T> extends AbstractDistributedCacheClient<T> implement
         if (N.isEmpty(serverAddresses)) {
             throw new IllegalArgumentException("No valid server addresses found in: " + serverUrl);
         }
-        checkResolved(serverUrl, serverAddresses);
+        checkAddresses(serverUrl, serverAddresses);
         // Reject eagerly with this library's IllegalArgumentException convention instead of
         // spymemcached's NullPointerException("Connection factory required").
         N.checkArgNotNull(connFactory, cs.connFactory);
@@ -3141,7 +3458,9 @@ public class SpyMemcached<T> extends AbstractDistributedCacheClient<T> implement
 
     /**
      * Rejects invalid ports and hostnames that could not be resolved while {@code serverUrl} was parsed.
-     * {@link AddrUtil#getAddressList(String)} returns an unresolved {@link InetSocketAddress}
+     * {@link AddrUtil#getAddressList(String)} accepts port 0, which no server listens on: spymemcached
+     * would open a channel that never connects and fail every operation routed to it by timeout, so
+     * it is rejected up front. It also returns an unresolved {@link InetSocketAddress}
      * instead of failing. spymemcached would then open its NIO selector and a socket channel for
      * every address up to and including the unresolved one before the non-blocking connect throws
      * {@code UnresolvedAddressException}; none of those channels (nor the selector) is closed on
@@ -3151,7 +3470,7 @@ public class SpyMemcached<T> extends AbstractDistributedCacheClient<T> implement
      * @param serverAddresses the parsed addresses
      * @throws IllegalArgumentException if any address has a non-positive port or is unresolved
      */
-    private static void checkResolved(final String serverUrl, final List<InetSocketAddress> serverAddresses) throws IllegalArgumentException {
+    private static void checkAddresses(final String serverUrl, final List<InetSocketAddress> serverAddresses) throws IllegalArgumentException {
         for (final InetSocketAddress address : serverAddresses) {
             if (address.getPort() <= 0) {
                 throw new IllegalArgumentException("Invalid server port '" + address.getPort() + "' in: " + serverUrl);
@@ -3175,27 +3494,58 @@ public class SpyMemcached<T> extends AbstractDistributedCacheClient<T> implement
      */
     private static MemcachedClient createSpyMemcachedClient(final String serverUrl, final List<InetSocketAddress> serverAddresses,
             final ConnectionFactory connFactory) throws IllegalArgumentException, UncheckedIOException, RuntimeException {
+        // Bug fix: a caller-supplied factory is wrapped so that the connection its createConnection
+        // returns is captured too; only this class's own factory used to be covered, so a custom
+        // factory whose method MemcachedClient calls after createConnection threw (its auth
+        // descriptor, listener executor, or operation timeout) leaked the started connection.
+        final AtomicReference<MemcachedConnection> createdByCustomFactory = new AtomicReference<>();
+        final ConnectionFactory factory = connFactory instanceof SpyConnectionFactory ? connFactory : capturingFactory(connFactory, createdByCustomFactory);
+
         try {
-            return new MemcachedClient(connFactory, serverAddresses);
+            return new MemcachedClient(factory, serverAddresses);
         } catch (final IOException e) {
-            shutdownCreatedConnection(connFactory, e);
+            // Only createConnection throws IOException, from inside the MemcachedConnection
+            // constructor, before any connection exists that could be shut down here.
             throw new UncheckedIOException("Failed to create Memcached client for server(s): " + serverUrl, e);
         } catch (final RuntimeException | Error e) {
-            shutdownCreatedConnection(connFactory, e);
+            shutdownCreatedConnection(factory instanceof final SpyConnectionFactory own ? own.createdConnection : createdByCustomFactory.get(), e);
             throw e;
         }
     }
 
-    private static void shutdownCreatedConnection(final ConnectionFactory connFactory, final Throwable primaryFailure) {
-        // If the MemcachedClient constructor failed AFTER connFactory.createConnection() returned
-        // (e.g. an OutOfMemoryError creating the listener executor or registering the auth observer),
-        // shut down the orphaned MemcachedConnection so its selector, channels, and I/O thread do not
-        // leak. A failure INSIDE createConnection (locator creation, I/O-thread start) happens in the
-        // MemcachedConnection constructor, which never returns the half-built connection; nothing can
-        // be closed for it here (see SpyConnectionFactory.createdConnection).
-        if (connFactory instanceof final SpyConnectionFactory scf && scf.createdConnection != null) {
+    /**
+     * Wraps a caller-supplied factory so that the connection its {@code createConnection} returns is
+     * recorded in {@code created}; every call is delegated unchanged. spymemcached never checks a
+     * factory's concrete class, so the proxy is transparent to it.
+     */
+    private static ConnectionFactory capturingFactory(final ConnectionFactory factory, final AtomicReference<MemcachedConnection> created) {
+        return (ConnectionFactory) Proxy.newProxyInstance(ConnectionFactory.class.getClassLoader(), new Class<?>[] { ConnectionFactory.class },
+                (_, method, args) -> {
+                    final Object result;
+                    try {
+                        result = method.invoke(factory, args);
+                    } catch (final InvocationTargetException e) {
+                        throw e.getCause();
+                    }
+
+                    if (result instanceof final MemcachedConnection connection && "createConnection".equals(method.getName())) {
+                        created.set(connection);
+                    }
+
+                    return result;
+                });
+    }
+
+    private static void shutdownCreatedConnection(final MemcachedConnection connection, final Throwable primaryFailure) {
+        // The MemcachedClient constructor failed AFTER createConnection() returned (e.g. an
+        // OutOfMemoryError creating the listener executor or registering the auth observer, or a
+        // custom factory method that throws): shut down the orphaned MemcachedConnection so its
+        // selector, channels, and I/O thread do not leak. A failure INSIDE createConnection happens
+        // in the MemcachedConnection constructor, which never returns the half-built connection;
+        // nothing can be closed for it here (see SpyConnectionFactory.createdConnection).
+        if (connection != null) {
             try {
-                scf.createdConnection.shutdown();
+                connection.shutdown();
             } catch (final Throwable closeFailure) {
                 if (closeFailure != primaryFailure) {
                     primaryFailure.addSuppressed(closeFailure);

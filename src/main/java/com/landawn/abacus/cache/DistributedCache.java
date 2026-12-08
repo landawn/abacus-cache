@@ -519,8 +519,7 @@ public class DistributedCache<K, V> extends AbstractCache<K, V> {
         // miss rather than an exception. Logged at debug with the post-failure count to aid
         // diagnosis without flooding logs while the circuit is open.
         if (logger.isDebugEnabled()) {
-            // Compared before adding: at a saturated count of Integer.MAX_VALUE, "+ 1" overflowed and
-            // logged a negative count.
+            // Compared before adding, so a count saturated at Integer.MAX_VALUE cannot overflow.
             final int postFailureCount = maxFailuresBeforeCircuitOpen == 0 ? 1
                     : previousState.failedCount < maxFailuresBeforeCircuitOpen ? previousState.failedCount + 1 : maxFailuresBeforeCircuitOpen;
             logger.debug("Distributed cache read failed (treated as cache miss); consecutive failure count is ~" + postFailureCount, failure);

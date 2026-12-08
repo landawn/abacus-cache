@@ -63,12 +63,13 @@ import lombok.experimental.Accessors;
  * <li>Without Kryo on the classpath (and with no custom serializer), values are serialized as JSON,
  *     which restores a value's runtime class but not its erased type arguments: the elements of a
  *     collection or map value come back in their JSON-native forms. JDK collection and map classes
- *     the JSON parser cannot instantiate come back as their standard interface types, also as an
- *     array's component type. For example, an {@code EnumSet<TimeUnit>} reads back as a
- *     {@code Set<String>} (a caller expecting an {@code EnumSet} gets a {@link ClassCastException}),
- *     an {@code EnumMap} as a {@code Map} with {@code String} keys, and an {@code EnumSet<?>[]} as a
- *     {@code Set<?>[]}. Other arrays keep their component type and bean properties their declared
- *     generic types</li>
+ *     the JSON parser cannot instantiate come back as an instantiable JDK class implementing the
+ *     same collection/map interfaces, keeping their iteration order (also as an array's component
+ *     type). For example, an {@code EnumSet<TimeUnit>} reads back as a {@code LinkedHashSet<String>}
+ *     (a caller expecting an {@code EnumSet} gets a {@link ClassCastException}), an {@code EnumMap}
+ *     as a {@code LinkedHashMap} with {@code String} keys, and an {@code EnumSet<?>[]} as a
+ *     {@code LinkedHashSet<?>[]}. Other arrays keep their component type and bean properties their
+ *     declared generic types</li>
  * <li>{@link java.nio.ByteBuffer} values store bytes from index 0 to the current position. Reads
  *     return independent writable, array-backed heap buffers for all inputs, including direct,
  *     read-only, and file-mapped buffers. A returned buffer's position and limit both equal the
@@ -171,7 +172,7 @@ public class OffHeapCache<K, V> extends AbstractOffHeapCache<K, V> {
      * <p><b>Memory Management:</b>
      * The memory is allocated immediately from native (off-heap) memory using sun.misc.Unsafe.
      * A registered JVM shutdown hook releases it at process shutdown; {@link #close()} is available
-     * for deliberate early release. The actual allocation size is {@code capacityInMB * 1048576}
+     * for deliberate early release. The actual allocation size is {@code capacityInMB * 1048576L}
      * bytes (1MB = 1,048,576 bytes).
      *
      * <p><b>Usage Examples:</b>
@@ -221,10 +222,11 @@ public class OffHeapCache<K, V> extends AbstractOffHeapCache<K, V> {
      * }</pre>
      *
      * @param capacityInMB the total off-heap memory to allocate in megabytes. Must be positive.
-     *                     The actual capacity will be {@code capacityInMB * 1048576} bytes.
+     *                     The actual capacity will be {@code capacityInMB * 1048576L} bytes.
      * @param evictDelay the delay between eviction runs in milliseconds. Use 0 or negative to disable automatic eviction.
      * @throws IllegalArgumentException if {@code capacityInMB} is not positive
-     * @throws OutOfMemoryError if native memory allocation fails
+     * @throws OutOfMemoryError if native memory allocation fails, or if the Java heap cannot hold the
+     *         per-megabyte segment bookkeeping
      * @throws RejectedExecutionException if {@code evictDelay} is positive and the maintenance scheduler rejects its task
      * @throws IllegalStateException if the JVM is already shutting down when the cache registers its shutdown hook
      */
@@ -256,12 +258,13 @@ public class OffHeapCache<K, V> extends AbstractOffHeapCache<K, V> {
      * }</pre>
      *
      * @param capacityInMB the total off-heap memory to allocate in megabytes. Must be positive.
-     *                     The actual capacity will be {@code capacityInMB * 1048576} bytes.
+     *                     The actual capacity will be {@code capacityInMB * 1048576L} bytes.
      * @param evictDelay the delay between eviction runs in milliseconds. Use 0 or negative to disable automatic eviction.
      * @param defaultLiveTime default time-to-live for entries in milliseconds. Use 0 or negative for no TTL expiration.
      * @param defaultMaxIdleTime default maximum idle time for entries in milliseconds. Use 0 or negative for no idle timeout.
      * @throws IllegalArgumentException if {@code capacityInMB} is not positive
-     * @throws OutOfMemoryError if native memory allocation fails
+     * @throws OutOfMemoryError if native memory allocation fails, or if the Java heap cannot hold the
+     *         per-megabyte segment bookkeeping
      * @throws RejectedExecutionException if {@code evictDelay} is positive and the maintenance scheduler rejects its task
      * @throws IllegalStateException if the JVM is already shutting down when the cache registers its shutdown hook
      */
@@ -288,7 +291,7 @@ public class OffHeapCache<K, V> extends AbstractOffHeapCache<K, V> {
      * that no disk store absorbs.
      *
      * @param capacityInMB the total off-heap memory to allocate in megabytes. Must be positive.
-     *                     The actual capacity will be {@code capacityInMB * 1048576} bytes.
+     *                     The actual capacity will be {@code capacityInMB * 1048576L} bytes.
      * @param maxBlockSize maximum size of a single memory block in bytes for memory allocation efficiency.
      *                     Must be between 1024 and SEGMENT_SIZE (1,048,576). The value is rounded up to the
      *                     nearest multiple of MIN_BLOCK_SIZE (64 bytes). Values larger than maxBlockSize
@@ -324,7 +327,8 @@ public class OffHeapCache<K, V> extends AbstractOffHeapCache<K, V> {
      *                      promote it into memory). Use null for default behavior (always try memory first).
      * @throws IllegalArgumentException if {@code capacityInMB} is not positive, if {@code maxBlockSize} is
      *                                  outside [1024, 1048576], or if {@code vacatingFactor} is NaN or outside [0.0, 1.0]
-     * @throws OutOfMemoryError if native memory allocation fails
+     * @throws OutOfMemoryError if native memory allocation fails, or if the Java heap cannot hold the
+     *         per-megabyte segment bookkeeping
      * @throws RejectedExecutionException if {@code evictDelay} is positive and the maintenance scheduler rejects its task
      * @throws IllegalStateException if the JVM is already shutting down when the cache registers its shutdown hook
      */
@@ -354,7 +358,7 @@ public class OffHeapCache<K, V> extends AbstractOffHeapCache<K, V> {
      *
      * @param capacityInBytes the number of bytes to allocate. Must be positive. Through normal construction
      *                        this is always a multiple of SEGMENT_SIZE (1,048,576 bytes), since the region
-     *                        is sized as {@code capacityInMB * 1048576}.
+     *                        is sized as {@code capacityInMB * 1048576L}.
      * @return the base address (pointer) of the allocated memory block in native memory. This address is
      *         used for all subsequent memory access operations via copyToMemory and copyFromMemory.
      * @throws IllegalArgumentException if {@code capacityInBytes} is negative
@@ -535,9 +539,11 @@ public class OffHeapCache<K, V> extends AbstractOffHeapCache<K, V> {
      * eviction policies, serialization, and disk spillover options. All setters
      * return the builder instance for method chaining.
      *
-     * <p>The builder uses Lombok's {@code @Data} and {@code @Accessors} annotations to generate fluent
-     * setter methods automatically. All fields have sensible defaults (except {@code capacityInMB}, which is required)
-     * and can be overridden as needed before calling {@link #build()}.
+     * <p>The fluent setters are written out so that each can validate its argument; Lombok's
+     * {@code @Data} and {@code @Accessors(fluent = true)} generate only the fluent getters (and
+     * {@code equals}/{@code hashCode}/{@code toString}). All fields have sensible defaults (except
+     * {@code capacityInMB}, which is required) and can be overridden as needed before calling
+     * {@link #build()}.
      * Custom serializers, deserializers, promotion predicates, storage selectors, and
      * stores may be invoked concurrently and therefore must be thread-safe.
      *
@@ -632,7 +638,7 @@ public class OffHeapCache<K, V> extends AbstractOffHeapCache<K, V> {
         /**
          * The total off-heap memory capacity in megabytes.
          * This is a required field and must be set to a positive value before calling {@link #build()}.
-         * The actual capacity will be {@code capacityInMB * 1048576} bytes.
+         * The actual capacity will be {@code capacityInMB * 1048576L} bytes.
          *
          * <p>Default: 0 (must be set to a positive value)
          */

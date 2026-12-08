@@ -374,9 +374,9 @@ public class KryoTranscoder<T> implements Transcoder<T> {
                 if (!isCausedBy(e, sizeFailure)) {
                     sizeFailure.addSuppressed(e);
                 } else if (e != sizeFailure) {
-                    // Carry a wrapper's suppressed failures (e.g. a close failure) over to the
-                    // rejection. Bug fix: skipped when the stream's rejection propagated unwrapped,
-                    // which copied its own suppressed failures onto itself a second time.
+                    // The rejection is thrown in place of the wrapper that carried it, so carry the
+                    // wrapper's suppressed failures (e.g. a close failure that try-with-resources
+                    // attached) over to it. A rejection that propagated unwrapped already has its own.
                     for (final Throwable suppressed : e.getSuppressed()) {
                         if (suppressed != sizeFailure) {
                             sizeFailure.addSuppressed(suppressed);
@@ -536,8 +536,12 @@ public class KryoTranscoder<T> implements Transcoder<T> {
             }
 
             // Throw a distinct instance on subsequent writes (e.g. FilterOutputStream.close() flushing
-            // in try-with-resources) so primaryException.addSuppressed(closeException) never self-suppresses.
-            throw new IllegalArgumentException(sizeFailure.getMessage());
+            // in try-with-resources) so primaryException.addSuppressed(closeException) never
+            // self-suppresses. Bug fix: it carries the rejection as its cause, so encode recognizes it
+            // as a repeat of that rejection; without a cause, a write after a serializer swallowed the
+            // rejection (KryoParser's final flush always writes) attached a copy of the rejection to
+            // the rejection as a suppressed exception.
+            throw new IllegalArgumentException(sizeFailure.getMessage(), sizeFailure);
         }
 
         void throwIfRejected() {
@@ -632,6 +636,9 @@ public class KryoTranscoder<T> implements Transcoder<T> {
         try {
             return kryoParser.decode(data);
         } catch (final NoClassDefFoundError e) {
+            // A payload naming a class that is missing, cannot be initialized, or (on a
+            // case-insensitive file system) differs from a real class only in case fails inside
+            // Class.forName with NoClassDefFoundError; report it like any other undecodable payload.
             throw KryoFailures.ofDecode(e);
         } catch (final IncompatibleClassChangeError e) {
             // Kryo's generated (ReflectASM) constructor accessor executes `new` directly, so a foreign

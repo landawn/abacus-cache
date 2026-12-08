@@ -157,6 +157,37 @@ class OffHeapCacheStatsTest {
         assertThrows(NullPointerException.class, () -> new OffHeapCacheStats(0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, z, z, 1, slots));
     }
 
+    /**
+     * Statistics produced by a cache take the canonical constructor's copy-free path for the
+     * occupied-slots map the cache already built. That map must be just as deeply unmodifiable, must
+     * not expose the internal wrapper, and must behave like a copy for equality.
+     */
+    @Test
+    void statsProducedByACacheExposeADeeplyUnmodifiableOccupiedSlotsMap() {
+        final OffHeapCache<String, byte[]> cache = OffHeapCache.<String, byte[]> builder().capacityInMB(2).evictDelay(0).build();
+        try {
+            assertTrue(cache.put("small", new byte[10]));
+            assertTrue(cache.put("larger", new byte[1000]));
+
+            final OffHeapCacheStats stats = cache.stats();
+            final Map<Integer, Map<Integer, Integer>> slots = stats.occupiedSlots();
+            assertEquals(Map.of(64, Map.of(0, 1), 1024, Map.of(1, 1)), slots);
+            assertTrue(!slots.getClass().getName().contains("TrustedOccupiedSlots"), slots.getClass().getName());
+            assertThrows(UnsupportedOperationException.class, () -> slots.put(128, Map.of()));
+            assertThrows(UnsupportedOperationException.class, () -> slots.get(64).put(4, 5));
+            assertThrows(UnsupportedOperationException.class, () -> slots.entrySet().iterator().next().setValue(Map.of()));
+
+            final OffHeapCacheStats rebuilt = new OffHeapCacheStats(stats.capacity(), stats.size(), stats.sizeOnDisk(), stats.putCount(),
+                    stats.putCountToDisk(), stats.getCount(), stats.hitCount(), stats.hitCountFromDisk(), stats.missCount(), stats.evictionCount(),
+                    stats.evictionCountFromDisk(), stats.allocatedMemory(), stats.occupiedMemory(), stats.dataSize(), stats.dataSizeOnDisk(),
+                    stats.writeToDiskTimeStats(), stats.readFromDiskTimeStats(), stats.segmentSize(), new java.util.HashMap<>(slots));
+            assertEquals(rebuilt, stats);
+            assertEquals(rebuilt.hashCode(), stats.hashCode());
+        } finally {
+            cache.close();
+        }
+    }
+
     @Test
     void recordValidatesAndDefensivelyCopiesOccupiedSlots() {
         final MinMaxAvg z = new MinMaxAvg(0, 0, 0);

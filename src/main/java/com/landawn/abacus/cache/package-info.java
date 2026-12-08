@@ -145,7 +145,9 @@
  * the owning component stops, or when a dynamically configured cache is replaced. The call is
  * idempotent, and a cache cannot be reopened once closed; all built-in implementations reject
  * subsequent data operations with {@link java.lang.IllegalStateException} (a custom implementation may
- * instead behave as if the cache were empty).
+ * instead behave as if the cache were empty). An operation an implementation does not support at all,
+ * such as {@code keySet()} or {@code size()} on {@code Ehcache}, keeps throwing
+ * {@link java.lang.UnsupportedOperationException} after close as before it.
  *
  * @see com.landawn.abacus.cache.Cache
  * @see com.landawn.abacus.cache.CacheFactory

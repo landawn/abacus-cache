@@ -198,8 +198,8 @@ abstract class AbstractJedisCacheClient<T> extends AbstractDistributedCacheClien
      * Parses a constructor server URL into socket addresses, shared by both concrete constructors
      * so their validation stays identical.
      *
-     * @param serverUrl the server URL(s) in {@code host1:port1,host2:port2,...} format; must not be
-     *                  {@code null} or empty
+     * @param serverUrl one or more {@code host:port} addresses separated by commas, whitespace, or
+     *                  both; must not be {@code null} or empty
      * @return the parsed addresses; never empty
      * @throws IllegalArgumentException if {@code serverUrl} is {@code null}, empty, malformed, or yields
      *         no addresses
@@ -388,8 +388,7 @@ abstract class AbstractJedisCacheClient<T> extends AbstractDistributedCacheClien
         // Unsubclassed JRedis/JRedisCluster already produce a fresh UTF-8 byte[] from String.getBytes;
         // custom subclasses keep a defensive clone because an overridden getKeyBytes may reuse a buffer.
         final Class<?> runtimeClass = getClass();
-        final Function<String, byte[]> encoder = (runtimeClass == JRedis.class || runtimeClass == JRedisCluster.class)
-                ? AbstractJedisCacheClient::utf8KeyBytes
+        final Function<String, byte[]> encoder = (runtimeClass == JRedis.class || runtimeClass == JRedisCluster.class) ? AbstractJedisCacheClient::utf8KeyBytes
                 : key -> getKeyBytes(key).clone();
         int index = 0;
 
@@ -413,14 +412,17 @@ abstract class AbstractJedisCacheClient<T> extends AbstractDistributedCacheClien
     }
 
     /**
-     * Fetches each distinct key from an already validated and encoded snapshot.
+     * Fetches each distinct key from an already validated and encoded snapshot, one {@code GET} per
+     * key (the Redis Cluster client keeps this: its keys rarely share a hash slot, and Jedis would
+     * split a multi-slot {@code MGET} into per-node commands anyway). Package-private: only
+     * {@link JRedis} overrides it.
      *
      * @param keyBytesByKey the private, validated snapshot mapping distinct keys to encoded key bytes
      * @return the found non-null values, indexed by key
      * @throws RuntimeException if acquiring a Redis connection or executing GET fails, Redis rejects
      *         the command, or a returned payload cannot be decoded by the configured Kryo serializers
      */
-    protected Map<String, T> fetchBulk(final Map<String, byte[]> keyBytesByKey) throws RuntimeException {
+    Map<String, T> fetchBulk(final Map<String, byte[]> keyBytesByKey) throws RuntimeException {
         if (keyBytesByKey.isEmpty()) {
             return new HashMap<>();
         }
@@ -943,7 +945,12 @@ abstract class AbstractJedisCacheClient<T> extends AbstractDistributedCacheClien
      * serializer calls) can raise the same two errors, and their type cannot tell the cases apart,
      * so the exception message names both causes. The other subclasses ({@link NoSuchMethodError},
      * {@link NoSuchFieldError}, {@link IllegalAccessError}, {@link AbstractMethodError}) only signal
-     * such a class incompatibility and are not converted.
+     * such a class incompatibility and are not converted. A {@link NoClassDefFoundError} (a payload
+     * naming a missing class, a class that cannot be initialized, or, on a case-insensitive file
+     * system, a class name in the wrong case) is converted to a {@code KryoException} as well. Note
+     * that {@link DistributedCache#getOrNull} counts a {@code KryoException} toward its circuit
+     * breaker like any other read failure, so a hot key that keeps failing this way (for example a
+     * missing dependency) can open the circuit for every key.
      *
      * @param bytes the byte array to decode. May be {@code null} or empty.
      * @return the deserialized object, or {@code null} if the byte array is {@code null} or empty

@@ -356,10 +356,11 @@ public class Ehcache<K, V> extends AbstractCache<K, V> {
      *       without consulting the loader.</li>
      * </ul>
      *
-     * <p>In both configurations (with or without a cache loader), Ehcache 3 returns a map that
-     * contains an entry for every requested key, mapping unresolved or absent keys to {@code null}.
-     * In other words, do not rely on {@code result.containsKey(k) == false} meaning "absent" —
-     * check {@code result.get(k) == null} instead.
+     * <p>Ehcache 3 normally returns a map that contains an entry for every requested key, mapping
+     * unresolved or absent keys to {@code null}. When a cache loader is configured and the store
+     * fails, though, its resilience strategy returns whatever the loader's {@code loadAll} returned,
+     * which may omit keys. Either way, do not rely on {@code result.containsKey(k)} meaning
+     * "present" or "absent": check {@code result.get(k) == null} instead.
      *
      * <p><b>&#9888;&#65039; Partial result:</b> If bulk loading fails, some requested keys may
      * already have succeeded. Inspect the success and failure maps carried by

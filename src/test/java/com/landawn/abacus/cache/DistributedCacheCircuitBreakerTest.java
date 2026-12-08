@@ -847,9 +847,9 @@ class DistributedCacheCircuitBreakerTest {
     }
 
     /**
-     * Regression: with the supported threshold {@code Integer.MAX_VALUE}, a failure after the count
-     * saturated computed {@code count + 1} before capping it, so the debug log reported
-     * {@code -2147483648} although the breaker state stayed saturated.
+     * With the supported threshold {@code Integer.MAX_VALUE}, a failure after the count saturated
+     * still logs the saturated post-failure count: computing {@code count + 1} before capping it
+     * would overflow to {@code -2147483648}.
      */
     @Test
     @ResourceLock(LogCapture.RESOURCE)

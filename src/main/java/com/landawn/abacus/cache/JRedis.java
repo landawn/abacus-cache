@@ -42,7 +42,7 @@ import redis.clients.jedis.UnifiedJedis;
  * <ul>
  *   <li>Client-side sharding across multiple standalone Redis instances for horizontal scaling</li>
  *   <li>A thread-safe {@link RedisClient} (with its own internal connection pool) per shard</li>
- *   <li>Per-shard {@code MGET} batching for {@link #getBulk} requests (a key holding a non-string
+ *   <li>Per-shard {@code MGET} batching (at most 1000 keys per command) for {@link #getBulk} requests (a key holding a non-string
  *       value, written by another application, reads as a miss there, while {@link #get} fails
  *       with Redis's {@code WRONGTYPE} error)</li>
  *   <li>Efficient object serialization using Kryo parser ({@code null} values stored as empty byte arrays)</li>
@@ -223,10 +223,9 @@ public class JRedis<T> extends AbstractJedisCacheClient<T> {
                         .build());
             }
         } catch (final RuntimeException | Error e) {
-            if (e instanceof final RuntimeException re) {
-                restoreInterruptIfConsumed(re);
+            if (e instanceof final RuntimeException re0) {
+                restoreInterruptIfConsumed(re0);
             }
-
             // If a later shard's construction fails, close the already-built ones: each owns a
             // connection pool with a scheduled evictor task that would otherwise survive until JVM
             // exit with no reference left to close it.
@@ -245,6 +244,10 @@ public class JRedis<T> extends AbstractJedisCacheClient<T> {
                 }
             }
 
+            // Bug fix: restore a consumed interrupt only after the cleanup. Closing the last pool
+            // cancels commons-pool2's shared evictor, whose EvictionTimer.cancel awaits termination and
+            // swallows an InterruptedException, so a flag restored before the cleanup could be
+            // cleared again.
             throw e;
         }
 
@@ -281,33 +284,51 @@ public class JRedis<T> extends AbstractJedisCacheClient<T> {
         return Math.floorMod(crc.getValue(), shardCount);
     }
 
+    /**
+     * Reads the keys with Redis {@code MGET}, which every standalone shard answers in key order. The
+     * keys are grouped by the client {@link #clientFor(byte[])} routes them to, exactly as single-key
+     * reads and writes are routed, so a subclass's routing override applies to bulk reads too; each
+     * group is read with one {@code MGET} per {@value #MGET_BATCH_SIZE} keys, so a very large bulk
+     * read does not block a shard with one unbounded command. Every key is read with {@code MGET},
+     * even a shard's only one: a key holding a non-string value (written by another application)
+     * reads as a miss here, whereas {@link #get(String)} (Redis {@code GET}) fails with
+     * {@code WRONGTYPE}.
+     *
+     * @param keyBytesByKey the private, validated snapshot mapping distinct keys to encoded key bytes
+     * @return the found non-null values, indexed by key
+     * @throws RuntimeException if routing a key, acquiring a Redis connection, or executing
+     *         {@code MGET} fails, Redis rejects the command, or a returned payload cannot be decoded
+     *         by the configured Kryo serializers
+     */
     @Override
-    protected Map<String, T> fetchBulk(final Map<String, byte[]> keyBytesByKey) throws RuntimeException {
+    Map<String, T> fetchBulk(final Map<String, byte[]> keyBytesByKey) throws RuntimeException {
         final int keyCount = keyBytesByKey.size();
         if (keyCount == 0) {
             return new HashMap<>();
         }
 
-        // Unlike Redis Cluster (where multi-key MGET requires hash-tag co-location and Jedis's
-        // MultiClusterPipeline does not preserve per-key response positions across slots), every
-        // standalone shard supports native multi-key MGET in exact positional order.
-        //
-        // Group distinct keys by owning client so at most one MGET round-trip is issued per shard.
-        // Bug fix: route through clientFor(byte[]), exactly like single-key reads and writes. Grouping
-        // by the private shard index bypassed a subclass's routing override, so a value written to
-        // one backend was bulk-read from another.
+        final Map<String, T> result = HashMap.newHashMap(keyCount);
+
+        if (clients.size() == 1 && getClass() == JRedis.class) {
+            // One shard and no routing override: every key goes to the sole client, so skip grouping.
+            fetchShardBulk(clients.get(0), new ArrayList<>(keyBytesByKey.entrySet()), result);
+            return result;
+        }
+
         // The grouping runs inside runCommand, like the single-key paths' clientFor calls, so a routing
         // override that fails with a Jedis exception carrying a consumed interrupt gets the caller's
         // interrupt flag restored.
         final Map<UnifiedJedis, List<Map.Entry<String, byte[]>>> byClient = runCommand(() -> groupByClient(keyBytesByKey));
 
-        final Map<String, T> result = HashMap.newHashMap(keyCount);
         for (final Map.Entry<UnifiedJedis, List<Map.Entry<String, byte[]>>> group : byClient.entrySet()) {
             fetchShardBulk(group.getKey(), group.getValue(), result);
         }
 
         return result;
     }
+
+    /** The most keys a single {@code MGET} carries; larger bulk reads are split into several. */
+    static final int MGET_BATCH_SIZE = 1000;
 
     private Map<UnifiedJedis, List<Map.Entry<String, byte[]>>> groupByClient(final Map<String, byte[]> keyBytesByKey) {
         final Map<UnifiedJedis, List<Map.Entry<String, byte[]>>> byClient = new IdentityHashMap<>();
@@ -320,24 +341,29 @@ public class JRedis<T> extends AbstractJedisCacheClient<T> {
     }
 
     /**
-     * Reads one shard's keys with a single {@code MGET}. Bug fix: {@code MGET} is used even for a single
-     * key. A one-key {@code GET} fails with {@code WRONGTYPE} for a key holding a non-string value
-     * (written by another application), while {@code MGET} reports it as a miss, so the outcome for
-     * such a key depended on how many other requested keys shared its shard.
+     * Reads one shard's keys with {@code MGET}, at most {@value #MGET_BATCH_SIZE} keys per command.
+     * {@code MGET} is used even for a single key, so a key holding a non-string value always reads as
+     * a miss, however many other requested keys share its shard (a one-key {@code GET} would fail
+     * with {@code WRONGTYPE} instead).
      */
     private void fetchShardBulk(final UnifiedJedis shardClient, final List<Map.Entry<String, byte[]>> shardEntries, final Map<String, T> result) {
-        final byte[][] rawKeys = new byte[shardEntries.size()][];
-        for (int i = 0; i < rawKeys.length; i++) {
-            rawKeys[i] = shardEntries.get(i).getValue();
-        }
+        final int size = shardEntries.size();
 
-        final List<byte[]> rawValues = runCommand(() -> shardClient.mget(rawKeys));
-        if (rawValues != null) {
-            final int replyCount = Math.min(rawKeys.length, rawValues.size());
-            for (int i = 0; i < replyCount; i++) {
-                final T decoded = decode(rawValues.get(i));
-                if (decoded != null) {
-                    result.put(shardEntries.get(i).getKey(), decoded);
+        for (int from = 0; from < size; from += MGET_BATCH_SIZE) {
+            final int batchSize = Math.min(MGET_BATCH_SIZE, size - from);
+            final byte[][] rawKeys = new byte[batchSize][];
+            for (int i = 0; i < batchSize; i++) {
+                rawKeys[i] = shardEntries.get(from + i).getValue();
+            }
+
+            final List<byte[]> rawValues = runCommand(() -> shardClient.mget(rawKeys));
+            if (rawValues != null) {
+                final int replyCount = Math.min(batchSize, rawValues.size());
+                for (int i = 0; i < replyCount; i++) {
+                    final T decoded = decode(rawValues.get(i));
+                    if (decoded != null) {
+                        result.put(shardEntries.get(from + i).getKey(), decoded);
+                    }
                 }
             }
         }

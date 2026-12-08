@@ -40,6 +40,37 @@ class OffHeapCacheTest {
 
     // Construction
 
+    /** The hand-written fluent setters and the Lombok fluent getters agree, as for ForeignMemoryOffHeapCache. */
+    @Test
+    void builderExplicitSettersAndGettersConfigureCacheCleanly() {
+        final OffHeapCache.Builder<String, byte[]> builder = OffHeapCache.<String, byte[]> builder()
+                .capacityInMB(1)
+                .maxBlockSizeInBytes(4096)
+                .evictDelay(0)
+                .defaultLiveTime(120_000L)
+                .defaultMaxIdleTime(60_000L)
+                .vacatingFactor(0.25f)
+                .offHeapStore(null)
+                .statsTimeOnDisk(false);
+
+        assertEquals(1, builder.capacityInMB());
+        assertEquals(4096, builder.maxBlockSizeInBytes());
+        assertEquals(0L, builder.evictDelay());
+        assertEquals(120_000L, builder.defaultLiveTime());
+        assertEquals(60_000L, builder.defaultMaxIdleTime());
+        assertEquals(0.25f, builder.vacatingFactor());
+        assertNull(builder.offHeapStore());
+        assertFalse(builder.statsTimeOnDisk());
+
+        final OffHeapCache<String, byte[]> cache = builder.build();
+        try {
+            assertTrue(cache.put("k", new byte[] { 1, 2, 3 }));
+            assertArrayEquals(new byte[] { 1, 2, 3 }, cache.getOrNull("k"));
+        } finally {
+            cache.close();
+        }
+    }
+
     @Test
     void builderFunctionalArgumentsNullRejected() {
         final OffHeapCache.Builder<String, Account> builder = OffHeapCache.builder();

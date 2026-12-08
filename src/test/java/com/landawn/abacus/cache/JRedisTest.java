@@ -517,10 +517,10 @@ class JRedisTest {
     }
 
     /**
-     * Regression: a shard's only requested key was read with GET and several keys with MGET. Redis
-     * answers a key holding a non-string value with a WRONGTYPE error for GET but with nil for MGET,
-     * so such a key failed the whole bulk read or read as a miss depending on the other keys in the
-     * request. Every bulk read now uses MGET.
+     * Every bulk read uses MGET, even for a shard's only requested key. Redis answers a key holding a
+     * non-string value with a WRONGTYPE error for GET but with nil for MGET, so mixing the two would
+     * make such a key fail the whole bulk read or read as a miss depending on the other keys in the
+     * request.
      */
     @Test
     void getBulkReadsASoleShardKeyWithMgetLikeSeveralKeys() {
@@ -541,9 +541,9 @@ class JRedisTest {
     }
 
     /**
-     * Regression: getBulk and put called the {@code clientFor} hook outside {@code runCommand}, so a
-     * routing override failing with a Jedis exception that carries a consumed interrupt left the
-     * caller's interrupt flag clear, while get (whose clientFor call ran inside runCommand) restored it.
+     * Every path calls the {@code clientFor} hook inside {@code runCommand}, so a routing override that
+     * fails with a Jedis exception carrying a consumed interrupt gets the caller's interrupt flag
+     * restored (put used to call it outside, as an earlier draft of getBulk did).
      */
     @Test
     void routingFailureCarryingAConsumedInterruptRestoresTheFlagOnEveryPath() {
@@ -571,10 +571,9 @@ class JRedisTest {
     }
 
     /**
-     * Regression: getBulk grouped keys by the private shard index (or read the sole shard directly)
-     * instead of asking the protected {@code clientFor} hook, so a subclass that overrides routing
-     * wrote a value to one backend and bulk-read it from another: {@code get("k")} found it while
-     * {@code getBulk("k")} returned an empty map.
+     * getBulk routes keys through the protected {@code clientFor} hook, like get and put, so a subclass
+     * that overrides routing reads in bulk from the backend it wrote to (grouping by the private shard
+     * index would make {@code get("k")} find a value that {@code getBulk("k")} misses).
      */
     @Test
     void getBulkHonorsASubclassRoutingOverride() {
@@ -603,6 +602,9 @@ class JRedisTest {
     @Test
     void constructorRestoresInterruptFlagAndRejectsInvalidTimeoutBeforeResolving() {
         assertThrows(IllegalArgumentException.class, () -> new JRedis<>("unresolvable-host.invalid:6379", 0));
+        // Both arguments are invalid (port 0, timeout 0): the timeout is validated first.
+        final IllegalArgumentException bothInvalid = assertThrows(IllegalArgumentException.class, () -> new JRedis<>("127.0.0.1:0", 0));
+        assertTrue(bothInvalid.getMessage().contains("timeout"), bothInvalid.getMessage());
 
         final JedisException interruptedFailure = new JedisException("interrupted", new InterruptedException());
         ctorIntercept.close();
@@ -620,6 +622,76 @@ class JRedisTest {
             ctorIntercept.close();
             ctorIntercept = Mockito.mockConstruction(RedisClient.class, (poolMock, context) -> shards.add(poolMock));
         }
+    }
+
+    /**
+     * Regression: with several servers, a later shard's construction failure carrying a consumed
+     * interrupt had its flag restored before the already-built shards were closed, and closing the
+     * last commons-pool2 pool (EvictionTimer.cancel swallows an InterruptedException) could clear it
+     * again. The flag is now restored after that cleanup.
+     */
+    @Test
+    void constructorRestoresTheInterruptAfterClosingTheShardsAlreadyBuilt() {
+        final JedisException interruptedFailure = new JedisException("interrupted", new InterruptedException());
+        ctorIntercept.close();
+        try {
+            ctorIntercept = Mockito.mockConstruction(RedisClient.class, (client, ctx) -> {
+                if (ctx.getCount() == 1) {
+                    // The first shard is built; closing it clears the interrupt, as the evictor's
+                    // swallowed InterruptedException does.
+                    Mockito.doAnswer(invocation -> {
+                        Thread.interrupted();
+                        return null;
+                    }).when(client).close();
+                    return;
+                }
+
+                Thread.interrupted(); // the second shard's pool wait consumed the interrupt
+                throw interruptedFailure;
+            });
+            Thread.interrupted();
+
+            final RuntimeException thrown = assertThrows(RuntimeException.class, () -> new JRedis<>("127.0.0.1:6379,127.0.0.1:6380", 1000));
+            assertSame(interruptedFailure, thrown.getCause());
+            assertTrue(Thread.currentThread().isInterrupted(), "the restored interrupt must survive closing the first shard");
+            Mockito.verify(ctorIntercept.constructed().get(0)).close();
+        } finally {
+            Thread.interrupted();
+            ctorIntercept.close();
+            ctorIntercept = Mockito.mockConstruction(RedisClient.class, (poolMock, context) -> shards.add(poolMock));
+        }
+    }
+
+    /**
+     * A bulk read splits each shard's keys into MGET commands of at most MGET_BATCH_SIZE keys, so a
+     * very large read never blocks a shard with one unbounded command, and reassembles every result.
+     */
+    @Test
+    void getBulkSplitsLargeReadsIntoBoundedMgetBatches() {
+        final com.landawn.abacus.parser.KryoParser kryo = com.landawn.abacus.parser.ParserFactory.createKryoParser();
+        final List<Integer> batchSizes = new ArrayList<>();
+        when(mockJedis.mget(any(byte[][].class))).thenAnswer(invocation -> {
+            final Object[] rawKeys = invocation.getArguments();
+            batchSizes.add(rawKeys.length);
+            final List<byte[]> replies = new ArrayList<>();
+            for (final Object rawKey : rawKeys) {
+                replies.add(kryo.encode(new String((byte[]) rawKey, StandardCharsets.UTF_8)));
+            }
+            return replies;
+        });
+
+        final int keyCount = 2 * JRedis.MGET_BATCH_SIZE + 500;
+        final List<String> keys = new ArrayList<>();
+        for (int i = 0; i < keyCount; i++) {
+            keys.add("key-" + i);
+        }
+
+        final java.util.Map<String, Object> result = cache.getBulk(keys);
+        assertEquals(keyCount, result.size());
+        for (final String key : keys) {
+            assertEquals(key, result.get(key));
+        }
+        assertEquals(List.of(JRedis.MGET_BATCH_SIZE, JRedis.MGET_BATCH_SIZE, 500), batchSizes);
     }
 
     /**

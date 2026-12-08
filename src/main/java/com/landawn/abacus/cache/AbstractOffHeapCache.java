@@ -25,6 +25,7 @@ import java.util.Arrays;
 import java.util.BitSet;
 import java.util.Collection;
 import java.util.Collections;
+import java.util.Comparator;
 import java.util.Deque;
 import java.util.HashSet;
 import java.util.IdentityHashMap;
@@ -46,7 +47,9 @@ import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.ConcurrentMap;
 import java.util.concurrent.ConcurrentNavigableMap;
 import java.util.concurrent.ConcurrentSkipListMap;
+import java.util.concurrent.ConcurrentSkipListSet;
 import java.util.concurrent.LinkedBlockingDeque;
+import java.util.concurrent.LinkedBlockingQueue;
 import java.util.concurrent.LinkedTransferQueue;
 import java.util.concurrent.RejectedExecutionException;
 import java.util.concurrent.ScheduledExecutorService;
@@ -124,8 +127,10 @@ import com.landawn.abacus.util.function.TriPredicate;
  * falls back to the disk store when one is configured. If no store absorbs the value — because
  * none is configured, because the {@code storeSelector} restricted the value to memory, or
  * because the store write was rejected — the put returns {@code false} and
- * schedules an asynchronous, debounced vacate pass that evicts the least-recently-accessed
- * ~{@code vacatingFactor} of memory-resident entries and reclaims their now-empty segments.
+ * schedules an asynchronous, debounced vacate pass. The pass first removes the expired
+ * memory-resident entries, then evicts least-recently-accessed ones until about
+ * {@code vacatingFactor} of the memory-resident entries present when it started are gone (expired
+ * ones included), and reclaims the now-empty segments.
  *
  * <p><b>Disk tier.</b> With an {@link OffHeapStore} configured, values that cannot be placed in
  * memory (or that the {@code storeSelector} routes to disk) are written to the store under the
@@ -150,7 +155,8 @@ import com.landawn.abacus.util.function.TriPredicate;
  * serializer/deserializer, defaulting to Kryo when available, otherwise JSON (which restores a
  * value's runtime class but not its erased type arguments: the elements of a collection or map value
  * come back in their JSON-native forms, and JDK collection and map classes the parser cannot
- * instantiate come back as their standard interface types, so for example an
+ * instantiate come back as an instantiable class implementing the same collection/map interfaces
+ * (keeping their iteration order), so for example an
  * {@code EnumSet<TimeUnit>} reads back as a {@code Set<String>}; other arrays keep their component
  * type and bean properties their declared generic types). For disk reads that
  * may be promoted to memory, the deserializer receives a private copy so even an in-place decoder
@@ -205,7 +211,9 @@ abstract class AbstractOffHeapCache<K, V> extends AbstractCache<K, V> {
      * mapping JDK collection and map classes the JSON parser cannot instantiate (non-public wrappers
      * and immutable collections such as {@code List.of(...)}, abstract classes such as
      * {@code EnumSet}, and classes without a public no-argument constructor such as {@code EnumMap})
-     * to their standard collection/map interfaces, also as an array's component type. An array
+     * to an instantiable JDK class implementing all of their collection/map interfaces, preferring
+     * insertion-ordered ones ({@code ArrayList}, {@code LinkedHashSet}, {@code LinkedHashMap}, then
+     * sorted or concurrent ones), also as an array's component type. An array
      * declared with a collection or map interface the parser cannot instantiate (one newer than the
      * classic {@code java.util} interfaces, such as {@code SequencedSet}) is read as an array of a
      * class implementing it ({@code LinkedHashSet[]}) and then copied into an array of the declared
@@ -215,8 +223,8 @@ abstract class AbstractOffHeapCache<K, V> extends AbstractCache<K, V> {
      * type arguments are erased, so the elements of a collection or map value (including collections
      * held in an array value) come back in their JSON-native forms ({@code String}, numbers,
      * {@code Boolean}, {@code List}, {@code Map}). For example, an {@code EnumSet<TimeUnit>} reads
-     * back as a {@code Set<String>}, an {@code EnumMap} as a {@code Map} with {@code String} keys,
-     * and an {@code EnumSet<?>[]} as a {@code Set<?>[]}. An array otherwise keeps its component type
+     * back as a {@code LinkedHashSet<String>}, an {@code EnumMap} as a {@code LinkedHashMap} with
+     * {@code String} keys, and an {@code EnumSet<?>[]} as a {@code LinkedHashSet<?>[]}. An array otherwise keeps its component type
      * ({@code TimeUnit[]} round-trips) and a bean's properties keep their declared generic types. Put
      * Kryo on the classpath, or configure a serializer/deserializer, for such values.
      */
@@ -285,11 +293,14 @@ abstract class AbstractOffHeapCache<K, V> extends AbstractCache<K, V> {
             ConcurrentNavigableMap.class);
 
     /**
-     * Concrete classes, in order of preference, that stand in for any other java.util collection or
-     * map interface: the first one implementing the interface is used.
+     * Instantiable JDK classes, in order of preference, that stand in for a collection or map type
+     * the parser cannot instantiate: the first one implementing every java.util collection/map
+     * interface of that type is used. Insertion-ordered classes come first, so a stand-in keeps the
+     * value's iteration order.
      */
-    private static final List<Class<?>> JSON_INTERFACE_IMPLEMENTATIONS = List.of(ArrayList.class, LinkedHashSet.class, TreeSet.class, ArrayDeque.class,
-            LinkedBlockingDeque.class, LinkedTransferQueue.class, LinkedHashMap.class, TreeMap.class, ConcurrentHashMap.class, ConcurrentSkipListMap.class);
+    private static final List<Class<?>> JSON_STAND_INS = List.of(ArrayList.class, LinkedHashSet.class, TreeSet.class, ArrayDeque.class,
+            LinkedBlockingQueue.class, LinkedBlockingDeque.class, LinkedTransferQueue.class, ConcurrentSkipListSet.class, LinkedHashMap.class, TreeMap.class,
+            ConcurrentHashMap.class, ConcurrentSkipListMap.class);
 
     /** The class the JSON parser is asked for, per value class; computed once per class (it reflects). */
     private static final ClassValue<Class<?>> JSON_TARGET_CLASSES = new ClassValue<>() {
@@ -320,11 +331,8 @@ abstract class AbstractOffHeapCache<K, V> extends AbstractCache<K, V> {
             // them: the array stays assignable to the declared type, and insertion order is kept.
             if (rawType.getPackageName().startsWith("java.util") && (Collection.class.isAssignableFrom(rawType) || Map.class.isAssignableFrom(rawType))
                     && !JSON_READABLE_INTERFACES.contains(rawType)) {
-                for (final Class<?> implementation : JSON_INTERFACE_IMPLEMENTATIONS) {
-                    if (rawType.isAssignableFrom(implementation)) {
-                        return implementation;
-                    }
-                }
+                final Class<?> standIn = jsonStandInFor(rawType);
+                return standIn == null ? rawType : standIn;
             }
 
             return rawType;
@@ -333,12 +341,19 @@ abstract class AbstractOffHeapCache<K, V> extends AbstractCache<K, V> {
         // java.util collection/map implementations the JSON parser cannot instantiate: non-public or
         // enclosed ones (ImmutableCollections$ListN, Collections$UnmodifiableList, Arrays$ArrayList,
         // etc.) and, bug fix, abstract ones (EnumSet) or ones without a public no-argument constructor
-        // (EnumMap, whose read failed for want of an enum key type). Map them to their standard
-        // public interfaces.
-        if (rawType.getPackageName().startsWith("java.util")
-                && (!Modifier.isPublic(rawType.getModifiers()) || rawType.getEnclosingClass() != null || Modifier.isAbstract(rawType.getModifiers())
-                        || !hasPublicNoArgConstructor(rawType))) {
-            if (SortedSet.class.isAssignableFrom(rawType)) {
+        // (EnumMap, whose read failed for want of an enum key type).
+        if (rawType.getPackageName().startsWith("java.util") && (!Modifier.isPublic(rawType.getModifiers()) || rawType.getEnclosingClass() != null
+                || Modifier.isAbstract(rawType.getModifiers()) || !hasPublicNoArgConstructor(rawType))) {
+            // Bug fix: read them as an instantiable class implementing all of their collection/map
+            // interfaces, insertion-ordered first. Mapping each to its bare interface made the parser
+            // build a HashSet/HashMap/LinkedList, losing the iteration order of, e.g.,
+            // unmodifiableMap(linkedHashMap) or linkedHashMap.keySet(), and making a value declared
+            // as a SequencedMap, SequencedSet or BlockingQueue fail with ClassCastException.
+            final Class<?> standIn = jsonStandInFor(rawType);
+
+            if (standIn != null) {
+                return standIn;
+            } else if (SortedSet.class.isAssignableFrom(rawType)) {
                 return SortedSet.class;
             } else if (Set.class.isAssignableFrom(rawType)) {
                 return Set.class;
@@ -358,6 +373,43 @@ abstract class AbstractOffHeapCache<K, V> extends AbstractCache<K, V> {
             }
         }
         return rawType;
+    }
+
+    /**
+     * Returns the first {@link #JSON_STAND_INS} class implementing every public java.util collection
+     * or map interface that {@code type} is or implements, or {@code null} if none does.
+     */
+    private static Class<?> jsonStandInFor(final Class<?> type) {
+        final Set<Class<?>> required = new HashSet<>();
+        final Deque<Class<?>> pending = new ArrayDeque<>();
+        pending.add(type);
+
+        while (!pending.isEmpty()) {
+            final Class<?> current = pending.poll();
+
+            if (current.isInterface() && Modifier.isPublic(current.getModifiers()) && current.getPackageName().startsWith("java.util")
+                    && (Collection.class.isAssignableFrom(current) || Map.class.isAssignableFrom(current))) {
+                required.add(current);
+            }
+
+            if (current.getSuperclass() != null) {
+                pending.add(current.getSuperclass());
+            }
+
+            Collections.addAll(pending, current.getInterfaces());
+        }
+
+        if (required.isEmpty()) {
+            return null; // Not a collection or map (e.g. an enum such as TimeUnit): nothing to stand in for.
+        }
+
+        for (final Class<?> candidate : JSON_STAND_INS) {
+            if (required.stream().allMatch(requiredType -> requiredType.isAssignableFrom(candidate))) {
+                return candidate;
+            }
+        }
+
+        return null;
     }
 
     private static boolean hasPublicNoArgConstructor(final Class<?> type) {
@@ -928,7 +980,8 @@ abstract class AbstractOffHeapCache<K, V> extends AbstractCache<K, V> {
             final boolean singleSlot = size <= maxBlockSize;
             // Allocated before any slot is reserved: an OutOfMemoryError between the reservation and
             // the cleanup block below would otherwise strand the slots until close().
-            final boolean[] installed = { false };
+            @SuppressWarnings("unchecked")
+            final Entry<V>[] installed = new Entry[1];
             final long firstSlot;
             final long[] extraSlots;
 
@@ -968,9 +1021,14 @@ abstract class AbstractOffHeapCache<K, V> extends AbstractCache<K, V> {
                         }
 
                         final Entry<V> memoryEntry = new Entry<>(diskEntry.type, size, diskEntry.activityPrint.clone(), firstSlot, extraSlots);
-                        free(k, diskEntry, FreeCause.REPLACED, true);
+                        // Bug fix: account for the replacement before retiring the disk entry. install's
+                        // only failure is an OutOfMemoryError growing a counter, which used to strike
+                        // after the disk entry and its store bytes were already gone (a miss). A
+                        // retirement that fails now (an Error from the store's remove) aborts the
+                        // compute, and the catch below discards the installed but unlinked entry.
                         install(memoryEntry);
-                        installed[0] = true;
+                        installed[0] = memoryEntry;
+                        free(k, diskEntry, FreeCause.REPLACED, true);
                         return memoryEntry;
                     }
                 });
@@ -978,13 +1036,18 @@ abstract class AbstractOffHeapCache<K, V> extends AbstractCache<K, V> {
                 // Copy failures and a throwing key hashCode/equals must release unpublished slots.
                 // Throwable rather than RuntimeException | Error so an undeclared checked exception
                 // (Kotlin, sneaky throws) cannot strand the slots until close(); still rethrown.
-                if (!installed[0]) {
+                if (installed[0] == null) {
                     suppressCleanupFailure(e, () -> discardUninstalledSlots(firstSlot, extraSlots));
+                } else {
+                    // Installed, then the compute failed (the disk entry's retirement, or the map
+                    // after the function returned): free the entry, its slots and counters, unless
+                    // the map linked it.
+                    suppressCleanupFailure(e, () -> discardIfUnlinked(key, installed[0]));
                 }
                 throw e;
             }
 
-            if (!installed[0]) {
+            if (installed[0] == null) {
                 // Keep rejection cleanup outside the catch above: a failure while reclaiming an
                 // already-released segment must never cause its slot handles to be released twice.
                 discardUninstalledSlots(firstSlot, extraSlots);
@@ -1010,13 +1073,16 @@ abstract class AbstractOffHeapCache<K, V> extends AbstractCache<K, V> {
      * <p><b>Replacement failure:</b> a failed replacement never loses the prior entry. The new
      * entry is installed atomically with the retirement of the old one, and a failed or throwing
      * disk write leaves the prior mapping and its bytes unchanged per the {@link OffHeapStore#put}
-     * contract. There are two exceptions to "a throwing put changed nothing". One is a failure of
+     * contract. There are three exceptions to "a throwing put changed nothing". One is a failure of
      * the key methods described under <i>Key requirements</i> below, which can arrive after the
-     * replacement has already been applied. The other is an {@link Error} (such as
+     * replacement has already been applied. Another is an {@link Error} (such as
      * {@link OutOfMemoryError}) raised after a disk write has overwritten a disk-backed prior
      * entry's bytes: that prior entry is then removed along with those bytes (or, if the store's
      * removal fails too, the bytes are left for the next {@link #clear()} or {@link #close()} to
-     * remove), so the key reads as a miss instead of returning the value of the failed put.
+     * remove), so the key reads as a miss instead of returning the value of the failed put. The
+     * third is a failure releasing a memory-backed prior entry's native slots: the replacement is
+     * completed (the new value is stored and counted) and the release failure is thrown afterwards;
+     * only the slot whose release failed stays allocated.
      *
      * <p>Non-positive {@code liveTime}/{@code maxIdleTime} values mean "no expiration"/"no idle
      * limit". For a {@link ByteBuffer} value, the bytes from index 0 up to the current position
@@ -1175,6 +1241,13 @@ abstract class AbstractOffHeapCache<K, V> extends AbstractCache<K, V> {
 
                     try {
                         entries.compute(key, (k, old) -> {
+                            // Bug fix: account for the replacement before retiring the prior entry.
+                            // install's only failure is an OutOfMemoryError growing a counter, which
+                            // used to strike after the prior was already freed (a miss although "a
+                            // failed replacement never loses the prior entry").
+                            install(entry);
+                            installed[0] = true;
+
                             if (old != null) {
                                 try {
                                     free(k, old, FreeCause.REPLACED, true);
@@ -1182,6 +1255,8 @@ abstract class AbstractOffHeapCache<K, V> extends AbstractCache<K, V> {
                                     // free() marks a memory-backed prior freed and reverses its counters
                                     // before rethrowing a slot-release failure; complete the replacement
                                     // so neither entry is lost, then surface the failure after compute.
+                                    // A disk-backed prior that stays live (an Error from the store)
+                                    // aborts the compute; the catch below discards the new entry.
                                     if (!old.freed) {
                                         rethrowUnchecked(releaseFailure);
                                     }
@@ -1189,8 +1264,6 @@ abstract class AbstractOffHeapCache<K, V> extends AbstractCache<K, V> {
                                 }
                             }
 
-                            install(entry);
-                            installed[0] = true;
                             return entry;
                         });
                     } catch (final Throwable e) {
@@ -1352,14 +1425,19 @@ abstract class AbstractOffHeapCache<K, V> extends AbstractCache<K, V> {
                     }
 
                     storeWritten[0] = true;
-                    // Construct the replacement before retiring a prior memory entry so an OOM
-                    // leaves old intact and allows the catch block to clean up the orphaned store bytes.
+                    // Construct and account for the replacement before retiring a prior memory entry,
+                    // so an OOM (creating the entry or, bug fix, growing a counter in install) leaves
+                    // old intact and lets the catch block clean up the orphaned store bytes.
                     final Entry<V> entry = new Entry<>(type, size, liveTime, maxIdleTime, diskOnly);
+                    install(entry);
+                    installed[0] = entry;
 
                     if (old != null) {
                         try {
                             free(k, old, FreeCause.REPLACED, true);
                         } catch (final Throwable releaseFailure) {
+                            // A memory prior is marked freed before its slot release can fail: complete
+                            // the replacement and surface the failure after the compute.
                             if (!old.freed) {
                                 rethrowUnchecked(releaseFailure);
                             }
@@ -1367,8 +1445,6 @@ abstract class AbstractOffHeapCache<K, V> extends AbstractCache<K, V> {
                         }
                     }
 
-                    install(entry);
-                    installed[0] = entry;
                     return entry;
                 }
             });
@@ -1849,9 +1925,11 @@ abstract class AbstractOffHeapCache<K, V> extends AbstractCache<K, V> {
      * never read again even if a release fails part-way. Releases are best-effort (a slot whose
      * release throws stays allocated; the others are still released), and the counters are reversed
      * regardless, so {@code size()} and the memory gauges stay correct. The release failure is then
-     * rethrown. The caller's compute aborts and leaves the freed entry mapped, but every path treats
-     * a freed entry as absent, and the next {@code remove}, {@code clear()}, or same-key put drops the
-     * mapping (its {@code free} is then a no-op). Until then the key still appears in {@code keySet()}.
+     * rethrown. A replacing put (to memory or to disk) catches it, completes the replacement,
+     * and rethrows it after its compute. Any other caller's compute (a remove, an expiry or eviction,
+     * {@code clear()}) aborts and leaves the freed entry mapped, but every path treats a freed entry
+     * as absent, and the next {@code remove}, {@code clear()}, or same-key put drops the mapping (its
+     * {@code free} is then a no-op). Until then the key still appears in {@code keySet()}.
      *
      * @param removeDiskBytes for a disk-backed entry, whether its store bytes are removed; a
      *                        caller that has just overwritten the bytes under the same key
@@ -2224,10 +2302,12 @@ abstract class AbstractOffHeapCache<K, V> extends AbstractCache<K, V> {
      *                   removing a disk-backed entry frees no native memory, and its store
      *                   {@code remove} (disk I/O) would only delay the eviction that relieves the
      *                   pressure. The periodic maintenance pass passes {@code false}.
+     * @return the number of expired entries this sweep found freed (by it or a concurrent removal)
      */
-    private void sweepExpiredEntries(final boolean memoryOnly) {
+    private int sweepExpiredEntries(final boolean memoryOnly) {
         Throwable firstFailure = null;
         int failedCount = 0;
+        int sweptCount = 0;
 
         for (final Map.Entry<K, Entry<V>> mapEntry : entries.entrySet()) {
             final Entry<V> entry = mapEntry.getValue();
@@ -2235,6 +2315,10 @@ abstract class AbstractOffHeapCache<K, V> extends AbstractCache<K, V> {
             if (!entry.freed && (!memoryOnly || entry.isMemory()) && entry.activityPrint.isExpired()) {
                 try {
                     removeIfCurrent(mapEntry.getKey(), entry, FreeCause.EXPIRED);
+
+                    if (entry.freed) {
+                        sweptCount++;
+                    }
                 } catch (final Throwable e) {
                     // Throwable, as in runMaintenance. Stopping here would let one entry that keeps
                     // failing keep every entry after it (in the map's stable iteration order) from
@@ -2249,16 +2333,21 @@ abstract class AbstractOffHeapCache<K, V> extends AbstractCache<K, V> {
         }
 
         if (firstFailure != null) {
-            logger.warn(failedCount + " expired off-heap cache entries could not be removed; the next maintenance pass will retry", firstFailure);
+            // The vacate pass sweeps too, and a cache with evictDelay <= 0 has no maintenance pass.
+            logger.warn(failedCount + " expired off-heap cache entries could not be removed; a later maintenance or vacate pass, or a read of"
+                    + " the key, will retry", firstFailure);
         }
+
+        return sweptCount;
     }
 
     // ---------------------------------------------------------------------------------- vacate
 
     /**
-     * Schedules an asynchronous vacate pass that evicts the least-recently-accessed
-     * ~{@code vacatingFactor} of memory-resident entries and reclaims their now-empty segments.
-     * Debounced (a pass that finished within the last 3 s suppresses a new one) and single-flight
+     * Schedules an asynchronous vacate pass that first removes the expired memory-resident entries,
+     * then evicts least-recently-accessed memory-resident entries until about {@code vacatingFactor}
+     * of those present when the pass started are gone (the expired ones count toward that share), and
+     * reclaims the now-empty segments. Debounced (a pass that finished within the last 3 s suppresses a new one) and single-flight
      * (at most one pass runs at a time). The pass holds the lifecycle read lock, so
      * {@link #close()} waits for it.
      *
@@ -2283,16 +2372,10 @@ abstract class AbstractOffHeapCache<K, V> extends AbstractCache<K, V> {
                 try {
                     if (!closed) {
                         // Reclaim already-expired memory entries first so caches with evictDelay <= 0
-                        // do not evict live working-set entries when expired entries already satisfy
-                        // the target memory reduction. Expired disk entries are left to the
-                        // maintenance pass (or to their next read): they free no native memory.
-                        final long occupiedBeforeSweep = Math.max(0L, totalOccupiedMemorySize.sum());
-                        sweepExpiredEntries(true);
-                        final long freedBySweep = occupiedBeforeSweep - Math.max(0L, totalOccupiedMemorySize.sum());
-
-                        if (occupiedBeforeSweep == 0L || freedBySweep < Math.max(1L, (long) (occupiedBeforeSweep * (double) vacatingFactor))) {
-                            evictLeastRecentlyAccessed();
-                        }
+                        // do not evict live working-set entries when expired entries already make up
+                        // the vacatingFactor share. Expired disk entries are left to the maintenance
+                        // pass (or to their next read): they free no native memory.
+                        evictLeastRecentlyAccessed(sweepExpiredEntries(true));
                         reclaimEmptySegments();
                     }
                 } catch (final Throwable e) {
@@ -2324,13 +2407,18 @@ abstract class AbstractOffHeapCache<K, V> extends AbstractCache<K, V> {
     }
 
     /**
-     * Evicts the least-recently-accessed ~{@code vacatingFactor} of memory-resident entries.
-     * Disk-backed entries are not candidates: evicting them frees no native memory, which is the
+     * Evicts least-recently-accessed memory-resident entries until, together with the
+     * {@code alreadyFreed} expired entries the pass's sweep removed, about {@code vacatingFactor} of
+     * the memory-resident entries present before that sweep are gone. Bug fix: the share used to be
+     * taken from the entries left after the sweep, ignoring what the sweep freed, so a sweep that
+     * fell just short of the target still evicted a full share of live entries (25 expired of 128
+     * swept, then 20 live evicted, where evicting the 25 least recently accessed would have been
+     * enough). Disk-backed entries are not candidates: evicting them frees no native memory, which is the
      * only pressure a vacate exists to relieve. A victim whose removal fails (a throwing key method)
      * is skipped, so the other victims are still evicted; such failures are reported by one summary
      * warning.
      */
-    private void evictLeastRecentlyAccessed() {
+    private void evictLeastRecentlyAccessed(final int alreadyFreed) {
         // Each candidate carries a frozen copy of its access time: selecting on the live (volatile,
         // concurrently touched) field would make comparisons inconsistent mid-selection. Candidates
         // are collected straight into the array the selection works on (no second full copy). Size
@@ -2347,7 +2435,9 @@ abstract class AbstractOffHeapCache<K, V> extends AbstractCache<K, V> {
             if (entry.isMemory() && !entry.freed) {
                 if (candidateCount == candidates.length) {
                     if (candidateCount == MAX_CANDIDATE_ARRAY_LENGTH) {
-                        break; // Only a multi-terabyte region holds this many entries: select among these.
+                        // Only a region of over ~128 GiB (2^31 entries of at least 64 bytes) holds
+                        // this many memory entries: select among these.
+                        break;
                     }
 
                     candidates = Arrays.copyOf(candidates, newCandidateArrayLength(candidateCount));
@@ -2361,10 +2451,14 @@ abstract class AbstractOffHeapCache<K, V> extends AbstractCache<K, V> {
             return;
         }
 
-        final int evictTargetCount = evictTargetCountOf(candidateCount);
+        final int evictTargetCount = evictTargetCountOf((int) Math.min(Integer.MAX_VALUE, (long) candidateCount + alreadyFreed)) - alreadyFreed;
+        if (evictTargetCount <= 0) {
+            return; // The sweep already freed the vacatingFactor share.
+        }
+
         if (evictTargetCount < candidateCount) {
-            // O(N) Quickselect partitions the k smallest lastAccessTime entries into [0, evictTargetCount)
-            // without sorting all N candidates or allocating TimSort merge buffers.
+            // Quickselect (expected O(N), O(N log N) worst case) partitions the k smallest
+            // lastAccessTime entries into [0, evictTargetCount) without sorting all N candidates.
             selectSmallestByAccessTime(candidates, candidateCount, evictTargetCount);
         }
 
@@ -2396,13 +2490,26 @@ abstract class AbstractOffHeapCache<K, V> extends AbstractCache<K, V> {
         }
     }
 
-    /** Partitions the {@code k} smallest access times of {@code array[0, length)} into {@code [0, k)}. */
-    private static <K, V> void selectSmallestByAccessTime(final EvictCandidate<K, V>[] array, final int length, final int k) {
+    /**
+     * Partitions the {@code k} smallest access times of {@code array[0, length)} into {@code [0, k)}.
+     * Quickselect with a median-of-three pivot is expected O(N). Bug fix: median-of-three has
+     * adversarial inputs on which every partition step barely shrinks the range, for example access
+     * times forming two ascending runs (two loaders filling two key ranges at once), which took
+     * O(N^2): 16 s for 100,000 candidates. Past a depth limit of about 2 log2(N) partition steps the
+     * remaining range is sorted instead (introselect), bounding the worst case at O(N log N).
+     */
+    static <K, V> void selectSmallestByAccessTime(final EvictCandidate<K, V>[] array, final int length, final int k) {
         int left = 0;
         int right = length - 1;
         final int targetIndex = k - 1;
+        int partitionsLeft = 2 * (Integer.SIZE - Integer.numberOfLeadingZeros(length));
 
         while (left < right) {
+            if (partitionsLeft-- == 0) {
+                Arrays.sort(array, left, right + 1, BY_ACCESS_TIME);
+                return;
+            }
+
             final int mid = (left + right) >>> 1;
             // Median-of-three pivot selection avoids O(N^2) behavior on monotonic insertion-order timestamps.
             if (array[mid].lastAccessTime < array[left].lastAccessTime) {
@@ -2441,6 +2548,9 @@ abstract class AbstractOffHeapCache<K, V> extends AbstractCache<K, V> {
         }
     }
 
+    /** Orders eviction candidates by their frozen access time, oldest first. */
+    private static final Comparator<EvictCandidate<?, ?>> BY_ACCESS_TIME = Comparator.comparingLong(candidate -> candidate.lastAccessTime);
+
     /** The longest candidate array a vacate pass allocates (the usual VM array-length headroom). */
     private static final int MAX_CANDIDATE_ARRAY_LENGTH = Integer.MAX_VALUE - 8;
 
@@ -2458,7 +2568,8 @@ abstract class AbstractOffHeapCache<K, V> extends AbstractCache<K, V> {
         array[j] = tmp;
     }
 
-    private static final class EvictCandidate<K, V> {
+    /** A memory entry selected for possible eviction, with a frozen copy of its access time. Package-private for tests. */
+    static final class EvictCandidate<K, V> {
         final long lastAccessTime;
         final K key;
         final Entry<V> entry;
@@ -2602,9 +2713,10 @@ abstract class AbstractOffHeapCache<K, V> extends AbstractCache<K, V> {
      *
      * <p>Failure atomicity: the only heap allocations are a segment's first {@code new Segment}
      * and the growth of a segment's slot {@link BitSet} on {@code set}; both happen before this
-     * method changes any allocator state, and every later step (the pre-sized allocator BitSets,
-     * the intrusive vacancy list) allocates nothing. An {@link OutOfMemoryError} therefore leaves
-     * the allocator exactly as it was.
+     * method reserves anything, and every later step (the pre-sized allocator BitSets, the
+     * intrusive vacancy list) allocates nothing. An {@link OutOfMemoryError} therefore reserves
+     * nothing and leaves the allocator consistent; only an on-demand reclamation of empty segments
+     * that ran before {@code new Segment} stays done, which is harmless.
      */
     private long allocateSlotLocked(final int slotSize) {
         final int classIndex = classIndexOf(slotSize);
@@ -3264,10 +3376,10 @@ abstract class AbstractOffHeapCache<K, V> extends AbstractCache<K, V> {
         }
 
         /**
-         * Captures the timing extrema and mean.
+         * Captures the timing extrema and mean. The mean is clamped into the sampled minimum and
+         * maximum (concurrent updates can be sampled between fields), so it is always within them.
          *
-         * @throws IllegalArgumentException if accumulator overflow produces a negative or non-finite
-         *         value, or a mean outside the recorded minimum and maximum
+         * @throws IllegalArgumentException if accumulator overflow made the count or the sum negative
          */
         MinMaxAvg snapshot() throws IllegalArgumentException {
             final long c = count.sum();

@@ -476,9 +476,40 @@ class KryoTranscoderTest {
         }
 
         /**
-         * Regression: when the stream's rejection itself propagated (no Kryo wrapper), encode copied
-         * the rejection's suppressed failures onto the rejection again, so a close failure attached
-         * by try-with-resources appeared twice.
+         * When a serializer wraps the stream's rejection, encode throws the rejection in place of the
+         * wrapper and carries over the wrapper's suppressed failures (e.g. a close failure).
+         */
+        @Test
+        void wrappedRejectionCarriesTheWrappersSuppressedFailures() {
+            final KryoParser parser = ParserFactory.createKryoParser();
+            final IllegalStateException closeFailure = new IllegalStateException("close failure");
+            parser.register(ChunkedPayload.class, new Serializer<ChunkedPayload>() {
+                @Override
+                public void write(final Kryo kryo, final Output output, final ChunkedPayload object) {
+                    output.writeBytes(new byte[128]);
+                    try {
+                        output.flush();
+                    } catch (final RuntimeException rejection) {
+                        final KryoException wrapper = new KryoException(rejection);
+                        wrapper.addSuppressed(closeFailure);
+                        throw wrapper;
+                    }
+                }
+
+                @Override
+                public ChunkedPayload read(final Kryo kryo, final Input input, final Class<? extends ChunkedPayload> type) {
+                    throw new UnsupportedOperationException();
+                }
+            }, 50_001);
+
+            final IllegalArgumentException e = assertThrows(IllegalArgumentException.class,
+                    () -> new KryoTranscoder<>(64, parser).encode(new ChunkedPayload()));
+            assertArrayEquals(new Throwable[] { closeFailure }, e.getSuppressed());
+        }
+
+        /**
+         * When the stream's rejection itself propagates (no Kryo wrapper), each failure already
+         * suppressed on it (e.g. a close failure attached by try-with-resources) appears exactly once.
          */
         @Test
         void unwrappedRejectionKeepsEachOfItsSuppressedFailuresOnce() {
@@ -584,7 +615,11 @@ class KryoTranscoderTest {
                 }
             }, 50_001);
 
-            assertThrows(IllegalArgumentException.class, () -> new KryoTranscoder<>(64, parser).encode(new ChunkedPayload()));
+            final IllegalArgumentException e = assertThrows(IllegalArgumentException.class,
+                    () -> new KryoTranscoder<>(64, parser).encode(new ChunkedPayload()));
+            // Regression: the write after the swallowed rejection (KryoParser's final flush) threw a
+            // cause-less copy of the rejection, which encode attached to the rejection as suppressed.
+            assertEquals(0, e.getSuppressed().length, java.util.Arrays.toString(e.getSuppressed()));
         }
 
         @Test

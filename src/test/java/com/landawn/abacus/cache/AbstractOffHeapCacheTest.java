@@ -2575,7 +2575,8 @@ class AbstractOffHeapCacheTest {
 
                 assertEquals(1, cache.size(), "every other expired entry must be swept");
                 assertEquals(32L, cache.stats().evictionCount());
-                verify(logger).warn(eq("1 expired off-heap cache entries could not be removed; the next maintenance pass will retry"),
+                verify(logger).warn(
+                        eq("1 expired off-heap cache entries could not be removed; a later maintenance or vacate pass, or a read of the key, will retry"),
                         isA(IllegalStateException.class));
 
                 poisoned.throwOnNextHashCalls(0, null);
@@ -5146,6 +5147,34 @@ class AbstractOffHeapCacheTest {
         }
     }
 
+    /** A LongAdder whose next increase, once armed, throws a simulated OutOfMemoryError (as a failed cell growth would). */
+    private static final class FailingLongAdder extends java.util.concurrent.atomic.LongAdder {
+        private volatile boolean armed;
+
+        void armNextIncrease() {
+            armed = true;
+        }
+
+        @Override
+        public void add(final long x) {
+            if (armed && x > 0) {
+                armed = false;
+                throw new OutOfMemoryError("simulated counter cell growth OOM");
+            }
+            super.add(x);
+        }
+    }
+
+    /** Replaces one of the cache's final LongAdder counters with a {@link FailingLongAdder} holding the same value. */
+    private static FailingLongAdder installFailingLongAdder(final AbstractOffHeapCache<?, ?> cache, final String name) throws ReflectiveOperationException {
+        final Field field = AbstractOffHeapCache.class.getDeclaredField(name);
+        field.setAccessible(true);
+        final FailingLongAdder failing = new FailingLongAdder();
+        failing.add(((java.util.concurrent.atomic.LongAdder) field.get(cache)).sum());
+        field.set(cache, failing);
+        return failing;
+    }
+
     private static AtomicBoolean vacatingGateOf(final AbstractOffHeapCache<?, ?> cache) throws ReflectiveOperationException {
         final Field vacatingField = AbstractOffHeapCache.class.getDeclaredField("vacating");
         vacatingField.setAccessible(true);
@@ -5386,6 +5415,187 @@ class AbstractOffHeapCacheTest {
         }
     }
 
+    /**
+     * Regression: when the vacate pass's expiry sweep freed part of the vacatingFactor share but not
+     * all of it, the pass still evicted a full share of the entries left, ignoring what the sweep
+     * freed: with 25 expired entries of 128, it swept those 25 and then evicted 20 live ones. The
+     * expired entries now count toward the share.
+     */
+    @Test
+    void vacateCountsSweptExpiredEntriesTowardItsShare() throws Exception {
+        final OffHeapCache<String, byte[]> cache = OffHeapCache.<String, byte[]> builder().capacityInMB(1).evictDelay(0).vacatingFactor(0.2f).build();
+        try {
+            // 25 expired and 103 live 8192-byte entries fill the 1 MB segment; 20% of 128 is 25.
+            for (int i = 0; i < 25; i++) {
+                assertTrue(cache.put("exp-" + i, new byte[8192], 10_000L, 10_000L));
+                setActivityTime(entriesOf(cache).get("exp-" + i).activityPrint, "createdTime", 0L);
+            }
+            for (int i = 0; i < 103; i++) {
+                assertTrue(cache.put("live-" + i, new byte[8192], 600_000L, 600_000L));
+            }
+
+            assertFalse(cache.put("trigger", new byte[8192]), "the segment is full: this put fails and schedules a vacate");
+            final AtomicBoolean vacating = vacatingGateOf(cache);
+            awaitCondition("vacate pass finished", () -> !vacating.get());
+
+            assertEquals(25L, cache.stats().evictionCount(), "the 25 swept expired entries already make up the share");
+            assertEquals(103, cache.size());
+            for (int i = 0; i < 103; i++) {
+                assertNotNull(cache.getOrNull("live-" + i), "live entry must be preserved: live-" + i);
+            }
+        } finally {
+            cache.close();
+        }
+    }
+
+    /**
+     * Regression: the vacate pass's median-of-three quickselect took O(N^2) on adversarial access
+     * orders, e.g. two ascending runs (two loaders filling two key ranges at once): 16 s for 100,000
+     * candidates, while holding the lifecycle read lock. Past a depth limit it now sorts the remaining
+     * range. The selection must stay correct for every order.
+     */
+    @Test
+    void evictionCandidateSelectionStaysFastAndCorrectOnAdversarialAccessOrders() {
+        final int n = 200_000;
+        final int k = n / 5;
+        final java.util.Random random = new java.util.Random(42);
+        final Map<String, java.util.function.IntToLongFunction> orders = new java.util.LinkedHashMap<>();
+        orders.put("two ascending halves", i -> i < n / 2 ? i : i - n / 2);
+        orders.put("two ascending halves with millisecond plateaus", i -> (i < n / 2 ? i : i - n / 2) / 20);
+        orders.put("organ pipe", i -> i < n / 2 ? i : n - i);
+        orders.put("ascending", i -> i);
+        orders.put("descending", i -> n - i);
+        orders.put("all equal", i -> 7L);
+        orders.put("random", i -> random.nextInt(1_000_000));
+
+        for (final Map.Entry<String, java.util.function.IntToLongFunction> order : orders.entrySet()) {
+            @SuppressWarnings("unchecked")
+            final AbstractOffHeapCache.EvictCandidate<String, byte[]>[] candidates = new AbstractOffHeapCache.EvictCandidate[n];
+            final long[] sorted = new long[n];
+            for (int i = 0; i < n; i++) {
+                sorted[i] = order.getValue().applyAsLong(i);
+                candidates[i] = new AbstractOffHeapCache.EvictCandidate<>(sorted[i], null, null);
+            }
+            java.util.Arrays.sort(sorted);
+
+            org.junit.jupiter.api.Assertions.assertTimeoutPreemptively(java.time.Duration.ofSeconds(5),
+                    () -> AbstractOffHeapCache.selectSmallestByAccessTime(candidates, n, k), order.getKey());
+
+            long selectedMax = Long.MIN_VALUE;
+            for (int i = 0; i < k; i++) {
+                selectedMax = Math.max(selectedMax, candidates[i].lastAccessTime);
+            }
+            assertEquals(sorted[k - 1], selectedMax, order.getKey());
+            for (int i = k; i < n; i++) {
+                assertTrue(candidates[i].lastAccessTime >= selectedMax, order.getKey());
+            }
+        }
+    }
+
+    /**
+     * Regression: replacing puts and the promotion retired the prior entry before accounting for its
+     * replacement, so an OutOfMemoryError growing a counter in install() (the only way it fails)
+     * aborted the put with the prior already freed: the key read as a miss, and a promoted disk
+     * entry's store bytes were gone. The replacement is now accounted for first.
+     */
+    @Test
+    void installFailureDuringReplacementKeepsThePriorEntry() throws Exception {
+        final Map<String, byte[]> backing = new ConcurrentHashMap<>();
+        final OffHeapCache<String, byte[]> cache = OffHeapCache.<String, byte[]> builder()
+                .capacityInMB(1)
+                .evictDelay(0)
+                .offHeapStore(newInMemoryStore(backing))
+                .storeSelector((key, value, size) -> size > 4 ? 2 : 0) // larger values go to disk
+                .build();
+        try {
+            final FailingLongAdder dataSize = installFailingLongAdder(cache, "totalDataSize");
+
+            // A memory put replacing a memory entry.
+            assertTrue(cache.put("memory", new byte[] { 1 }));
+            dataSize.armNextIncrease();
+            assertThrows(OutOfMemoryError.class, () -> cache.put("memory", new byte[] { 2 }));
+            assertArrayEquals(new byte[] { 1 }, cache.getOrNull("memory"), "the prior entry must survive");
+
+            // A disk put replacing a memory entry.
+            assertTrue(cache.put("disk", new byte[] { 3 }));
+            dataSize.armNextIncrease();
+            assertThrows(OutOfMemoryError.class, () -> cache.put("disk", new byte[] { 4, 4, 4, 4, 4, 4 }));
+            assertArrayEquals(new byte[] { 3 }, cache.getOrNull("disk"), "the prior entry must survive");
+            assertFalse(backing.containsKey("disk"), "the failed put's store bytes must be removed");
+
+            assertEquals(2, cache.size());
+            assertEquals(2L, cache.stats().dataSize(), "the counters must not drift");
+        } finally {
+            cache.close();
+        }
+    }
+
+    /** As above, for the promotion of a disk entry into memory. */
+    @Test
+    void installFailureDuringPromotionKeepsTheDiskEntry() throws Exception {
+        final Map<String, byte[]> backing = new ConcurrentHashMap<>();
+        final OffHeapCache<String, byte[]> cache = OffHeapCache.<String, byte[]> builder()
+                .capacityInMB(1)
+                .evictDelay(0)
+                .offHeapStore(newInMemoryStore(backing))
+                .storeSelector((key, value, size) -> 2)
+                .testerForLoadingItemFromDiskToMemory((activity, size, elapsed) -> true)
+                .build();
+        try {
+            assertTrue(cache.put("k", new byte[] { 1, 2, 3 }));
+            markSpilled(cache, "k"); // promotable like a default-routed spill
+            final FailingLongAdder dataSize = installFailingLongAdder(cache, "totalDataSize");
+
+            dataSize.armNextIncrease();
+            assertThrows(OutOfMemoryError.class, () -> cache.getOrNull("k"));
+            assertTrue(backing.containsKey("k"), "the disk entry's store bytes must survive the failed promotion");
+            assertEquals(1L, cache.stats().sizeOnDisk());
+            assertTrue(cache.stats().occupiedSlots().values().stream().allMatch(segment -> segment.values().stream().allMatch(used -> used == 0)),
+                    "the failed promotion must release its slots");
+
+            assertArrayEquals(new byte[] { 1, 2, 3 }, cache.getOrNull("k"));
+            assertEquals(1, cache.size());
+            assertEquals(3L, cache.stats().dataSize());
+        } finally {
+            cache.close();
+        }
+    }
+
+    /**
+     * A disk put replacing a memory entry whose slot release fails completes the replacement and
+     * rethrows the release failure afterwards, like the memory path
+     * ({@link #replacementPreservesNewEntryWhenOldSlotReleaseThrows()}).
+     */
+    @Test
+    void diskReplacementPreservesNewEntryWhenOldSlotReleaseThrows() throws Exception {
+        final Map<String, byte[]> backing = new ConcurrentHashMap<>();
+        final OffHeapCache<String, byte[]> cache = OffHeapCache.<String, byte[]> builder()
+                .capacityInMB(1)
+                .evictDelay(0)
+                .offHeapStore(newInMemoryStore(backing))
+                .storeSelector((key, value, size) -> size > 2 ? 2 : 0)
+                .build();
+        try {
+            assertTrue(cache.put("k", new byte[] { 1, 2 })); // memory, segment 0 slot 0
+            // Clear the old entry's slot bit so its release fails (AssertionError under -ea) after
+            // free() has marked it freed and reversed its counters.
+            final Field segmentsField = AbstractOffHeapCache.class.getDeclaredField("segments");
+            segmentsField.setAccessible(true);
+            final AbstractOffHeapCache.Segment[] segments = (AbstractOffHeapCache.Segment[]) segmentsField.get(cache);
+            segments[0].slotBits.clear(0);
+            segments[0].used = 0;
+
+            assertThrows(AssertionError.class, () -> cache.put("k", new byte[] { 9, 9, 9 }));
+            assertArrayEquals(new byte[] { 9, 9, 9 }, cache.getOrNull("k"), "the replacement must be installed");
+            assertArrayEquals(new byte[] { 9, 9, 9 }, backing.get("k"));
+            assertEquals(1, cache.size());
+            assertEquals(1L, cache.stats().sizeOnDisk());
+            assertEquals(2L, cache.stats().putCount());
+        } finally {
+            cache.close();
+        }
+    }
+
     @Test
     void vacateSweepsExpiredEntriesWithoutEvictingLiveWorkingSetWhenEvictDelayIsZero() throws Exception {
         final OffHeapCache<String, byte[]> cache = OffHeapCache.<String, byte[]> builder().capacityInMB(1).evictDelay(0).vacatingFactor(0.2f).build();
@@ -5402,7 +5612,10 @@ class AbstractOffHeapCacheTest {
             // Segment is full -> triggers vacate(), which sweeps the 80 expired entries (>= 20% of memory)
             // and therefore spares all 48 live entries!
             assertFalse(cache.put("trigger", new byte[8192]));
-            awaitCondition("expired entries swept by vacate", () -> cache.size() == 48);
+            final AtomicBoolean vacating = vacatingGateOf(cache);
+            awaitCondition("vacate pass finished", () -> !vacating.get());
+            assertEquals(48, cache.size());
+            assertEquals(80L, cache.stats().evictionCount(), "only the expired entries may be removed");
 
             for (int i = 0; i < 48; i++) {
                 org.junit.jupiter.api.Assertions.assertNotNull(cache.getOrNull("live-" + i), "live entry must be preserved: live-" + i);

@@ -96,7 +96,7 @@ class OffHeapCacheInitializationTest {
                 assertEquals(java.util.Map.of("SECONDS", "s"), cache.getOrNull("enumMap"));
                 assertTrue(cache.put("enumSetArray", new java.util.EnumSet<?>[] { java.util.EnumSet.of(java.util.concurrent.TimeUnit.SECONDS) }));
                 final Object enumSets = cache.getOrNull("enumSetArray");
-                assertEquals(java.util.Set[].class, enumSets.getClass(), "a HashSet does not fit EnumSet[], so the array stays a Set[]");
+                assertEquals(java.util.LinkedHashSet[].class, enumSets.getClass(), "a LinkedHashSet does not fit EnumSet[], so the array is read as is");
                 assertEquals(java.util.List.of(java.util.Set.of("SECONDS")), java.util.Arrays.asList((java.util.Set<?>[]) enumSets));
 
                 // Regression: an array declared with a collection or map interface newer than the classic
@@ -135,6 +135,33 @@ class OffHeapCacheInitializationTest {
                 final Object transferQueues = cache.getOrNull("transferQueues");
                 assertEquals(java.util.concurrent.TransferQueue[].class, transferQueues.getClass());
                 assertEquals(List.of("b", "a"), new ArrayList<>(((java.util.concurrent.TransferQueue<?>[]) transferQueues)[0]));
+
+                // Regression: JDK classes the parser cannot instantiate were read as their bare interface,
+                // which the parser builds as a HashMap/HashSet/LinkedList: iteration order was lost, and
+                // a value declared as a SequencedMap, SequencedSet or BlockingQueue failed with
+                // ClassCastException. They now read as a class implementing all of their interfaces.
+                final java.util.LinkedHashMap<String, String> insertionOrdered = new java.util.LinkedHashMap<>();
+                insertionOrdered.put("b", "1");
+                insertionOrdered.put("a", "2");
+                assertTrue(cache.put("unmodifiableMap", java.util.Collections.unmodifiableMap(insertionOrdered)));
+                final Object unmodifiableMap = cache.getOrNull("unmodifiableMap");
+                assertTrue(unmodifiableMap instanceof java.util.LinkedHashMap<?, ?>, String.valueOf(unmodifiableMap.getClass()));
+                assertEquals(List.of("b", "a"), new ArrayList<>(((java.util.Map<?, ?>) unmodifiableMap).keySet()));
+
+                assertTrue(cache.put("sequencedMap", java.util.Collections.unmodifiableSequencedMap(insertionOrdered)));
+                assertTrue(cache.getOrNull("sequencedMap") instanceof java.util.SequencedMap<?, ?>);
+
+                assertTrue(cache.put("keySet", insertionOrdered.keySet()));
+                final Object keySet = cache.getOrNull("keySet");
+                assertTrue(keySet instanceof java.util.SequencedSet<?>, String.valueOf(keySet.getClass()));
+                assertEquals(List.of("b", "a"), new ArrayList<>((java.util.Set<?>) keySet));
+
+                final java.util.concurrent.ArrayBlockingQueue<String> bounded = new java.util.concurrent.ArrayBlockingQueue<>(2);
+                bounded.add("x");
+                assertTrue(cache.put("blockingQueue", bounded));
+                final Object blockingQueue = cache.getOrNull("blockingQueue");
+                assertTrue(blockingQueue instanceof java.util.concurrent.BlockingQueue<?>, String.valueOf(blockingQueue.getClass()));
+                assertEquals(List.of("x"), new ArrayList<>((java.util.Collection<?>) blockingQueue));
 
                 // ...while an array keeps its component type.
                 assertTrue(cache.put("enumArray", new java.util.concurrent.TimeUnit[] { java.util.concurrent.TimeUnit.SECONDS }));
