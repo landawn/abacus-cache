@@ -1664,6 +1664,129 @@ class SpyMemcachedFutureTest {
     }
 
     /**
+     * spymemcached's OperationFuture.isDone() synchronizes on the operation, which its I/O thread holds
+     * while it processes a reply. A cancel blocked in that call while deciding must not hold readers
+     * past their deadline or make them ignore interruption.
+     */
+    @Test
+    @SuppressWarnings("unchecked")
+    void readersWaitingForADecisionKeepTheirDeadlineAndInterruptibility() throws Exception {
+        final MemcachedClient delegate = mock(MemcachedClient.class);
+        final OperationFuture<Boolean> removal = mock(OperationFuture.class);
+        final AtomicReference<Thread> cancellerThread = new AtomicReference<>();
+        final CountDownLatch deciding = new CountDownLatch(1);
+        final CountDownLatch releaseOperation = new CountDownLatch(1);
+        when(removal.isDone()).thenAnswer(invocation -> {
+            if (Thread.currentThread() == cancellerThread.get()) {
+                deciding.countDown(); // blocked on the operation's monitor, held by the I/O thread
+                assertTrue(releaseOperation.await(5, TimeUnit.SECONDS));
+            }
+            return false;
+        });
+        when(removal.get()).thenReturn(Boolean.TRUE); // the reply has arrived
+        when(removal.get(anyLong(), any(TimeUnit.class))).thenReturn(Boolean.TRUE);
+        when(delegate.delete("k")).thenReturn(removal);
+        final Future<Boolean> future = clientWithDelegate(delegate).asyncRemove("k");
+
+        final Thread canceller = new Thread(() -> future.cancel(true));
+        cancellerThread.set(canceller);
+        canceller.start();
+        try {
+            assertTrue(deciding.await(5, TimeUnit.SECONDS), "the cancel must be deciding");
+
+            final FutureTask<Object> timedReader = new FutureTask<>(() -> {
+                try {
+                    return future.get(1L, TimeUnit.MILLISECONDS);
+                } catch (final TimeoutException e) {
+                    return e;
+                }
+            });
+            new Thread(timedReader).start();
+            assertInstanceOf(TimeoutException.class, timedReader.get(2, TimeUnit.SECONDS), "the timed get must keep its 1 ms deadline");
+
+            final FutureTask<Object> untimedReader = new FutureTask<>(() -> {
+                try {
+                    return future.get();
+                } catch (final InterruptedException e) {
+                    return e;
+                }
+            });
+            final Thread untimedThread = new Thread(untimedReader);
+            untimedThread.start();
+            com.landawn.abacus.TestSupport.awaitCondition("untimed reader to wait for the decision",
+                    () -> untimedThread.getState() == Thread.State.WAITING || untimedThread.getState() == Thread.State.BLOCKED);
+            untimedThread.interrupt();
+            assertInstanceOf(InterruptedException.class, untimedReader.get(2, TimeUnit.SECONDS), "the untimed get must stay interruptible");
+        } finally {
+            releaseOperation.countDown();
+            canceller.join(5_000);
+        }
+
+        assertTrue(future.isCancelled(), "the cancel decided once the operation monitor was released");
+    }
+
+    /**
+     * Once an explicit cancel has decided CANCELLED, callers whose waits expire afterwards (inside the
+     * bounded get() or a caller-timed get) must report the cancellation too, like any later caller, even
+     * while spymemcached's cancel is still running.
+     */
+    @Test
+    @SuppressWarnings("unchecked")
+    void waitsExpiringAfterAnExplicitCancelReportTheCancellation() throws Exception {
+        final MemcachedClient delegate = mock(MemcachedClient.class);
+        final BulkFuture<Map<String, Object>> bulk = mock(BulkFuture.class);
+        final AtomicBoolean cancelled = new AtomicBoolean();
+        final CountDownLatch waiting = new CountDownLatch(2);
+        final CountDownLatch expire = new CountDownLatch(1);
+        final CountDownLatch cancelling = new CountDownLatch(1);
+        final CountDownLatch finishCancel = new CountDownLatch(1);
+        when(bulk.isDone()).thenAnswer(invocation -> cancelled.get());
+        when(bulk.isCancelled()).thenAnswer(invocation -> cancelled.get());
+        when(bulk.get(anyLong(), any(TimeUnit.class))).thenAnswer(invocation -> {
+            waiting.countDown();
+            assertTrue(expire.await(5, TimeUnit.SECONDS));
+            throw new TimeoutException("wait expired");
+        });
+        when(bulk.cancel(true)).thenAnswer(invocation -> {
+            cancelling.countDown();
+            assertTrue(finishCancel.await(5, TimeUnit.SECONDS));
+            cancelled.set(true);
+            return true;
+        });
+        when(delegate.asyncGetBulk(any(String[].class))).thenReturn(bulk);
+        final Future<Map<String, Object>> future = clientWithDelegate(delegate).asyncGetBulk("k");
+
+        final FutureTask<Object> boundedReader = new FutureTask<>(() -> outcomeOf(future::get));
+        final FutureTask<Object> timedReader = new FutureTask<>(() -> outcomeOf(() -> future.get(5, TimeUnit.SECONDS)));
+        new Thread(boundedReader).start();
+        new Thread(timedReader).start();
+        final Thread canceller = new Thread(() -> future.cancel(true));
+        try {
+            assertTrue(waiting.await(5, TimeUnit.SECONDS), "both readers must be waiting");
+            canceller.start();
+            assertTrue(cancelling.await(5, TimeUnit.SECONDS), "the cancellation must be decided and in progress");
+            expire.countDown(); // both waits expire after the cancellation was decided
+
+            assertInstanceOf(CancellationException.class, boundedReader.get(5, TimeUnit.SECONDS), "bounded get()");
+            assertInstanceOf(CancellationException.class, timedReader.get(5, TimeUnit.SECONDS), "caller-timed get()");
+            assertInstanceOf(CancellationException.class, outcomeOf(future::get), "a later get()");
+        } finally {
+            expire.countDown();
+            finishCancel.countDown();
+            canceller.join(5_000);
+        }
+    }
+
+    /** Runs {@code read} and returns its result or whatever it threw. */
+    private static Object outcomeOf(final java.util.concurrent.Callable<?> read) {
+        try {
+            return read.call();
+        } catch (final Exception e) {
+            return e;
+        }
+    }
+
+    /**
      * A failure reply that completes an operation while its cancellation is being applied must not
      * contradict the cancellation: once cancel() returned true and the future reports CANCELLED, every
      * get throws CancellationException rather than the operation's failure.

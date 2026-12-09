@@ -33,6 +33,7 @@ import java.util.concurrent.FutureTask;
 import java.util.concurrent.RejectedExecutionException;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.TimeoutException;
+import java.util.concurrent.atomic.AtomicIntegerFieldUpdater;
 import java.util.concurrent.atomic.AtomicReference;
 import java.util.concurrent.locks.ReentrantReadWriteLock;
 
@@ -989,9 +990,10 @@ public class SpyMemcached<T> extends AbstractDistributedCacheClient<T> implement
      * {@code false} for a request already written to its server (it can no longer be stopped) but
      * marks it cancelled all the same.</li>
      * <li>Once {@code cancel} has decided to cancel, the future is cancelled whatever the delegate
-     * reports afterwards: a reply or a failure reply that completes the delegate while the
-     * cancellation is being applied is discarded, so {@code get}, {@code isCancelled()} and
-     * {@code Future.state()} agree. No reader waits for spymemcached's cancel itself.</li>
+     * reports afterwards: a reply, a failure reply, or a wait that expires meanwhile yields
+     * {@link CancellationException}, so {@code get}, {@code isCancelled()} and
+     * {@code Future.state()} agree. No lock is held while deciding, and a reader that has to wait for
+     * a decision in progress keeps its own deadline and stays interruptible.</li>
      * <li>{@code get} on a future the delegate reports cancelled throws the
      * {@link CancellationException} itself rather than spymemcached's
      * {@code ExecutionException(CancellationException)}. A bulk read that the client discards itself
@@ -1011,7 +1013,7 @@ public class SpyMemcached<T> extends AbstractDistributedCacheClient<T> implement
 
         /** {@link #decision}: no decision yet; the delegate's outcome is this future's outcome. */
         static final int UNDECIDED = 0;
-        /** {@link #decision}: being decided under this object's monitor; readers wait for it there. */
+        /** {@link #decision}: being decided; readers that need the outcome wait for it on this object. */
         static final int DECIDING = 1;
         /** {@link #decision}: the delegate had completed first, so its own outcome stands. */
         static final int DECLINED = 2;
@@ -1019,16 +1021,25 @@ public class SpyMemcached<T> extends AbstractDistributedCacheClient<T> implement
         static final int CANCELLED = 3;
         /** {@link #decision}: this future failed with {@link #failure}, whatever the delegate reports. */
         static final int FAILED = 4;
+        /**
+         * {@link #decision}: cancelled, like {@link #CANCELLED}, but by the bounded {@code get()} whose
+         * wait expired; other callers whose waits expired too report their own timeout.
+         */
+        static final int TIMED_OUT = 5;
+
+        @SuppressWarnings("rawtypes")
+        private static final AtomicIntegerFieldUpdater<CancellationContractFuture> DECISION_UPDATER = AtomicIntegerFieldUpdater
+                .newUpdater(CancellationContractFuture.class, "decision");
 
         final Future<R> delegate;
 
         /**
          * The one decision to override the delegate's outcome, made by the first {@code cancel} or
-         * failed-wait cleanup. The decider publishes {@link #DECIDING} before it checks whether the
+         * failed-wait cleanup. The decider claims {@link #DECIDING} before it checks whether the
          * delegate is done, so a reader that obtained the delegate's outcome and then sees
-         * {@link #UNDECIDED} knows the decision will be {@link #DECLINED}, and one that sees
-         * {@code DECIDING} waits on the monitor, which is held only for that check. spymemcached's
-         * cancel runs after the decision, outside the monitor.
+         * {@link #UNDECIDED} knows the decision will be {@link #DECLINED}. The check runs without a
+         * lock (spymemcached's {@code isDone()} can block on its operation's monitor); the outcome is
+         * then published under this object's monitor, waking readers that wait for it there.
          */
         private volatile int decision;
 
@@ -1040,41 +1051,78 @@ public class SpyMemcached<T> extends AbstractDistributedCacheClient<T> implement
         }
 
         /**
-         * Decides {@code outcome} unless a decision was already made or the delegate has completed
+         * Decides {@code outcome} unless a decision was already claimed or the delegate has completed
          * (which decides {@link #DECLINED}).
          *
-         * @param outcome {@link #CANCELLED} or {@link #FAILED}
+         * @param outcome {@link #CANCELLED}, {@link #TIMED_OUT}, or {@link #FAILED}
          * @param outcomeFailure the failure of a {@code FAILED} outcome, otherwise {@code null}
          * @return {@code true} if {@code outcome} was decided, so the caller must cancel the delegate
          */
-        private synchronized boolean decide(final int outcome, final ExecutionException outcomeFailure) {
-            if (decision != UNDECIDED) {
+        private boolean decide(final int outcome, final ExecutionException outcomeFailure) {
+            if (!DECISION_UPDATER.compareAndSet(this, UNDECIDED, DECIDING)) {
                 return false;
             }
 
-            decision = DECIDING;
+            boolean completed = true; // a throwing isDone() declines
 
-            if (delegate.isDone()) {
-                decision = DECLINED;
-                return false;
+            try {
+                completed = delegate.isDone();
+            } finally {
+                publish(completed ? DECLINED : outcome, completed ? null : outcomeFailure);
             }
 
-            failure = outcomeFailure;
-            decision = outcome;
-            return true;
+            return !completed;
         }
 
-        /** Returns the decision, first waiting for one being made (only for its done check). */
-        final int decision() {
+        private synchronized void publish(final int outcome, final ExecutionException outcomeFailure) {
+            failure = outcomeFailure;
+            decision = outcome;
+            notifyAll();
+        }
+
+        /** Returns the decision without waiting; one still being made reads as {@link #UNDECIDED}. */
+        final int decisionNow() {
             final int current = decision;
+            return current == DECIDING ? UNDECIDED : current;
+        }
 
-            if (current != DECIDING) {
-                return current;
+        /** Returns the decision, first waiting, interruptibly, for one being made. */
+        final int awaitDecision() throws InterruptedException {
+            int current = decision;
+
+            if (current == DECIDING) {
+                synchronized (this) {
+                    while ((current = decision) == DECIDING) {
+                        wait();
+                    }
+                }
             }
 
-            synchronized (this) {
-                return decision;
+            return current;
+        }
+
+        /**
+         * Returns the decision, first waiting, interruptibly, for one being made, but only within the
+         * {@code timeoutNanos} budget that started at {@code startNanos}.
+         */
+        final int awaitDecision(final long startNanos, final long timeoutNanos) throws InterruptedException, TimeoutException {
+            int current = decision;
+
+            if (current == DECIDING) {
+                synchronized (this) {
+                    while ((current = decision) == DECIDING) {
+                        final long remaining = timeoutNanos - (System.nanoTime() - startNanos);
+
+                        if (remaining <= 0) {
+                            throw new TimeoutException("Timed out waiting for a concurrent cancellation of this operation to be decided");
+                        }
+
+                        TimeUnit.NANOSECONDS.timedWait(this, remaining);
+                    }
+                }
             }
+
+            return current;
         }
 
         /**
@@ -1102,7 +1150,7 @@ public class SpyMemcached<T> extends AbstractDistributedCacheClient<T> implement
          * Gives up on the delegate after a failed wait, unless it completed first or the outcome is
          * already decided: decides {@code outcome} and cancels the delegate so nothing stays queued.
          *
-         * @param outcome {@link #CANCELLED} or {@link #FAILED}
+         * @param outcome {@link #TIMED_OUT} or {@link #FAILED}
          * @param outcomeFailure the failure of a {@code FAILED} outcome, otherwise {@code null}
          * @param waitFailure the wait failure; a failure of the cancellation itself is suppressed onto it
          * @return {@code true} if this call decided {@code outcome}
@@ -1118,8 +1166,8 @@ public class SpyMemcached<T> extends AbstractDistributedCacheClient<T> implement
 
         @Override
         public boolean isCancelled() {
-            final int current = decision();
-            return current == CANCELLED || (current != FAILED && delegate.isCancelled());
+            final int current = decisionNow();
+            return current == CANCELLED || current == TIMED_OUT || (current != FAILED && delegate.isCancelled());
         }
 
         @Override
@@ -1129,17 +1177,18 @@ public class SpyMemcached<T> extends AbstractDistributedCacheClient<T> implement
 
         @Override
         public R get() throws InterruptedException, ExecutionException, CancellationException {
-            throwIfDecided();
+            throwIfDecided(decisionNow());
 
             final R result;
 
             try {
                 result = delegate.get();
             } catch (final ExecutionException e) {
-                throw settleFailure(e);
+                abandonIfPartlyPending(e);
+                throw settle(e, awaitDecision());
             }
 
-            throwIfDecided();
+            throwIfDecided(awaitDecision());
             return result;
         }
 
@@ -1147,7 +1196,8 @@ public class SpyMemcached<T> extends AbstractDistributedCacheClient<T> implement
          * Waits using the caller-supplied timeout. For a single-key operation spymemcached treats an
          * expired wait as the operation's own timeout: the future completes, a request not yet written
          * is never sent, and every later {@code get} throws an {@link ExecutionException} with a
-         * timeout cause. A bulk read stays pending.
+         * timeout cause. A bulk read stays pending. An outcome another call decided meanwhile (a
+         * cancellation or a failure) is reported instead of this wait's own expiry.
          *
          * @param timeout the maximum wait in {@code unit}
          * @param unit the timeout unit
@@ -1161,29 +1211,35 @@ public class SpyMemcached<T> extends AbstractDistributedCacheClient<T> implement
         @Override
         public R get(final long timeout, final TimeUnit unit)
                 throws NullPointerException, InterruptedException, ExecutionException, CancellationException, TimeoutException {
-            throwIfDecided();
+            final long timeoutNanos = unit.toNanos(timeout);
+            final long startNanos = System.nanoTime();
+
+            throwIfDecided(decisionNow());
 
             final R result;
 
             try {
                 result = delegate.get(timeout, unit);
             } catch (final ExecutionException e) {
-                throw settleFailure(e);
+                abandonIfPartlyPending(e);
+                throw settle(e, awaitDecision(startNanos, timeoutNanos));
+            } catch (final TimeoutException e) {
+                final int current = decisionNow();
+
+                if (current != TIMED_OUT) {
+                    throwIfDecided(current); // an explicit cancellation or a failure is the outcome
+                }
+
+                throw e;
             }
 
-            throwIfDecided();
+            throwIfDecided(awaitDecision(startNanos, timeoutNanos));
             return result;
         }
 
-        /**
-         * Throws the decided outcome, if any. Called before waiting, so a decided future answers at
-         * once, and after the delegate returned a result, which a decision made while the delegate was
-         * completing overrides.
-         */
-        final void throwIfDecided() throws ExecutionException, CancellationException {
-            final int current = decision();
-
-            if (current == CANCELLED) {
+        /** Throws the outcome of a {@link #CANCELLED} or {@link #FAILED} decision; otherwise returns. */
+        final void throwIfDecided(final int current) throws ExecutionException, CancellationException {
+            if (current == CANCELLED || current == TIMED_OUT) {
                 throw new CancellationException("Cancelled");
             } else if (current == FAILED) {
                 throw failure;
@@ -1191,21 +1247,24 @@ public class SpyMemcached<T> extends AbstractDistributedCacheClient<T> implement
         }
 
         /**
-         * Returns the exception to throw for a failed delegate {@code get}. spymemcached's bulk future
-         * checks each node operation after its wait expires, so it can report one node's failure or
-         * discarded request while another node's request is still pending: that read can never
-         * succeed, so it is decided FAILED with this failure and its pending part is cancelled. A
-         * decided outcome overrides the delegate's failure; otherwise a wrapped
-         * {@link CancellationException} is thrown bare when the delegate reports itself cancelled.
+         * spymemcached's bulk future checks each node operation after its wait expires, so it can report
+         * one node's failure or discarded request while another node's request is still pending. Such a
+         * read can never succeed: it is decided {@link #FAILED} with this failure, and its pending part
+         * is cancelled.
          */
-        final ExecutionException settleFailure(final ExecutionException e) throws CancellationException {
+        final void abandonIfPartlyPending(final ExecutionException e) {
             if (!delegate.isDone()) {
                 abandon(FAILED, e, e);
             }
+        }
 
-            final int current = decision();
-
-            if (current == CANCELLED) {
+        /**
+         * Returns the exception to throw for a failed delegate {@code get}, given the {@code current}
+         * decision, which overrides it; otherwise a wrapped {@link CancellationException} is thrown bare
+         * when the delegate reports itself cancelled.
+         */
+        final ExecutionException settle(final ExecutionException e, final int current) throws CancellationException {
+            if (current == CANCELLED || current == TIMED_OUT) {
                 throw e.getCause() instanceof final CancellationException cancellation ? cancellation : new CancellationException("Cancelled");
             } else if (current == FAILED) {
                 return failure;
@@ -1221,7 +1280,8 @@ public class SpyMemcached<T> extends AbstractDistributedCacheClient<T> implement
      * Delegating future that also bounds the no-argument {@code get()}: an expired default wait
      * cancels the delegate (once, sharing {@code cancel}'s single decision) and is reported as an
      * {@link ExecutionException}, unless the reply arrived after the wait expired, which is then
-     * returned instead. The caller-timed {@code get} passes straight through.
+     * returned instead, or an explicit cancellation or a failure was decided first, which is then
+     * reported. The caller-timed {@code get} passes straight through.
      */
     private static final class DefaultTimeoutFuture<R> extends CancellationContractFuture<R> {
 
@@ -1252,27 +1312,33 @@ public class SpyMemcached<T> extends AbstractDistributedCacheClient<T> implement
          */
         @Override
         public R get() throws InterruptedException, ExecutionException, CancellationException {
-            throwIfDecided();
+            final long timeoutNanos = TimeUnit.MILLISECONDS.toNanos(timeoutMillis);
+            final long startNanos = System.nanoTime();
+
+            throwIfDecided(decisionNow());
 
             final R result;
 
             try {
                 result = delegate.get(timeoutMillis, TimeUnit.MILLISECONDS);
             } catch (final ExecutionException e) {
-                throw settleFailure(e);
+                abandonIfPartlyPending(e);
+                throw settle(e, boundedDecision(startNanos, timeoutNanos));
             } catch (final TimeoutException e) {
                 // A timed-out bulk request is no longer useful to this caller. Cancellation also
                 // keeps reconnect queues from retaining work that may never receive a response.
-                if (abandon(CANCELLED, null, e)) {
+                if (abandon(TIMED_OUT, null, e)) {
                     throw new ExecutionException(e);
                 }
 
-                final int current = decision();
+                final int current = boundedDecision(startNanos, timeoutNanos);
 
-                if (current == FAILED) {
-                    throwIfDecided(); // a failure decided by another call is this read's outcome
-                } else if (current != DECLINED) {
-                    throw new ExecutionException(e);
+                if (current != DECLINED) {
+                    if (current != TIMED_OUT) {
+                        throwIfDecided(current); // an explicit cancellation or a failure is the outcome
+                    }
+
+                    throw new ExecutionException(e); // timed out together with the caller that cancelled
                 }
 
                 // The reply arrived after the wait expired; another caller may already hold it, so
@@ -1280,8 +1346,17 @@ public class SpyMemcached<T> extends AbstractDistributedCacheClient<T> implement
                 return lateOutcome(e);
             }
 
-            throwIfDecided();
+            throwIfDecided(boundedDecision(startNanos, timeoutNanos));
             return result;
+        }
+
+        /** Waits for a decision in progress within this get's bound; running out is reported as a timeout. */
+        private int boundedDecision(final long startNanos, final long timeoutNanos) throws InterruptedException, ExecutionException {
+            try {
+                return awaitDecision(startNanos, timeoutNanos);
+            } catch (final TimeoutException e) {
+                throw new ExecutionException(e);
+            }
         }
 
         /** Returns the outcome of a delegate that completed after this caller's wait expired. */
@@ -1289,7 +1364,7 @@ public class SpyMemcached<T> extends AbstractDistributedCacheClient<T> implement
             try {
                 return delegate.get(timeoutMillis, TimeUnit.MILLISECONDS);
             } catch (final ExecutionException e) {
-                throw settleFailure(e);
+                throw settle(e, DECLINED);
             } catch (final TimeoutException unexpected) {
                 // Cannot happen (the delegate is done); report the original expiry if it does.
                 waitTimeout.addSuppressed(unexpected);

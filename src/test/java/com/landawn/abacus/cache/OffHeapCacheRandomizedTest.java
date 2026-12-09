@@ -7,6 +7,8 @@ package com.landawn.abacus.cache;
 import static org.junit.jupiter.api.Assertions.assertArrayEquals;
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
+import static org.junit.jupiter.api.Assertions.assertNotNull;
+import static org.junit.jupiter.api.Assertions.assertNull;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
 import java.lang.reflect.Field;
@@ -43,9 +45,11 @@ class OffHeapCacheRandomizedTest {
     private static final int SLOT_INDEX_BITS = 14;
 
     /**
-     * Single thread against a model: a value read back is always the last one stored for its key, and
-     * a stored value reads as absent only after a vacate pass evicted it (nothing expires here, and a
-     * vacate pass evicts only memory entries).
+     * Single thread against a model: a value read back is always the last one stored for its key. After
+     * every operation, once any vacate pass has finished, the model is reconciled with the entry index:
+     * the mappings that disappeared must be memory entries (nothing expires here, and a vacate pass
+     * evicts only memory entries), as many as the evictions counted meanwhile, and the index holds no
+     * key the model lacks. A stored key therefore never reads as absent.
      */
     @ParameterizedTest
     @EnumSource(OffHeapBackend.class)
@@ -75,39 +79,33 @@ class OffHeapCacheRandomizedTest {
                             .testerForLoadingItemFromDiskToMemory((activity, size, readMillis) -> true)
                             .build();
             final Map<String, Stored> model = new HashMap<>();
+            long evictionsSeen = 0;
 
             try {
                 for (int op = 0; op < 1500; op++) {
+                    final int currentOp = op;
                     final String key = "k" + random.nextInt(60);
                     final int action = random.nextInt(10);
 
                     if (action < 5) {
                         final byte[] value = new byte[random.nextInt(4) == 0 ? random.nextInt(600_000) : random.nextInt(9000)];
                         random.nextBytes(value);
-                        // Sampled before the put: a vacate pass may evict the new entry before put returns.
-                        final long evictionsBeforeWrite = cache.stats().evictionCount();
 
                         if (put(cache, key, value)) {
-                            model.put(key, new Stored(value, isOnDisk(cache, key), evictionsBeforeWrite));
+                            model.put(key, new Stored(value, isOnDisk(cache, key)));
                         }
                     } else if (action < 8) {
                         final Stored stored = model.get(key);
                         final byte[] read = cache.getOrNull(key);
 
-                        if (read == null) {
-                            if (stored != null) {
-                                assertFalse(stored.onDisk(), () -> "seed " + currentSeed + ": disk entry " + key + " read as a miss");
-                                // Only this thread writes, so a key still mapped after the miss was mapped during it.
-                                assertFalse(isMapped(cache, key), () -> "seed " + currentSeed + ": live entry " + key + " read as a miss");
-                                assertTrue(cache.stats().evictionCount() > stored.evictionsBeforeWrite(),
-                                        () -> "seed " + currentSeed + ": " + key + " read as a miss with no eviction since it was written");
-                                model.remove(key);
-                            }
+                        if (stored == null) {
+                            assertNull(read, () -> "seed " + currentSeed + ": absent key " + key + " read as present");
                         } else {
-                            assertTrue(stored != null, () -> "seed " + currentSeed + ": absent key " + key + " read as present");
+                            // Reconciled after the previous operation, and no vacate pass runs during a read.
+                            assertNotNull(read, () -> "seed " + currentSeed + ": " + key + " read as a miss");
                             assertArrayEquals(stored.value(), read, () -> "seed " + currentSeed + ", key " + key);
                             // A disk read may have promoted the entry to memory.
-                            model.put(key, new Stored(stored.value(), isOnDisk(cache, key), stored.evictionsBeforeWrite()));
+                            model.put(key, new Stored(stored.value(), isOnDisk(cache, key)));
                         }
                     } else if (action < 9) {
                         cache.remove(key);
@@ -116,6 +114,8 @@ class OffHeapCacheRandomizedTest {
                         cache.clear();
                         model.clear();
                     }
+
+                    evictionsSeen = reconcile(cache, model, evictionsSeen, () -> "seed " + currentSeed + ", op " + currentOp);
 
                     if (op % 100 == 0) {
                         assertConsistent(cache, backing);
@@ -136,14 +136,14 @@ class OffHeapCacheRandomizedTest {
     @ParameterizedTest
     @EnumSource(OffHeapBackend.class)
     void concurrentRandomTrafficNeverReturnsATornValueAndKeepsAccountingConsistent(final OffHeapBackend backend) throws Exception {
-        // The payload check below can only catch another key's value if no two keys share a pattern
-        // (checked from 16 bytes up; a value of a few bytes cannot tell 30 keys apart).
-        for (final int size : new int[] { 16, 64, 8192 }) {
+        // The payload check below can only catch another key's value if no two keys share a payload,
+        // at any length (byte 0 holds the key's index).
+        for (final int size : new int[] { 1, 2, 16, 8192 }) {
             for (int a = 0; a < 30; a++) {
                 for (int b = a + 1; b < 30; b++) {
                     final int keyA = a;
                     final int keyB = b;
-                    assertFalse(java.util.stream.IntStream.range(0, size).allMatch(i -> patternByte(keyA, size, i) == patternByte(keyB, size, i)),
+                    assertFalse(java.util.stream.IntStream.range(0, size).allMatch(i -> payloadByte(keyA, size, i) == payloadByte(keyB, size, i)),
                             () -> "keys " + keyA + " and " + keyB + " share a payload pattern at size " + size);
                 }
             }
@@ -188,10 +188,10 @@ class OffHeapCacheRandomizedTest {
                             if (action < 5) {
                                 // Every byte depends on the key, the value's length, and its position,
                                 // so a torn, reordered, or other key's value shows up without a shared model.
-                                final int size = random.nextInt(4) == 0 ? random.nextInt(300_000) : random.nextInt(9000);
+                                final int size = 1 + (random.nextInt(4) == 0 ? random.nextInt(300_000) : random.nextInt(9000));
                                 final byte[] value = new byte[size];
                                 for (int i = 0; i < size; i++) {
-                                    value[i] = patternByte(keyIndex, size, i);
+                                    value[i] = payloadByte(keyIndex, size, i);
                                 }
                                 cache.put(key, value);
                             } else if (action < 8) {
@@ -199,7 +199,7 @@ class OffHeapCacheRandomizedTest {
 
                                 if (read != null) {
                                     for (int i = 0; i < read.length; i++) {
-                                        if (read[i] != patternByte(keyIndex, read.length, i)) {
+                                        if (read[i] != payloadByte(keyIndex, read.length, i)) {
                                             throw new AssertionError("torn or foreign value for " + key + " (" + read.length + " bytes, byte " + i + ")");
                                         }
                                     }
@@ -404,6 +404,11 @@ class OffHeapCacheRandomizedTest {
         return sizes;
     }
 
+    /** Byte {@code position} of a concurrent-test value: the key's index first, then {@link #patternByte}. */
+    private static byte payloadByte(final int keyIndex, final int size, final int position) {
+        return position == 0 ? (byte) keyIndex : patternByte(keyIndex, size, position);
+    }
+
     /** A byte that depends on the key, the value's length, and the position within the value. */
     private static byte patternByte(final int keyIndex, final int size, final int position) {
         // A 64-bit finalizer (MurmurHash3's fmix64) over all three inputs: a weak mix let distinct keys
@@ -430,8 +435,50 @@ class OffHeapCacheRandomizedTest {
         return entry != null && !entry.freed && !entry.isMemory();
     }
 
-    /** The model's view of a stored value: its bytes, its residence after the last operation on it, and the eviction count before it was written. */
-    private record Stored(byte[] value, boolean onDisk, long evictionsBeforeWrite) {
+    /** The model's view of a stored value: its bytes and its residence after the last operation on it. */
+    private record Stored(byte[] value, boolean onDisk) {
+    }
+
+    /**
+     * Waits for any vacate pass to finish, then checks that every model key the index no longer maps
+     * was a memory entry and that there are exactly as many of them as evictions counted since
+     * {@code evictionsSeen}, drops them from the model, and checks that the index maps no other key.
+     *
+     * @return the eviction count now
+     */
+    private static long reconcile(final AbstractOffHeapCache<String, byte[]> cache, final Map<String, Stored> model, final long evictionsSeen,
+            final java.util.function.Supplier<String> where) throws Exception {
+        awaitNoVacatePass(cache);
+
+        final long evictions = cache.stats().evictionCount();
+        final List<String> lost = new ArrayList<>();
+
+        for (final Map.Entry<String, Stored> stored : model.entrySet()) {
+            if (!isMapped(cache, stored.getKey())) {
+                assertFalse(stored.getValue().onDisk(), () -> where.get() + ": disk entry " + stored.getKey() + " lost its mapping");
+                lost.add(stored.getKey());
+            }
+        }
+
+        assertEquals(evictions - evictionsSeen, lost.size(), () -> where.get() + ": mappings lost " + lost + " do not match the evictions counted");
+        lost.forEach(model::remove);
+
+        @SuppressWarnings("unchecked")
+        final Map<String, AbstractOffHeapCache.Entry<byte[]>> entries = (Map<String, AbstractOffHeapCache.Entry<byte[]>>) field("entries").get(cache);
+        for (final String key : entries.keySet()) {
+            assertTrue(!isMapped(cache, key) || model.containsKey(key), () -> where.get() + ": " + key + " is mapped but was never stored");
+        }
+
+        return evictions;
+    }
+
+    private static void awaitNoVacatePass(final AbstractOffHeapCache<String, byte[]> cache) throws Exception {
+        final AtomicBoolean vacating = (AtomicBoolean) field("vacating").get(cache);
+        final long deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(20);
+
+        while (vacating.get() && System.nanoTime() - deadline < 0) {
+            Thread.sleep(1);
+        }
     }
 
     private static long occupiedMemoryOf(final int size, final int maxBlockSize) {

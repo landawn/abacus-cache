@@ -2181,19 +2181,24 @@ abstract class AbstractOffHeapCache<K, V> extends AbstractCache<K, V> {
     }
 
     /**
-     * Evicts {@code entry} if its key still maps to it and its access count is still
-     * {@code snapshotAccessCount}, as the vacate pass's snapshot read it. Every read touches the entry
-     * under its monitor, incrementing that count, so a read that completed before this removal takes
-     * the monitor spares the entry, whatever its timestamp.
+     * Evicts {@code entry} if its key still maps to it and neither its access count nor its access
+     * time has changed since the vacate pass's snapshot. Every read touches the entry under its
+     * monitor, incrementing the count (until it saturates) and refreshing the time, so a read that
+     * completed before this removal takes the monitor spares the entry.
+     *
+     * @param snapshotTimeKey the snapshot's access time as packed: {@code (time - oldest) >>> timeShift}
      */
-    private void evictIfUntouched(final K key, final Entry<V> entry, final int snapshotAccessCount) {
+    private void evictIfUntouched(final K key, final Entry<V> entry, final int snapshotAccessCount, final long snapshotTimeKey, final long oldest,
+            final int timeShift) {
         entries.compute(key, (k, current) -> {
             if (current != entry) {
                 return current;
             }
 
             synchronized (entry) {
-                if (entry.activityPrint.getAccessCount() != snapshotAccessCount) {
+                final ActivityPrint activity = entry.activityPrint;
+
+                if (activity.getAccessCount() != snapshotAccessCount || (activity.getLastAccessTime() - oldest) >>> timeShift != snapshotTimeKey) {
                     return current;
                 }
 
@@ -2597,15 +2602,18 @@ abstract class AbstractOffHeapCache<K, V> extends AbstractCache<K, V> {
      * vacate exists to relieve.
      *
      * <p>The pass snapshots every candidate: its key, its entry, its access count, and its access time
-     * packed with its snapshot index into one {@code long} (about 20 bytes per candidate and no
-     * per-candidate object, which matters because the pass runs when memory is short). Selecting the
+     * (as an offset from the oldest one) packed with its snapshot index into one {@code long}, about
+     * 20 bytes per candidate and no per-candidate object, which matters because the pass runs when
+     * memory is short. The offset keeps millisecond precision unless the candidates' time span and
+     * count together exceed 63 bits, when it is coarsened just enough, never clamped. Selecting the
      * target number of smallest packed values picks the least recently accessed candidates, ties
      * broken by snapshot order, so exactly the target is chosen. A victim is evicted only if, under
-     * its monitor, its key still maps to the same entry and its access count is unchanged: an entry
-     * read since the snapshot, up to the moment its removal takes effect, is spared whatever the clock
-     * says (an access count saturated at {@link Integer#MAX_VALUE} no longer changes, so such an entry
-     * is judged by its age alone), and an entry written or promoted after the snapshot is never a
-     * victim. Spared victims are not replaced, so the pass may evict a little less than the target.
+     * its monitor, its key still maps to the same entry and neither its access count nor its access
+     * time has changed: an entry read since the snapshot, up to the moment its removal takes effect,
+     * is spared (only a read in the snapshot's millisecond of an entry whose count has saturated at
+     * {@link Integer#MAX_VALUE} goes unseen), and an entry written or promoted after the snapshot is
+     * never a victim. Spared victims are not replaced, so the pass may evict a little less than the
+     * target.
      * A victim whose removal fails (a throwing key method) is skipped, so the other victims are still
      * evicted; such failures are reported by one summary warning.
      */
@@ -2617,8 +2625,9 @@ abstract class AbstractOffHeapCache<K, V> extends AbstractCache<K, V> {
         Object[] keys = new Object[capacity];
         Object[] candidates = new Object[capacity];
         int[] accessCounts = new int[capacity];
-        long[] packed = new long[capacity];
-        final long timeBase = System.currentTimeMillis() + PACKED_TIME_AHEAD_MILLIS - PACKED_TIME_SPAN_MILLIS;
+        long[] packed = new long[capacity]; // raw access times until every candidate is in
+        long oldest = Long.MAX_VALUE;
+        long newest = Long.MIN_VALUE;
         int candidateCount = 0;
 
         for (final Map.Entry<K, Entry<V>> mapping : entries.entrySet()) {
@@ -2645,10 +2654,10 @@ abstract class AbstractOffHeapCache<K, V> extends AbstractCache<K, V> {
             // The count is read before the time: a read in between leaves the snapshot a lower count,
             // which only spares the entry.
             accessCounts[candidateCount] = entry.activityPrint.getAccessCount();
-            // Times are kept relative to the pass, saturating about 24.6 days before it and 4.6 hours
-            // after it (a clock stepped back); entries beyond either bound tie, broken by index.
-            final long relativeTime = Math.clamp(entry.activityPrint.getLastAccessTime() - timeBase, 0L, PACKED_TIME_SPAN_MILLIS);
-            packed[candidateCount] = relativeTime << 32 | candidateCount;
+            final long accessTime = entry.activityPrint.getLastAccessTime();
+            packed[candidateCount] = accessTime;
+            oldest = Math.min(oldest, accessTime);
+            newest = Math.max(newest, accessTime);
             keys[candidateCount] = mapping.getKey();
             candidates[candidateCount] = entry;
             candidateCount++;
@@ -2663,6 +2672,17 @@ abstract class AbstractOffHeapCache<K, V> extends AbstractCache<K, V> {
             return; // The sweep already freed the vacatingFactor share.
         }
 
+        // Pack each time, as an offset from the oldest, above the index: the low indexBits hold the
+        // index, and the offset is shifted right only if the span would not fit in the rest.
+        final int indexBits = Math.max(1, Integer.SIZE - Integer.numberOfLeadingZeros(candidateCount - 1));
+        final int spanBits = Long.SIZE - Long.numberOfLeadingZeros(newest - oldest);
+        final int timeShift = Math.max(0, spanBits - (Long.SIZE - 1 - indexBits));
+
+        for (int i = 0; i < candidateCount; i++) {
+            packed[i] = (packed[i] - oldest) >>> timeShift << indexBits | i;
+        }
+
+        final long indexMask = (1L << indexBits) - 1;
         final int victimCount = Math.min(evictTargetCount, candidateCount);
 
         if (victimCount < candidateCount) {
@@ -2674,10 +2694,11 @@ abstract class AbstractOffHeapCache<K, V> extends AbstractCache<K, V> {
         Throwable firstFailure = null;
 
         for (int i = 0; i < victimCount; i++) {
-            final int index = (int) packed[i];
+            final int index = (int) (packed[i] & indexMask);
+            final long timeKey = packed[i] >>> indexBits;
 
             try {
-                evictIfUntouched((K) keys[index], (Entry<V>) candidates[index], accessCounts[index]);
+                evictIfUntouched((K) keys[index], (Entry<V>) candidates[index], accessCounts[index], timeKey, oldest, timeShift);
             } catch (final Throwable e) {
                 // Throwable, as in the vacate task. A victim that cannot be removed is never accessed
                 // again (its lookups fail too), so it stays the least recently accessed entry: stopping
@@ -2756,12 +2777,6 @@ abstract class AbstractOffHeapCache<K, V> extends AbstractCache<K, V> {
             }
         }
     }
-
-    /** Span of the access times a vacate pass orders exactly: the 31 bits above a candidate's index. */
-    private static final long PACKED_TIME_SPAN_MILLIS = (1L << 31) - 1;
-
-    /** How far past the pass's start (a clock stepped back) access times are still ordered exactly. */
-    private static final long PACKED_TIME_AHEAD_MILLIS = 1L << 24;
 
     /** The longest candidate array a vacate pass allocates (the usual VM array-length headroom). */
     private static final int MAX_CANDIDATE_ARRAY_LENGTH = Integer.MAX_VALUE - 8;
