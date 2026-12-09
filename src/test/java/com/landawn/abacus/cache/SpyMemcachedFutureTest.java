@@ -20,6 +20,7 @@ import static org.mockito.Mockito.times;
 import static org.mockito.Mockito.verify;
 import static org.mockito.Mockito.when;
 
+import java.io.IOException;
 import java.lang.reflect.Constructor;
 import java.net.InetSocketAddress;
 import java.nio.channels.SocketChannel;
@@ -44,6 +45,7 @@ import org.apache.logging.log4j.Level;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.parallel.ResourceLock;
 import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.CsvSource;
 import org.junit.jupiter.params.provider.ValueSource;
 import org.mockito.ArgumentCaptor;
 
@@ -740,6 +742,75 @@ class SpyMemcachedFutureTest {
         assertFalse(flush.isCancelled());
         assertEquals(Future.State.SUCCESS, flush.state());
         assertEquals(Boolean.TRUE, flush.get());
+    }
+
+    @ParameterizedTest
+    @ValueSource(booleans = { false, true })
+    @SuppressWarnings("unchecked")
+    void flushTimeoutKeepsTheOriginalFailureWhenTheLatePollCannotReturnAReply(final boolean sameFailure) throws Exception {
+        final MemcachedClient delegate = mock(MemcachedClient.class);
+        final OperationFuture<Boolean> op = mock(OperationFuture.class);
+        final RuntimeException timeout = new RuntimeException("flush timeout", new TimeoutException());
+        final Exception pollFailure = sameFailure ? timeout : new TimeoutException("late reply unavailable");
+        when(delegate.flush()).thenReturn(op);
+        when(op.get()).thenThrow(timeout);
+        when(op.isDone()).thenReturn(true);
+        when(op.get(0L, TimeUnit.NANOSECONDS)).thenThrow(pollFailure);
+
+        final Future<Boolean> flush = clientWithDelegate(delegate).asyncFlushAll();
+        assertSame(timeout, assertThrows(RuntimeException.class, flush::get));
+        assertEquals(sameFailure ? List.of() : List.of(pollFailure), List.of(timeout.getSuppressed()));
+        assertSame(timeout, assertThrows(ExecutionException.class, flush::get).getCause());
+        assertEquals(Future.State.FAILED, flush.state());
+        verify(op, never()).cancel(anyBoolean());
+    }
+
+    @ParameterizedTest
+    @ValueSource(strings = { "interrupted", "runtime", "error", "unexpected-checked" })
+    @SuppressWarnings("unchecked")
+    void timedFlushPreservesTheFailureReportedByItsReadWorker(final String kind) throws Exception {
+        final Throwable failure = switch (kind) {
+            case "interrupted" -> new InterruptedException("worker interrupted");
+            case "runtime" -> new IllegalStateException("delegate rejected the read");
+            case "error" -> new LinkageError("delegate could not link");
+            default -> new IOException("undeclared delegate failure");
+        };
+        final MemcachedClient delegate = mock(MemcachedClient.class);
+        final OperationFuture<Boolean> op = mock(OperationFuture.class);
+        when(delegate.flush()).thenReturn(op);
+        when(op.get(anyLong(), eq(TimeUnit.NANOSECONDS))).thenAnswer(invocation -> {
+            throw failure;
+        });
+
+        final Future<Boolean> flush = clientWithDelegate(delegate).asyncFlushAll();
+        if (failure instanceof IOException) {
+            assertSame(failure, assertThrows(ExecutionException.class, () -> flush.get(5L, TimeUnit.SECONDS)).getCause());
+            assertEquals(Future.State.FAILED, flush.state());
+        } else {
+            assertSame(failure, assertThrows(failure.getClass(), () -> flush.get(5L, TimeUnit.SECONDS)));
+            assertFalse(flush.isDone());
+        }
+        verify(op, never()).cancel(anyBoolean());
+    }
+
+    @ParameterizedTest
+    @ValueSource(longs = { 0L, 5L })
+    @SuppressWarnings("unchecked")
+    void timedFlushReportsCancellationWhenTheDelegateWaitExpiresAtTheSameTime(final long timeoutSeconds) throws Exception {
+        final MemcachedClient delegate = mock(MemcachedClient.class);
+        final OperationFuture<Boolean> op = mock(OperationFuture.class);
+        final AtomicBoolean cancelled = new AtomicBoolean();
+        when(delegate.flush()).thenReturn(op);
+        when(op.isCancelled()).thenAnswer(invocation -> cancelled.get());
+        when(op.get(anyLong(), eq(TimeUnit.NANOSECONDS))).thenAnswer(invocation -> {
+            cancelled.set(true);
+            throw new TimeoutException("delegate's wait expired");
+        });
+
+        final Future<Boolean> flush = clientWithDelegate(delegate).asyncFlushAll();
+        assertThrows(CancellationException.class, () -> flush.get(timeoutSeconds, TimeUnit.SECONDS));
+        assertEquals(Future.State.CANCELLED, flush.state());
+        verify(op, never()).cancel(anyBoolean());
     }
 
     /**
@@ -1615,6 +1686,37 @@ class SpyMemcachedFutureTest {
         assertEquals(Map.of("k", "v"), future.get());
     }
 
+    @ParameterizedTest
+    @ValueSource(booleans = { false, true })
+    @SuppressWarnings("unchecked")
+    void bulkReadThatCompletesAfterTheDefaultWaitPreservesTheOriginalFailure(final boolean secondTimeout) throws Exception {
+        final MemcachedClient delegate = mock(MemcachedClient.class);
+        final BulkFuture<Map<String, Object>> bulk = mock(BulkFuture.class);
+        final TimeoutException expired = new TimeoutException("initial wait expired");
+        final TimeoutException lateTimeout = new TimeoutException("completed delegate still timed out");
+        final ExecutionException lateFailure = new ExecutionException(new IllegalStateException("request failed"));
+        final AtomicBoolean replied = new AtomicBoolean();
+        when(delegate.asyncGetBulk(any(String[].class))).thenReturn(bulk);
+        when(bulk.isDone()).thenAnswer(invocation -> replied.get());
+        when(bulk.get(anyLong(), eq(TimeUnit.MILLISECONDS))).thenAnswer(invocation -> {
+            if (!replied.getAndSet(true)) {
+                throw expired;
+            }
+            throw secondTimeout ? lateTimeout : lateFailure;
+        });
+
+        final Future<Map<String, Object>> future = clientWithDelegate(delegate).asyncGetBulk("k");
+        final ExecutionException thrown = assertThrows(ExecutionException.class, future::get);
+        if (secondTimeout) {
+            assertSame(expired, thrown.getCause());
+            assertEquals(List.of(lateTimeout), List.of(expired.getSuppressed()));
+        } else {
+            assertSame(lateFailure, thrown);
+        }
+        assertFalse(future.isCancelled());
+        verify(bulk, never()).cancel(anyBoolean());
+    }
+
     /**
      * A reader that obtained a reply while a cancellation of that read is being applied must not wait
      * for spymemcached's cancel to finish: its timed get must answer within its own deadline.
@@ -1816,6 +1918,66 @@ class SpyMemcachedFutureTest {
         assertEquals(Future.State.CANCELLED, future.state());
         assertThrows(CancellationException.class, future::get);
         assertThrows(CancellationException.class, () -> future.get(1L, TimeUnit.SECONDS));
+    }
+
+    @ParameterizedTest
+    @CsvSource({ "false,false", "false,true", "true,false", "true,true" })
+    @SuppressWarnings("unchecked")
+    void inFlightFailureWaitsForTheCancellationDecision(final boolean timed, final boolean wrappedCancellation) throws Exception {
+        final MemcachedClient delegate = mock(MemcachedClient.class);
+        final OperationFuture<Boolean> removal = mock(OperationFuture.class);
+        final CancellationException observedCancellation = new CancellationException("delegate cancelled");
+        final ExecutionException response = new ExecutionException(wrappedCancellation ? observedCancellation : new IllegalStateException("server error"));
+        final CountDownLatch reading = new CountDownLatch(1);
+        final CountDownLatch failed = new CountDownLatch(1);
+        final CountDownLatch deciding = new CountDownLatch(1);
+        final CountDownLatch decided = new CountDownLatch(1);
+        final AtomicReference<Thread> cancellingThread = new AtomicReference<>();
+        when(delegate.delete("key")).thenReturn(removal);
+        when(removal.get()).thenAnswer(invocation -> {
+            reading.countDown();
+            assertTrue(failed.await(5, TimeUnit.SECONDS));
+            throw response;
+        });
+        when(removal.get(anyLong(), any(TimeUnit.class))).thenAnswer(invocation -> removal.get());
+        when(removal.isDone()).thenAnswer(invocation -> {
+            if (Thread.currentThread() != cancellingThread.get()) {
+                return true;
+            }
+            deciding.countDown();
+            assertTrue(decided.await(5, TimeUnit.SECONDS));
+            return false;
+        });
+
+        final Future<Boolean> future = clientWithDelegate(delegate).asyncRemove("key");
+        final FutureTask<Object> read = new FutureTask<>(() -> outcomeOf(() -> timed ? future.get(10, TimeUnit.SECONDS) : future.get()));
+        final FutureTask<Boolean> cancel = new FutureTask<>(() -> future.cancel(true));
+        final Thread reader = new Thread(read, "memcached-operation-reader");
+        final Thread canceller = new Thread(cancel, "memcached-operation-canceller");
+        cancellingThread.set(canceller);
+        reader.start();
+        try {
+            assertTrue(reading.await(5, TimeUnit.SECONDS));
+            canceller.start();
+            assertTrue(deciding.await(5, TimeUnit.SECONDS));
+            failed.countDown();
+            com.landawn.abacus.TestSupport.awaitCondition("reader waits for the cancellation decision",
+                    () -> java.util.Arrays.stream(reader.getStackTrace()).anyMatch(frame -> frame.getMethodName().equals("awaitDecision")));
+
+            decided.countDown();
+            assertTrue(cancel.get(5, TimeUnit.SECONDS));
+            final CancellationException rejected = assertInstanceOf(CancellationException.class, read.get(5, TimeUnit.SECONDS));
+            if (wrappedCancellation) {
+                assertSame(observedCancellation, rejected);
+            }
+            assertEquals(Future.State.CANCELLED, future.state());
+            verify(removal).cancel(true);
+        } finally {
+            failed.countDown();
+            decided.countDown();
+            reader.join(5_000L);
+            canceller.join(5_000L);
+        }
     }
 
     /**

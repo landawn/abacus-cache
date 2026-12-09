@@ -580,6 +580,39 @@ class DistributedCacheCircuitBreakerTest {
         }
     }
 
+    @Test
+    @ResourceLock(LogCapture.RESOURCE)
+    @SuppressWarnings("unchecked")
+    void diagnosticsDistinguishCallerInterruptsFromAnOpenCircuitWithARecoveryDelay() {
+        final DistributedCacheClient<String> client = mock(DistributedCacheClient.class);
+        when(client.get("a2V5")).thenThrow(new IllegalStateException("read interrupted", new InterruptedException()))
+                .thenThrow(new IllegalStateException("backend unavailable"));
+
+        try (LogCapture logs = new LogCapture(DistributedCache.class, Level.DEBUG)) {
+            final DistributedCache<String, String> cache = new DistributedCache<>(client, "", 1, 60_000L);
+            try {
+                Thread.currentThread().interrupt();
+                try {
+                    assertNull(cache.getOrNull("key"));
+                    assertTrue(Thread.currentThread().isInterrupted());
+                } finally {
+                    Thread.interrupted();
+                }
+                assertTrue(logs.messages().stream().anyMatch(message -> message.contains("interrupted thread")));
+                assertFalse(logs.messages().stream().anyMatch(message -> message.contains("circuit breaker opened")));
+
+                assertNull(cache.getOrNull("key"));
+                assertNull(cache.getOrNull("key"));
+                assertTrue(logs.messages()
+                        .stream()
+                        .anyMatch(message -> message.contains("after 1 consecutive read failure") && message.contains("until 60000 ms have elapsed")));
+                verify(client, times(2)).get("a2V5");
+            } finally {
+                cache.close();
+            }
+        }
+    }
+
     /**
      * A read in flight when close() disconnects the client fails because of that disconnect; it must
      * not be counted, or a normal shutdown logs a spurious circuit-opened WARN.

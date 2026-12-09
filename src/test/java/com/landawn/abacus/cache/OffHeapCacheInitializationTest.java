@@ -21,13 +21,17 @@ import java.io.IOException;
 import java.io.InputStream;
 import java.lang.reflect.Constructor;
 import java.lang.reflect.Field;
+import java.nio.charset.StandardCharsets;
 import java.util.ArrayList;
 import java.util.List;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.RejectedExecutionException;
+import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
 
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.ValueSource;
 import org.mockito.MockedConstruction;
 import org.mockito.MockedStatic;
 import org.mockito.Mockito;
@@ -35,12 +39,37 @@ import org.mockito.Mockito;
 import com.landawn.abacus.parser.ParserFactory;
 import com.landawn.abacus.util.AsyncExecutor;
 import com.landawn.abacus.util.ClassUtil;
+import com.landawn.abacus.util.N;
 import com.landawn.abacus.util.Throwables;
 
 /** Startup and scheduler failures require fresh static state, isolated from the rest of the suite. */
 class OffHeapCacheInitializationTest {
 
     // Optional dependencies
+
+    @ParameterizedTest
+    @ValueSource(strings = { "", "\"SECONDS\", \"MINUTES\"" })
+    void jsonEnumFallbackRejectsAnythingOtherThanOneToken(final String json) {
+        final IllegalArgumentException failure = assertThrows(IllegalArgumentException.class, () -> AbstractOffHeapCache
+                .deserializeJsonFallback(ParserFactory.createJsonParser(), json.getBytes(StandardCharsets.UTF_8), N.typeOf(TimeUnit.class)));
+        assertTrue(failure.getMessage().contains("Expected a single JSON enum token"));
+    }
+
+    @Test
+    void jsonFallbackPreservesPublicCollectionTypesAndClassicInterfaceArrays() {
+        final var parser = ParserFactory.createJsonParser();
+        final ArrayList<String> list = new ArrayList<>(List.of("b", "a"));
+        final Object restoredList = AbstractOffHeapCache.deserializeJsonFallback(parser, parser.serialize(list).getBytes(StandardCharsets.UTF_8),
+                N.typeOf(ArrayList.class));
+        assertEquals(ArrayList.class, restoredList.getClass());
+        assertEquals(list, restoredList);
+
+        final List<?>[] lists = { List.of("second"), List.of("first") };
+        final Object restoredArray = AbstractOffHeapCache.deserializeJsonFallback(parser, parser.serialize(lists).getBytes(StandardCharsets.UTF_8),
+                N.typeOf(List[].class));
+        assertEquals(List[].class, restoredArray.getClass());
+        assertArrayEquals(lists, (List<?>[]) restoredArray);
+    }
 
     @Test
     void missingKryoFallsBackToJsonForObjectRoundTrips() throws Exception {

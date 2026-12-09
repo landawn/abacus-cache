@@ -28,6 +28,7 @@ import java.net.Socket;
 import java.nio.charset.StandardCharsets;
 import java.util.ArrayList;
 import java.util.List;
+import java.util.Map;
 import java.util.concurrent.atomic.AtomicInteger;
 
 import org.apache.logging.log4j.Level;
@@ -599,6 +600,15 @@ class JRedisTest {
         assertEquals(java.util.Map.of("string", "value"), cache.getBulk("hash", "string"));
         assertEquals(0, invocationCount(mockJedis, "get"));
         assertEquals(2, invocationCount(mockJedis, "mget"));
+    }
+
+    @Test
+    void emptyBulkRoutingSnapshotReturnsAnIndependentMapWithoutContactingTheShard() {
+        final Map<String, Object> result = cache.fetchBulk(Map.of());
+        assertTrue(result.isEmpty());
+        result.put("local", "value");
+        assertTrue(cache.fetchBulk(Map.of()).isEmpty());
+        Mockito.verifyNoInteractions(mockJedis);
     }
 
     /**

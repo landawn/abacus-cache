@@ -30,6 +30,7 @@ import java.util.List;
 import java.util.Map;
 import java.util.Random;
 import java.util.concurrent.atomic.AtomicInteger;
+import java.util.concurrent.atomic.AtomicReference;
 import java.util.regex.Matcher;
 import java.util.regex.Pattern;
 
@@ -702,6 +703,35 @@ class KryoTranscoderTest {
             }).when(parser).serialize(ArgumentMatchers.any(), ArgumentMatchers.any(KryoSerConfig.class), ArgumentMatchers.any(OutputStream.class));
             assertArrayEquals(new byte[] { 1, 2, 3 }, new KryoTranscoder<>(3, parser).encode("value").getData());
             assertThrows(IllegalArgumentException.class, () -> new KryoTranscoder<>(2, parser).encode("value"));
+        }
+
+        @Test
+        void zeroLengthSerializerWritesLeaveThePayloadAndSizeBudgetUnchanged() throws Exception {
+            final KryoParser parser = Mockito.mock(KryoParser.class);
+            Mockito.doAnswer(invocation -> {
+                final OutputStream output = invocation.getArgument(2);
+                final byte[] data = { 1, 2, 3 };
+                output.write(data, 0, 0);
+                output.write(data, 0, data.length);
+                output.write(data, data.length, 0);
+                return null;
+            }).when(parser).serialize(ArgumentMatchers.any(), ArgumentMatchers.any(KryoSerConfig.class), ArgumentMatchers.any(OutputStream.class));
+
+            assertArrayEquals(new byte[] { 1, 2, 3 }, new KryoTranscoder<>(3, parser).encode("value").getData());
+        }
+
+        @Test
+        void serializerReturningAfterItCatchesTheFirstSizeRejectionDoesNotPublishPartialBytes() throws Exception {
+            final KryoParser parser = Mockito.mock(KryoParser.class);
+            final AtomicReference<IllegalArgumentException> rejected = new AtomicReference<>();
+            Mockito.doAnswer(invocation -> {
+                final OutputStream output = invocation.getArgument(2);
+                output.write(new byte[] { 1, 2 });
+                rejected.set(assertThrows(IllegalArgumentException.class, () -> output.write(3)));
+                return null;
+            }).when(parser).serialize(ArgumentMatchers.any(), ArgumentMatchers.any(KryoSerConfig.class), ArgumentMatchers.any(OutputStream.class));
+
+            assertSame(assertThrows(IllegalArgumentException.class, () -> new KryoTranscoder<>(2, parser).encode("value")), rejected.get());
         }
 
         @Test

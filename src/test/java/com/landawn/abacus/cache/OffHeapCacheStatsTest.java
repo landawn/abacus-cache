@@ -226,6 +226,16 @@ class OffHeapCacheStatsTest {
     }
 
     @Test
+    void trustedSlotsMarkerExposesTheOriginalReadOnlyEntries() {
+        final Map<Integer, Map<Integer, Integer>> slots = Map.of(64, Map.of(0, 2));
+        final Map<Integer, Map<Integer, Integer>> marked = OffHeapCacheStats.wrapTrustedOccupiedSlots(slots);
+
+        assertEquals(slots.entrySet(), marked.entrySet());
+        final Map.Entry<Integer, Map<Integer, Integer>> entry = marked.entrySet().iterator().next();
+        assertThrows(UnsupportedOperationException.class, () -> entry.setValue(Map.of()));
+    }
+
+    @Test
     void recordValidatesComponentsInSignatureOrder() {
         final MinMaxAvg z = new MinMaxAvg(0, 0, 0);
 

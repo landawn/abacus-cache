@@ -8,6 +8,7 @@ import static com.landawn.abacus.cache.SpyMemcachedTestSupport.clientWithDelegat
 import static org.junit.jupiter.api.Assertions.assertArrayEquals;
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
+import static org.junit.jupiter.api.Assertions.assertInstanceOf;
 import static org.junit.jupiter.api.Assertions.assertSame;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
@@ -159,6 +160,19 @@ class SpyMemcachedTest {
     }
 
     @Test
+    void disconnectClosesTheConnectionCreatedByTheDefaultFactory() throws Exception {
+        construction.close();
+        try (MockedConstruction<MemcachedConnection> connections = Mockito.mockConstruction(MemcachedConnection.class)) {
+            final SpyMemcached<Object> client = new SpyMemcached<>("127.0.0.1:11211");
+            client.disconnect();
+            assertEquals(1, connections.constructed().size());
+            verify(connections.constructed().getFirst()).shutdown();
+        } finally {
+            construction = Mockito.mockConstruction(MemcachedClient.class);
+        }
+    }
+
+    @Test
     void constructorRejectsBlankServerUrl() {
         assertThrows(IllegalArgumentException.class, () -> new SpyMemcached<>((String) null));
         assertThrows(IllegalArgumentException.class, () -> new SpyMemcached<>(""));
@@ -186,7 +200,36 @@ class SpyMemcachedTest {
             addresses.when(() -> AddrUtil.getAddressList("127.0.0.1:11211")).thenReturn(List.of());
             assertTrue(assertThrows(IllegalArgumentException.class, () -> new SpyMemcached<>("127.0.0.1:11211")).getMessage()
                     .contains("No valid server addresses"));
+            assertTrue(
+                    assertThrows(IllegalArgumentException.class, () -> SpyMemcached.createSpyMemcachedClient("127.0.0.1:11211", new DefaultConnectionFactory()))
+                            .getMessage()
+                            .contains("No valid server addresses"));
             assertEquals(1, construction.constructed().size());
+        }
+    }
+
+    @ParameterizedTest
+    @ValueSource(strings = { "success", "distinct-failure", "same-failure" })
+    void customFactoryConnectionCleanupPreservesTheConstructionFailure(final String cleanup) throws Exception {
+        construction.close();
+        final MemcachedConnection connection = mock(MemcachedConnection.class);
+        final IllegalStateException failure = new IllegalStateException("operation timeout unavailable");
+        final IOException cleanupFailure = new IOException("connection shutdown failed");
+        final DefaultConnectionFactory factory = spy(new DefaultConnectionFactory());
+        Mockito.doReturn(connection).when(factory).createConnection(anyList());
+        when(factory.getOperationTimeout()).thenReturn(1_000L).thenThrow(failure);
+        if ("distinct-failure".equals(cleanup)) {
+            doThrow(cleanupFailure).when(connection).shutdown();
+        } else if ("same-failure".equals(cleanup)) {
+            doThrow(failure).when(connection).shutdown();
+        }
+
+        try {
+            assertSame(failure, assertThrows(IllegalStateException.class, () -> SpyMemcached.createSpyMemcachedClient("127.0.0.1:11211", factory)));
+            verify(connection).shutdown();
+            assertArrayEquals("distinct-failure".equals(cleanup) ? new Throwable[] { cleanupFailure } : new Throwable[0], failure.getSuppressed());
+        } finally {
+            construction = Mockito.mockConstruction(MemcachedClient.class);
         }
     }
 
@@ -956,6 +999,40 @@ class SpyMemcachedTest {
         assertTrue(refusal.getCause() instanceof InterruptedException);
     }
 
+    @ParameterizedTest
+    @ValueSource(booleans = { true, false })
+    @SuppressWarnings("unchecked")
+    void counterSeedRetryTagsTheInterruptedEnqueueRefusal(final boolean increment) throws Exception {
+        final MemcachedClient delegate = mock(MemcachedClient.class);
+        final OperationFuture<Long> absent = mock(OperationFuture.class);
+        final OperationFuture<Boolean> competingInsert = mock(OperationFuture.class);
+        final IllegalStateException backendRefusal = new IllegalStateException(SpyMemcached.INTERRUPTED_ENQUEUE_MESSAGE_PREFIX + " counter");
+        when(absent.get(25L, TimeUnit.MILLISECONDS)).thenReturn(-1L);
+        when(competingInsert.get(25L, TimeUnit.MILLISECONDS)).thenReturn(false);
+        when(delegate.add(eq("k"), eq(0), eq("10"), any())).thenReturn(competingInsert);
+        when(increment ? delegate.asyncIncr("k", 2L) : delegate.asyncDecr("k", 2L)).thenReturn(absent).thenAnswer(invocation -> {
+            Thread.currentThread().interrupt();
+            throw backendRefusal;
+        });
+        final SpyMemcached<Object> client = clientWithDelegate(delegate);
+
+        try {
+            final IllegalStateException failure = assertThrows(IllegalStateException.class, () -> {
+                if (increment) {
+                    client.incr("k", 2, 10);
+                } else {
+                    client.decr("k", 2, 10);
+                }
+            });
+            assertEquals(backendRefusal.getMessage(), failure.getMessage());
+            assertInstanceOf(InterruptedException.class, failure.getCause());
+            assertTrue(Thread.currentThread().isInterrupted());
+        } finally {
+            Thread.interrupted();
+        }
+        verify(delegate).add(eq("k"), eq(0), eq("10"), any());
+    }
+
     @Test
     void onlyTheInterruptedEnqueueRefusalOnAnInterruptedThreadIsTagged() {
         final IllegalStateException notInterrupted = new IllegalStateException(SpyMemcached.INTERRUPTED_ENQUEUE_MESSAGE_PREFIX + " op");
@@ -1010,6 +1087,37 @@ class SpyMemcachedTest {
     }
 
     // Key validation
+
+    @Test
+    void threeByteCharactersCountTowardTheMemcachedKeyLimit() {
+        final String withinLimit = "\u754c".repeat(83) + "x";
+        SpyMemcached.checkKey(withinLimit);
+        assertThrows(IllegalArgumentException.class, () -> SpyMemcached.checkKey("\u754c".repeat(84)));
+    }
+
+    @Test
+    @SuppressWarnings("unchecked")
+    void emptyVarargsBulkReadAndNullSingletonHaveDistinctOutcomes() throws Exception {
+        final MemcachedClient delegate = mock(MemcachedClient.class);
+        final BulkFuture<Map<String, Object>> future = mock(BulkFuture.class);
+        when(delegate.asyncGetBulk(any(String[].class))).thenReturn(future);
+        when(future.get(25L, TimeUnit.MILLISECONDS)).thenReturn(Map.of());
+        final SpyMemcached<Object> client = clientWithDelegate(delegate);
+
+        assertEquals(Map.of(), client.getBulk());
+        assertEquals(Map.of(), client.asyncGetBulk().get());
+        final IllegalArgumentException syncFailure = assertThrows(IllegalArgumentException.class, () -> client.getBulk((String) null));
+        final IllegalArgumentException asyncFailure = assertThrows(IllegalArgumentException.class, () -> client.asyncGetBulk((String) null));
+        assertTrue(syncFailure.getMessage().contains("index: 0"));
+        assertEquals(syncFailure.getMessage(), asyncFailure.getMessage());
+
+        final ArgumentCaptor<String[]> keys = ArgumentCaptor.forClass(String[].class);
+        verify(delegate, times(2)).asyncGetBulk(keys.capture());
+        for (final String[] snapshot : keys.getAllValues()) {
+            assertEquals(0, snapshot.length);
+        }
+        verifyNoMoreInteractions(delegate);
+    }
 
     /** The protocol limit counts UTF-8 bytes, and an exactly 250-byte key remains valid. */
     @Test

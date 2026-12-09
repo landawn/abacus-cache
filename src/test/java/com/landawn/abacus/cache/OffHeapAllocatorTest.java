@@ -345,6 +345,29 @@ class OffHeapAllocatorTest {
         }
     }
 
+    @Test
+    void multipleSlotReleaseFailuresAreSuppressedWithoutSkippingTheRemainingSlot() throws Exception {
+        final AbstractOffHeapCache<String, byte[]> cache = newCache(false, 3, SEGMENT_SIZE, null);
+        try {
+            assertTrue(cache.put("key", new byte[3 * SEGMENT_SIZE]));
+            final long[] slots = slotsOf(cache, "key");
+            final AbstractOffHeapCache.Segment[] segments = segmentsOf(cache);
+            installFailingSlotBits(segments[0]).failOnClearCall = 1;
+            installFailingSlotBits(segments[1]).failOnClearCall = 1;
+
+            final InvocationTargetException thrown = assertThrows(InvocationTargetException.class, () -> releaseSlots(cache, slots));
+            final OutOfMemoryError failure = assertInstanceOf(OutOfMemoryError.class, thrown.getCause());
+            assertEquals(1, failure.getSuppressed().length);
+            assertInstanceOf(OutOfMemoryError.class, failure.getSuppressed()[0]);
+            assertEquals(Map.of(SEGMENT_SIZE, Map.of(0, 1, 1, 1, 2, 0)), cache.stats().occupiedSlots());
+
+            releaseSlots(cache, Arrays.copyOf(slots, 2));
+            assertEquals(Map.of(SEGMENT_SIZE, Map.of(0, 0, 1, 0, 2, 0)), cache.stats().occupiedSlots());
+        } finally {
+            cache.close();
+        }
+    }
+
     /**
      * Regression: allocateSlots rolled back earlier chunks only when a later chunk returned -1. An
      * exception from a later chunk's allocation (here a simulated OutOfMemoryError while dedicating

@@ -412,15 +412,16 @@ class AbstractOffHeapCacheTest {
          * {@link Error} let it escape with the freshly allocated slots still taken, so the only segment
          * stayed dedicated to the failed put's class for the cache's lifetime.
          */
-        @Test
-        void initialCopyFailureWithUndeclaredCheckedExceptionDoesNotStrandSegment() {
+        @ParameterizedTest
+        @ValueSource(ints = { AbstractOffHeapCache.DEFAULT_MAX_BLOCK_SIZE, AbstractOffHeapCache.DEFAULT_MAX_BLOCK_SIZE * 2 })
+        void initialCopyFailureWithUndeclaredCheckedExceptionDoesNotStrandSegment(final int valueSize) {
             final HeapOffHeapCache cache = new HeapOffHeapCache(LoggerFactory.getLogger(HeapOffHeapCache.class));
             try {
                 cache.beforeNextCopy.set(() -> {
                     throw AbstractOffHeapCacheTest.<RuntimeException> sneakyThrow(new IOException("forced copy failure"));
                 });
 
-                assertThrows(IOException.class, () -> cache.put("large", new byte[AbstractOffHeapCache.DEFAULT_MAX_BLOCK_SIZE]));
+                assertThrows(IOException.class, () -> cache.put("large", new byte[valueSize]));
                 assertEquals(0, cache.size());
                 assertTrue(cache.stats().occupiedSlots().isEmpty(), "the failed put must release and reclaim its slots");
 
@@ -5682,6 +5683,138 @@ class AbstractOffHeapCacheTest {
         }
     }
 
+    @ParameterizedTest
+    @ValueSource(booleans = { false, true })
+    void failedDiskRetirementRollsBackAReplacementOrPromotion(final boolean promotion) throws Exception {
+        final Map<String, byte[]> backing = new ConcurrentHashMap<>();
+        final AtomicInteger failingRemoves = new AtomicInteger();
+        final StoreError failure = new StoreError("cannot remove disk bytes");
+        final byte[] original = { 1 };
+        final byte[] replacement = { 2, 3 };
+        final OffHeapCache<String, byte[]> cache = OffHeapCache.<String, byte[]> builder()
+                .capacityInMB(1)
+                .evictDelay(0)
+                .offHeapStore(newRemoveFailingStore(backing, failingRemoves, failure))
+                .storeSelector((key, value, size) -> size == original.length ? 2 : 0)
+                .testerForLoadingItemFromDiskToMemory((activity, size, elapsed) -> true)
+                .build();
+        try {
+            assertTrue(cache.put("key", original));
+            if (promotion) {
+                markSpilled(cache, "key");
+            }
+
+            failingRemoves.set(1);
+            final Executable operation = promotion ? () -> cache.getOrNull("key") : () -> cache.put("key", replacement);
+            assertSame(failure, assertThrows(StoreError.class, operation));
+            assertArrayEquals(original, backing.get("key"));
+            assertEquals(1L, cache.stats().sizeOnDisk());
+            assertEquals(original.length, cache.stats().dataSize());
+            assertEquals(0L, cache.stats().occupiedMemory());
+
+            if (promotion) {
+                assertArrayEquals(original, cache.getOrNull("key"));
+            } else {
+                assertTrue(cache.put("key", replacement));
+                assertArrayEquals(replacement, cache.getOrNull("key"));
+            }
+            assertFalse(backing.containsKey("key"));
+            assertEquals(1, cache.size());
+            assertEquals(0L, cache.stats().sizeOnDisk());
+        } finally {
+            cache.close();
+        }
+    }
+
+    @ParameterizedTest
+    @ValueSource(booleans = { false, true })
+    void diskReplacementRollsBackAccountingAndRetriesFailedOrphanCleanup(final boolean removalFails) throws Exception {
+        final Map<String, byte[]> backing = new ConcurrentHashMap<>();
+        final AtomicInteger failingRemoves = new AtomicInteger();
+        final StoreError removalFailure = new StoreError("cannot remove overwritten store bytes");
+        final OffHeapCache<String, byte[]> cache = OffHeapCache.<String, byte[]> builder()
+                .capacityInMB(1)
+                .evictDelay(0)
+                .offHeapStore(newRemoveFailingStore(backing, failingRemoves, removalFailure))
+                .storeSelector((key, value, size) -> 2)
+                .build();
+        try {
+            assertTrue(cache.put("key", new byte[] { 1 }));
+            final FailingLongAdder count = installFailingLongAdder(cache, "entryCount");
+            count.armNextIncrease();
+            if (removalFails) {
+                failingRemoves.set(1);
+            }
+
+            final OutOfMemoryError failure = assertThrows(OutOfMemoryError.class, () -> cache.put("key", new byte[] { 2, 3 }));
+            assertEquals(removalFails ? List.of(removalFailure) : List.of(), List.of(failure.getSuppressed()));
+            assertNull(cache.getOrNull("key"));
+            assertEquals(0, cache.size());
+            assertEquals(0L, cache.stats().dataSize());
+            assertEquals(0L, cache.stats().dataSizeOnDisk());
+            assertEquals(removalFails, backing.containsKey("key"));
+
+            cache.clear();
+            assertTrue(backing.isEmpty());
+            assertTrue(cache.put("key", new byte[] { 4 }));
+            assertArrayEquals(new byte[] { 4 }, cache.getOrNull("key"));
+        } finally {
+            cache.close();
+        }
+    }
+
+    @ParameterizedTest
+    @ValueSource(booleans = { false, true })
+    void failedReclamationInABackgroundPassIsLoggedAndTheNextPassCanRecover(final boolean vacatePass) throws Exception {
+        final Logger logger = mock(Logger.class);
+        final HeapOffHeapCache cache = new HeapOffHeapCache(logger);
+        try {
+            assertTrue(cache.put("occupant", new byte[AbstractOffHeapCache.SEGMENT_SIZE]));
+            final FailingReclamationBitSet failing = installFailingReclamation(cache);
+
+            if (vacatePass) {
+                failing.armed = true;
+                assertFalse(cache.put("no-room", new byte[AbstractOffHeapCache.SEGMENT_SIZE]));
+                verify(logger, timeout(5_000)).warn(startsWith("Off-heap cache vacate pass failed"), isA(OutOfMemoryError.class));
+                final AtomicBoolean gate = vacatingGateOf(cache);
+                awaitCondition("vacate gate released after failed reclamation", () -> !gate.get());
+            } else {
+                cache.remove("occupant");
+                failing.armed = true;
+                runMaintenance(cache);
+                verify(logger).warn(startsWith("Off-heap cache maintenance pass failed"), isA(OutOfMemoryError.class));
+            }
+
+            assertFalse(cache.stats().occupiedSlots().isEmpty(), "the empty segment is still dedicated after the failed pass");
+            runMaintenance(cache);
+            assertTrue(cache.stats().occupiedSlots().isEmpty());
+            assertTrue(cache.put("different-class", new byte[64]));
+        } finally {
+            cache.close();
+        }
+    }
+
+    @Test
+    void timingStatsRejectOverflowAndContinueToExposeCacheState() throws Exception {
+        final HeapOffHeapCache cache = new HeapOffHeapCache(mock(Logger.class));
+        try {
+            final Field field = AbstractOffHeapCache.class.getDeclaredField("writeToDiskTimes");
+            field.setAccessible(true);
+            final Object timing = field.get(cache);
+            final Method record = timing.getClass().getDeclaredMethod("record", long.class);
+            record.setAccessible(true);
+            record.invoke(timing, Long.MAX_VALUE - 1);
+            record.invoke(timing, 2L);
+
+            final IllegalArgumentException failure = assertThrows(IllegalArgumentException.class, cache::stats);
+            assertTrue(failure.getMessage().contains("Disk timing accumulator overflowed"));
+            assertTrue(cache.put("key", new byte[] { 1 }));
+            assertArrayEquals(new byte[] { 1 }, cache.getOrNull("key"));
+        } finally {
+            cache.close();
+        }
+    }
+
     /**
      * A disk put replacing a memory entry whose slot release fails completes the replacement and
      * rethrows the release failure afterwards, like the memory path
@@ -6078,6 +6211,66 @@ class AbstractOffHeapCacheTest {
      */
     @Nested
     class EvictionRaces {
+
+        @Test
+        void candidateSnapshotGrowsWhenMemoryEntriesArriveAfterTheSizeSample() throws Exception {
+            final Map<String, byte[]> backing = new ConcurrentHashMap<>();
+            final OffHeapCache<String, byte[]> cache = OffHeapCache.<String, byte[]> builder()
+                    .capacityInMB(1)
+                    .evictDelay(0)
+                    .vacatingFactor(0.01f)
+                    .offHeapStore(newInMemoryStore(backing))
+                    .storeSelector((key, value, size) -> "disk".equals(key) ? 2 : 1)
+                    .build();
+            final CountDownLatch sampled = new CountDownLatch(1);
+            final CountDownLatch inserted = new CountDownLatch(1);
+            final AtomicBoolean pause = new AtomicBoolean();
+            final LongAdder counter = new LongAdder() {
+                @Override
+                public long sum() {
+                    final long estimate = super.sum();
+                    if (pause.compareAndSet(true, false)) {
+                        sampled.countDown();
+                        try {
+                            assertTrue(inserted.await(5, TimeUnit.SECONDS));
+                        } catch (final InterruptedException e) {
+                            Thread.currentThread().interrupt();
+                            throw new AssertionError(e);
+                        }
+                    }
+                    return estimate;
+                }
+            };
+
+            try {
+                final Field countField = AbstractOffHeapCache.class.getDeclaredField("entryCount");
+                countField.setAccessible(true);
+                countField.set(cache, counter);
+                assertTrue(cache.put("oldest", new byte[64]));
+                setActivityTime(entriesOf(cache).get("oldest").activityPrint, "lastAccessTime", System.currentTimeMillis() - 20_000);
+                assertTrue(cache.put("disk", new byte[] { 1 }));
+                pause.set(true);
+                assertFalse(cache.put("no-room", new byte[AbstractOffHeapCache.SEGMENT_SIZE]));
+                assertTrue(sampled.await(5, TimeUnit.SECONDS));
+
+                for (int i = 0; i < 20; i++) {
+                    assertTrue(cache.put("new-" + i, new byte[64]));
+                }
+                inserted.countDown();
+                final AtomicBoolean gate = vacatingGateOf(cache);
+                awaitCondition("eviction with the larger candidate snapshot", () -> !gate.get());
+
+                assertFalse(cache.containsKey("oldest"));
+                assertArrayEquals(new byte[] { 1 }, cache.getOrNull("disk"));
+                for (int i = 0; i < 20; i++) {
+                    assertTrue(cache.containsKey("new-" + i));
+                }
+                assertEquals(1L, cache.stats().evictionCount());
+            } finally {
+                inserted.countDown();
+                cache.close();
+            }
+        }
 
         @Test
         void anEntryReadJustBeforeThePassEvictsItIsSpared() throws Exception {

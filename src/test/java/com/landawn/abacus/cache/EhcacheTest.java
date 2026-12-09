@@ -686,6 +686,23 @@ class EhcacheTest {
         }
     }
 
+    @Test
+    @SuppressWarnings("unchecked")
+    void readDetectsCloseBetweenTheInitialCheckAndTakingTheDelegateSnapshot() {
+        final org.ehcache.Cache<String, String> delegate = mock(org.ehcache.Cache.class);
+        final Ehcache<String, String> wrapper = new Ehcache<>(delegate) {
+            @Override
+            protected void assertNotClosed() {
+                super.assertNotClosed();
+                close();
+            }
+        };
+
+        assertThrows(IllegalStateException.class, () -> wrapper.getOrNull("key"));
+        assertTrue(wrapper.isClosed());
+        org.mockito.Mockito.verifyNoInteractions(delegate);
+    }
+
     /** keySet and size are unsupported regardless of state, so closing does not turn them into IllegalStateException. */
     @Test
     void keySetAndSizeStayUnsupportedAfterClose() {

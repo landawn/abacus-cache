@@ -710,7 +710,8 @@ class CacheFactoryTest {
             for (final String invalid : new String[] { "", ":", "a:b:c", "dead:beef", "1:2:3:4:5:6:7", "1:2:3:4:5:6:7:8:9", "1:2:3:4:5:6:7:8::", "1::2::3",
                     ":1", "1:", "1:::2", "12345::", "g::1", "::1.2.3", "::256.0.0.1", "1.2.3.4", "::1.2.3.4:5", "1:2:3:4:5:6:7:1.2.3.4", "\uff11::",
                     // RFC 3986 dec-octet: at most three digits and no leading zero
-                    "::ffff:000000000000001.2.3.4", "::ffff:01.2.3.4", "::ffff:1.2.3.00", "::ffff:1.2.3.0001", "::ffff:1.2.3.1000" }) {
+                    "::ffff:000000000000001.2.3.4", "::ffff:01.2.3.4", "::ffff:1.2.3.00", "::ffff:1.2.3.0001", "::ffff:1.2.3.1000", "::ffff:1..3.4",
+                    "::ffff:1.2.3.4.5" }) {
                 assertFalse(CacheFactory.isIpv6Address(invalid), invalid);
             }
         }
@@ -731,7 +732,8 @@ class CacheFactoryTest {
         @ParameterizedTest
         @CsvSource(delimiter = '|', value = { "host:7001 | true", "host.name-_1:65535 | true", "[::1]:7002 | true", "[a,b]:7002 | false", "[a[b]:7002 | false",
                 "[a]b]:7002 | false", "[]:7002 | false", "[a:7002 | false", "a]:7002 | false", "abc]:7002 | false", "[abc:7002 | false", "host:0 | false",
-                "host:65536 | false", "host:9a | false", "host:/ | false", "a::1 | false", "a!:1 | false", "'' | false", "+ | false", "- | false" })
+                "host:65536 | false", "host:9a | false", "host:/ | false", "a::1 | false", "a!:1 | false", "'' | false", "+ | false", "- | false",
+                "[::1%]:7002 | false" })
         void distinguishesAdditionalSeedNodesFromPrefixes(final String token, final boolean isSeed) throws Exception {
             final AtomicReference<List<?>> arguments = new AtomicReference<>();
             try (MockedConstruction<JRedisCluster> clients = Mockito.mockConstruction(JRedisCluster.class,
