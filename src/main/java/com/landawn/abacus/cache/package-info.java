@@ -38,8 +38,6 @@
  * <ul>
  * <li>{@link com.landawn.abacus.cache.LocalCache} — thread-safe on-heap cache backed by a keyed
  *     object pool, with capacity-based eviction plus per-entry TTL and idle timeout.</li>
- * <li>{@link com.landawn.abacus.cache.ChronicleMap} — deprecated (for removal) name-compatibility
- *     subclass of {@code LocalCache}; it is not a Chronicle-Map integration.</li>
  * </ul>
  *
  * <p><b>Off-heap</b>
@@ -64,8 +62,8 @@
  * <li>{@link com.landawn.abacus.cache.CaffeineCache} and {@link com.landawn.abacus.cache.Ehcache} —
  *     adapt a pre-configured Caffeine or Ehcache 3.x instance. The wrapper ignores the
  *     {@code liveTime}/{@code maxIdleTime} arguments and uses the delegate's expiration policy.
- *     Closing a Caffeine wrapper invalidates all entries in the supplied cache. Closing an
- *     Ehcache wrapper leaves the supplied cache intact.</li>
+ *     By default, closing either wrapper detaches the supplied cache and leaves its entries intact
+ *     (optional constructors transfer invalidation or close ownership when desired).</li>
  * </ul>
  *
  * <p><b>Distributed</b>
@@ -125,7 +123,7 @@
  *
  *     void preload(String id, User user) {
  *         if (user != null) {
- *             cache.put("user:" + id, user, 5000, 2000);   // load(id) can use this entry for up to 5s
+ *             cache.put("user:" + id, user, 5000, 2000);   // expires after 5s total or 2s idle
  *         }
  *     }
  *

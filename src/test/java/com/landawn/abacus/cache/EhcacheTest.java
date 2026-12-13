@@ -925,4 +925,46 @@ class EhcacheTest {
 
         return expected;
     }
+
+    @Test
+    void conditionalReplaceAndRemoveAndFastPathPutAllAndUserManagedOwnership() {
+        final org.ehcache.UserManagedCache<String, String> managed = org.ehcache.config.builders.UserManagedCacheBuilder
+                .newUserManagedCacheBuilder(String.class, String.class)
+                .build(true);
+        final Ehcache<String, String> cache = new Ehcache<>(managed, true);
+        try {
+            assertEquals(0L, cache.defaultLiveTime);
+            assertEquals(0L, cache.defaultMaxIdleTime);
+
+            assertNull(cache.replace("a", "1"));
+            cache.put("a", "1");
+            assertEquals("1", cache.replace("a", "2"));
+            assertFalse(cache.replace("a", "wrong", "3"));
+            assertTrue(cache.replace("a", "2", "3"));
+            assertFalse(cache.remove("a", "wrong"));
+            assertTrue(cache.remove("a", "3"));
+            assertNull(cache.getOrNull("a"));
+
+            // Null-forbidding maps (ConcurrentHashMap, Map.of) bypass the redundant O(N) null scan.
+            final Map<String, String> chm = new java.util.concurrent.ConcurrentHashMap<>();
+            chm.put("k1", "v1");
+            chm.put("k2", "v2");
+            cache.putAll(chm);
+            cache.putAll(Map.of("k3", "v3"));
+            cache.putAll(Map.of());
+            assertEquals("v1", cache.getOrNull("k1"));
+            assertEquals("v3", cache.getOrNull("k3"));
+
+            assertThrows(IllegalArgumentException.class, () -> cache.remove(null, "1"));
+            assertThrows(IllegalArgumentException.class, () -> cache.remove("a", null));
+            assertThrows(IllegalArgumentException.class, () -> cache.replace(null, "1"));
+            assertThrows(IllegalArgumentException.class, () -> cache.replace("a", null));
+            assertThrows(IllegalArgumentException.class, () -> cache.replace(null, "1", "2"));
+            assertThrows(IllegalArgumentException.class, () -> cache.replace("a", null, "2"));
+            assertThrows(IllegalArgumentException.class, () -> cache.replace("a", "1", null));
+        } finally {
+            cache.close();
+        }
+        assertEquals(org.ehcache.Status.UNINITIALIZED, managed.getStatus(), "closeOnClose=true must close the UserManagedCache");
+    }
 }

@@ -15,14 +15,22 @@
 package com.landawn.abacus.cache;
 
 import java.net.InetSocketAddress;
+import java.util.ArrayList;
+import java.util.HashMap;
+import java.util.LinkedHashMap;
 import java.util.LinkedHashSet;
 import java.util.List;
+import java.util.Map;
 import java.util.Set;
+
+import org.apache.commons.pool2.impl.GenericObjectPoolConfig;
 
 import com.landawn.abacus.logging.Logger;
 import com.landawn.abacus.logging.LoggerFactory;
+import com.landawn.abacus.util.Charsets;
 import com.landawn.abacus.util.N;
 
+import redis.clients.jedis.Connection;
 import redis.clients.jedis.HostAndPort;
 import redis.clients.jedis.JedisClientConfig;
 import redis.clients.jedis.RedisClusterClient;
@@ -98,6 +106,19 @@ public class JRedisCluster<T> extends AbstractJedisCacheClient<T> {
 
     private static final Logger logger = LoggerFactory.getLogger(JRedisCluster.class);
 
+    /** CCITT CRC-16/XMODEM (poly 0x1021) lookup table for Redis Cluster hash-slot calculation. */
+    private static final int[] CRC16_TABLE = new int[256];
+
+    static {
+        for (int i = 0; i < 256; i++) {
+            int crc = i << 8;
+            for (int bit = 0; bit < 8; bit++) {
+                crc = (crc & 0x8000) != 0 ? ((crc << 1) ^ 0x1021) : (crc << 1);
+            }
+            CRC16_TABLE[i] = crc & 0xFFFF;
+        }
+    }
+
     private final RedisClusterClient cluster;
 
     /**
@@ -131,14 +152,14 @@ public class JRedisCluster<T> extends AbstractJedisCacheClient<T> {
      * their idle-eviction tasks automatically once collected); still, avoid tight construction-retry
      * loops against a partially unavailable cluster.
      *
-     * @param serverUrl the Redis Cluster seed node(s) as comma- or whitespace-separated {@code host:port} pairs. Must not be {@code null}, empty, or blank.
-     * @throws IllegalArgumentException if {@code serverUrl} is {@code null}, empty, blank, or contains no valid server addresses
+     * @param serverUrl the Redis Cluster seed node(s) as comma- or whitespace-separated {@code host:port} pairs (ports must be in {@code [1, 65535]}). Must not be {@code null}, empty, or blank.
+     * @throws IllegalArgumentException if {@code serverUrl} is {@code null}, empty, blank, or contains no valid server addresses (including port {@code 0} or out-of-range ports)
      * @throws IllegalStateException if the optional Kryo dependency is not on the classpath or cannot be initialized (checked
      *         before the cluster client is built)
      * @throws RuntimeException if seed resolution, initial topology discovery, or client construction fails
      * @see #JRedisCluster(String, long)
      */
-    public JRedisCluster(final String serverUrl) throws IllegalArgumentException, RuntimeException {
+    public JRedisCluster(final String serverUrl) throws IllegalArgumentException, IllegalStateException, RuntimeException {
         this(serverUrl, DEFAULT_TIMEOUT);
     }
 
@@ -183,14 +204,35 @@ public class JRedisCluster<T> extends AbstractJedisCacheClient<T> {
      * @throws IllegalArgumentException if {@code serverUrl} is {@code null}, empty, blank, or contains no valid server addresses,
      *         or if {@code timeout} is not positive or exceeds {@link Integer#MAX_VALUE}
      * @throws IllegalStateException if the optional Kryo dependency is not on the classpath or cannot be initialized (checked
-     *         after {@code serverUrl} is found non-blank and before the cluster client is built)
+     *         after {@code timeout} and non-blank {@code serverUrl} validation, before server addresses are parsed or the cluster client is built)
      * @throws RuntimeException if seed resolution, initial topology discovery, or client construction fails
      * @see #JRedisCluster(String)
      */
-    public JRedisCluster(final String serverUrl, final long timeout) throws IllegalArgumentException, RuntimeException {
+    public JRedisCluster(final String serverUrl, final long timeout) throws IllegalArgumentException, IllegalStateException, RuntimeException {
+        this(serverUrl, buildClientConfig(timeout), buildPoolConfig(timeout));
+    }
+
+    /**
+     * Creates a new {@code JRedisCluster} instance with custom Jedis client and connection-pool configurations.
+     * Use this constructor when authentication (password/ACL), TLS/SSL, client naming, or custom pool sizing
+     * is required.
+     *
+     * @param serverUrl the Redis Cluster seed node(s) as comma- or whitespace-separated {@code host:port} pairs
+     *                  (ports in {@code [1, 65535]}); must not be {@code null}, empty, or blank
+     * @param clientConfig the Jedis client configuration (timeouts, credentials, TLS, etc.); must not be {@code null}
+     * @param poolConfig the commons-pool2 configuration applied to each node's connection pool; must not be {@code null}
+     * @throws IllegalArgumentException if {@code serverUrl} is blank or malformed, or if {@code clientConfig} or {@code poolConfig} is {@code null}
+     * @throws IllegalStateException if the optional Kryo dependency is not on the classpath or cannot be initialized
+     * @throws RuntimeException if seed resolution, initial topology discovery, or client construction fails
+     * @see #JRedisCluster(String, long)
+     * @see #JRedisCluster(String, RedisClusterClient)
+     */
+    public JRedisCluster(final String serverUrl, final JedisClientConfig clientConfig, final GenericObjectPoolConfig<Connection> poolConfig)
+            throws IllegalArgumentException, IllegalStateException, RuntimeException {
         super(serverUrl);
 
-        final JedisClientConfig clientConfig = buildClientConfig(timeout);
+        N.checkArgNotNull(clientConfig, cs.clientConfig);
+        N.checkArgNotNull(poolConfig, cs.poolConfig);
         final List<InetSocketAddress> addressList = resolveServerAddresses(serverUrl);
 
         final Set<HostAndPort> nodes = LinkedHashSet.newLinkedHashSet(addressList.size());
@@ -201,15 +243,14 @@ public class JRedisCluster<T> extends AbstractJedisCacheClient<T> {
             nodes.add(new HostAndPort(addr.getHostString(), addr.getPort()));
         }
 
-        cluster = runCommand(() -> RedisClusterClient.builder().nodes(nodes).clientConfig(clientConfig).poolConfig(buildPoolConfig(timeout)).build());
+        cluster = runCommand(() -> RedisClusterClient.builder().nodes(nodes).clientConfig(clientConfig).poolConfig(poolConfig).build());
     }
 
     /**
-     * Creates a JRedisCluster around an already-built {@link RedisClusterClient}.
-     * The public constructors build the cluster client themselves (which eagerly discovers the cluster
+     * Creates a {@code JRedisCluster} around an already-built {@link RedisClusterClient}.
+     * The other constructors build the cluster client themselves (which eagerly discovers the cluster
      * topology); this constructor takes a ready client instead, so it does not open any connection on
-     * its own. It is used to inject a client in tests, and could back a "bring your own client"
-     * overload. This instance takes ownership of {@code cluster} and closes it on {@link #disconnect()};
+     * its own. This instance takes ownership of {@code cluster} and closes it on {@link #disconnect()};
      * if this constructor throws, the caller keeps ownership and must close {@code cluster} itself.
      *
      * @param serverUrl the seed node URL(s) to report via {@link #serverUrl()}; must not be {@code null}, empty, or blank
@@ -217,10 +258,154 @@ public class JRedisCluster<T> extends AbstractJedisCacheClient<T> {
      * @throws IllegalArgumentException if {@code serverUrl} is {@code null}/empty/blank or {@code cluster} is {@code null}
      * @throws IllegalStateException if the optional Kryo dependency is not on the classpath or cannot be initialized
      */
-    JRedisCluster(final String serverUrl, final RedisClusterClient cluster) throws IllegalArgumentException, IllegalStateException {
+    public JRedisCluster(final String serverUrl, final RedisClusterClient cluster) throws IllegalArgumentException, IllegalStateException {
         super(serverUrl);
 
         this.cluster = N.checkArgNotNull(cluster, cs.cluster);
+    }
+
+    /**
+     * Groups keys by Redis Cluster hash slot and batches slots with multiple keys (e.g., hash-tagged
+     * keys) into {@code MGET} commands of at most {@value JRedis#MGET_BATCH_SIZE} keys, while sending
+     * {@code GET} for single-key slots. Keeps only {@link String} keys per slot and encodes UTF-8
+     * bytes lazily per dispatched batch (flushing any slot immediately upon reaching
+     * {@value JRedis#MGET_BATCH_SIZE} keys), preserving bounded temporary memory on large bulk reads.
+     * Subclasses overriding routing or encoding fall back to the per-key
+     * {@link AbstractJedisCacheClient#fetchBulk(Map)} path.
+     */
+    @Override
+    Map<String, T> fetchBulk(final Map<String, byte[]> keyBytesByKey) throws RuntimeException {
+        final int keyCount = keyBytesByKey.size();
+        if (keyCount <= 1 || !usesBuiltInEncoding()) {
+            return super.fetchBulk(keyBytesByKey);
+        }
+
+        final Map<String, T> result = HashMap.newHashMap(Math.min(keyCount, JRedis.MGET_BATCH_SIZE));
+        final Map<Integer, SlotGroup> bySlot = LinkedHashMap.newLinkedHashMap(Math.min(keyCount, 1024));
+        for (final String key : keyBytesByKey.keySet()) {
+            // Compute the Redis Cluster slot directly over UTF-8 code units without allocating
+            // a byte[] and without depending on Jedis's mutable SafeEncoder.DEFAULT_CHARSET.
+            final int slot = utf8ClusterSlot(key);
+            final SlotGroup group = bySlot.computeIfAbsent(slot, _ -> new SlotGroup());
+            group.add(key);
+            if (group.size() == JRedis.MGET_BATCH_SIZE) {
+                readSlotBatch(group, result);
+                group.clearAfterFlush();
+            }
+        }
+
+        for (final SlotGroup group : bySlot.values()) {
+            final int size = group.size();
+            if (size == 1 && !group.multiKey) {
+                final T value = read(group.firstKey.getBytes(Charsets.UTF_8));
+                if (value != null) {
+                    result.put(group.firstKey, value);
+                }
+            } else if (size > 0) {
+                // Multi-key slots stay on MGET even for a 1-key tail (e.g. 1,001 keys in one slot)
+                // so non-string handling is consistent across the entire slot rather than boundary-dependent.
+                readSlotBatch(group, result);
+            }
+        }
+
+        return result;
+    }
+
+    /**
+     * Computes the Redis Cluster hash slot ({@code CRC16(UTF-8) & 16383}) directly from {@code key}
+     * without allocating a {@code byte[]} and independently of {@code SafeEncoder.DEFAULT_CHARSET}.
+     */
+    static int utf8ClusterSlot(final String key) {
+        int start = 0;
+        int end = key.length();
+        final int open = key.indexOf('{');
+        if (open >= 0) {
+            final int close = key.indexOf('}', open + 1);
+            if (close > open + 1) {
+                start = open + 1;
+                end = close;
+            }
+        }
+
+        int crc = 0;
+        for (int i = start; i < end; i++) {
+            final char c = key.charAt(i);
+            if (c < 0x80) {
+                crc = crc16Byte(crc, c);
+            } else if (c < 0x800) {
+                crc = crc16Byte(crc, 0xC0 | (c >>> 6));
+                crc = crc16Byte(crc, 0x80 | (c & 0x3F));
+            } else if (Character.isHighSurrogate(c) && i + 1 < end && Character.isLowSurrogate(key.charAt(i + 1))) {
+                final int cp = Character.toCodePoint(c, key.charAt(++i));
+                crc = crc16Byte(crc, 0xF0 | (cp >>> 18));
+                crc = crc16Byte(crc, 0x80 | ((cp >>> 12) & 0x3F));
+                crc = crc16Byte(crc, 0x80 | ((cp >>> 6) & 0x3F));
+                crc = crc16Byte(crc, 0x80 | (cp & 0x3F));
+            } else {
+                crc = crc16Byte(crc, 0xE0 | (c >>> 12));
+                crc = crc16Byte(crc, 0x80 | ((c >>> 6) & 0x3F));
+                crc = crc16Byte(crc, 0x80 | (c & 0x3F));
+            }
+        }
+
+        return crc & 0x3FFF;
+    }
+
+    private static int crc16Byte(final int crc, final int unsignedByte) {
+        return ((crc << 8) ^ CRC16_TABLE[((crc >>> 8) ^ unsignedByte) & 0xFF]) & 0xFFFF;
+    }
+
+    private void readSlotBatch(final SlotGroup group, final Map<String, T> result) {
+        assertNotShutdown();
+        final int batchLen = group.size();
+        final byte[][] encoded = new byte[batchLen][];
+        for (int i = 0; i < batchLen; i++) {
+            encoded[i] = group.keyAt(i).getBytes(Charsets.UTF_8);
+        }
+        final List<byte[]> values = dispatch(() -> cluster.mget(encoded));
+        if (values == null || values.size() != batchLen) {
+            throw new JedisException("Expected " + batchLen + " MGET results, received " + (values == null ? "null" : values.size()));
+        }
+        for (int i = 0; i < batchLen; i++) {
+            final T decoded = decode(values.get(i));
+            if (decoded != null) {
+                result.put(group.keyAt(i), decoded);
+            }
+        }
+    }
+
+    /** Compact slot accumulator storing only String keys (encoding UTF-8 lazily per batch). */
+    private static final class SlotGroup {
+        String firstKey;
+        List<String> keys;
+        /** True once this slot has flushed an MGET batch, keeping any 1-key remainder on MGET too. */
+        boolean multiKey;
+
+        void add(final String key) {
+            if (firstKey == null) {
+                firstKey = key;
+            } else {
+                if (keys == null) {
+                    keys = new ArrayList<>(4);
+                    keys.add(firstKey);
+                }
+                keys.add(key);
+            }
+        }
+
+        int size() {
+            return keys != null ? keys.size() : (firstKey == null ? 0 : 1);
+        }
+
+        String keyAt(final int index) {
+            return keys != null ? keys.get(index) : firstKey;
+        }
+
+        void clearAfterFlush() {
+            firstKey = null;
+            keys = null;
+            multiKey = true;
+        }
     }
 
     /**
@@ -249,7 +434,7 @@ public class JRedisCluster<T> extends AbstractJedisCacheClient<T> {
      * @see #disconnect()
      */
     @Override
-    public void flushAll() throws IllegalStateException, JedisException {
+    public void flushAll() throws IllegalStateException, RuntimeException {
         assertNotShutdown();
 
         // RedisClusterClient.flushAll() is a broadcast command: Jedis sends FLUSHALL to every primary

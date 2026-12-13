@@ -29,9 +29,14 @@ import com.esotericsoftware.kryo.serializers.DefaultSerializers;
 import com.esotericsoftware.kryo.serializers.ImmutableSerializer;
 import com.landawn.abacus.parser.KryoParser;
 import com.landawn.abacus.parser.ParserFactory;
+import com.landawn.abacus.util.N;
 
 /** Shared cache wire conventions. Load only after checking that the optional Kryo dependency is available. */
 final class CacheKryo {
+    // Valid Kryo encoding of a null root reference; probing with it triggers Kryo instance
+    // initialization (and any registration-ID conflict) without allocating user objects.
+    private static final byte[] NULL_PAYLOAD = { 0 };
+
     private static volatile KryoParser shared;
 
     private CacheKryo() {
@@ -62,7 +67,9 @@ final class CacheKryo {
         final KryoParser parser = ParserFactory.createKryoParser();
         final Registrations existing = new Registrations();
         parser.encode(existing);
-        if (existing.defaultTimestamp) {
+        if (existing.timestampId >= 0) {
+            parser.register(Timestamp.class, new CacheTimestampSerializer(), existing.timestampId);
+        } else if (existing.defaultTimestamp) {
             parser.register(Timestamp.class, new CacheTimestampSerializer());
         }
         if (existing.uuidId >= 0) {
@@ -80,22 +87,34 @@ final class CacheKryo {
      */
     private static final class Registrations implements KryoSerializable {
         private boolean defaultTimestamp;
+        private int timestampId = -1;
         private int uuidId = -1;
 
         @Override
         public void write(final Kryo kryo, final Output output) {
             final ClassResolver resolver = kryo.getClassResolver();
             final Registration timestamp = resolver.getRegistration(Timestamp.class);
-            defaultTimestamp = timestamp == null || timestamp.getSerializer().getClass() == DefaultSerializers.DateSerializer.class;
+            if (timestamp == null) {
+                // If an application displaced Timestamp from its built-in ID, assign a stable
+                // explicit ID instead of an automatic one that shifts with unrelated global registrations.
+                timestampId = nextFreeId(resolver, 16_380, -1);
+            } else if (timestamp.getSerializer().getClass() == DefaultSerializers.DateSerializer.class) {
+                defaultTimestamp = true;
+            }
             if (resolver.getRegistration(UUID.class) == null) {
                 // An automatic ID moves whenever an unrelated class is registered globally.
                 // Start at the last two-byte class tag (Kryo adds two), skipping IDs the
                 // application already owns. No global registrations are changed.
-                uuidId = 16_381;
-                while (resolver.getRegistration(uuidId) != null) {
-                    uuidId++;
-                }
+                uuidId = nextFreeId(resolver, 16_381, timestampId);
             }
+        }
+
+        private static int nextFreeId(final ClassResolver resolver, final int startId, final int reservedId) {
+            int id = startId;
+            while (id == reservedId || resolver.getRegistration(id) != null) {
+                id++;
+            }
+            return id;
         }
 
         @Override
@@ -105,8 +124,18 @@ final class CacheKryo {
     }
 
     static <T> T decode(final KryoParser parser, final byte[] bytes, final String encoding) {
+        N.checkArgNotNull(bytes, cs.bytes);
         try {
             return parser.decode(bytes);
+        } catch (final IllegalArgumentException e) {
+            // Kryo built-in serializers (e.g. BigIntegerSerializer, CollectionSerializer, MapSerializer)
+            // can throw IllegalArgumentException / NumberFormatException on corrupt or foreign bytes.
+            // Distinguish genuine parser registration-ID conflicts (which must propagate) from bad payloads.
+            if (hasRegistrationConflict(parser)) {
+                throw e;
+            }
+            throw new KryoException("Cannot decode the cached bytes as a Kryo payload (" + e.getMessage() + "): the entry may be corrupt or was not written by "
+                    + encoding + " (e.g. an incr/decr counter)", e);
         } catch (final NoClassDefFoundError | IncompatibleClassChangeError e) {
             // A foreign payload can name a missing class or make ReflectASM construct an abstract
             // class (e.g. the digits of a native counter). Other linkage failures such as missing
@@ -115,10 +144,19 @@ final class CacheKryo {
                 throw e;
             }
 
-            throw new KryoException(
-                    "Cannot decode the cached bytes as a Kryo payload (" + e.getMessage() + "): either the entry was not written by " + encoding
-                            + " (e.g. an incr/decr counter), or a class used while decoding" + " is missing or binary-incompatible with the code that uses it",
-                    e);
+            throw new KryoException("Cannot decode the cached bytes as a Kryo payload (" + e.getMessage() + "): either the entry was not written by " + encoding
+                    + " (e.g. an incr/decr counter), or a class used while decoding is missing or binary-incompatible with the code that uses it", e);
+        }
+    }
+
+    private static boolean hasRegistrationConflict(final KryoParser parser) {
+        try {
+            parser.decode(NULL_PAYLOAD);
+            return false;
+        } catch (final IllegalArgumentException ignored) {
+            return true;
+        } catch (final RuntimeException ignored) {
+            return false;
         }
     }
 
@@ -168,6 +206,15 @@ final class CacheKryo {
             final Timestamp value = new Timestamp(midpoint);
             value.setNanos(nanos);
             return value;
+        }
+
+        @Override
+        public Timestamp copy(final Kryo kryo, final Timestamp original) {
+            final long millis = original.getTime();
+            final int nanos = original.getNanos();
+            final Timestamp copy = new Timestamp(millis - (nanos / 1_000_000) + 500);
+            copy.setNanos(nanos);
+            return copy;
         }
     }
 

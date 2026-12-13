@@ -16,6 +16,7 @@ package com.landawn.abacus.cache;
 
 import java.net.InetSocketAddress;
 import java.util.ArrayList;
+import java.util.Arrays;
 import java.util.HashMap;
 import java.util.IdentityHashMap;
 import java.util.Iterator;
@@ -24,10 +25,13 @@ import java.util.Map;
 import java.util.function.Function;
 import java.util.zip.CRC32;
 
+import org.apache.commons.pool2.impl.GenericObjectPoolConfig;
+
 import com.landawn.abacus.logging.Logger;
 import com.landawn.abacus.logging.LoggerFactory;
 import com.landawn.abacus.util.N;
 
+import redis.clients.jedis.Connection;
 import redis.clients.jedis.HostAndPort;
 import redis.clients.jedis.JedisClientConfig;
 import redis.clients.jedis.RedisClient;
@@ -165,7 +169,7 @@ public class JRedis<T> extends AbstractJedisCacheClient<T> {
      *         construction: the failure surfaces on the first operation routed to that shard.
      * @see #JRedis(String, long)
      */
-    public JRedis(final String serverUrl) throws IllegalArgumentException, RuntimeException {
+    public JRedis(final String serverUrl) throws IllegalArgumentException, IllegalStateException, RuntimeException {
         this(serverUrl, DEFAULT_TIMEOUT);
     }
 
@@ -202,16 +206,38 @@ public class JRedis<T> extends AbstractJedisCacheClient<T> {
      * @throws IllegalArgumentException if {@code serverUrl} is {@code null}, empty, blank, or contains no valid server addresses,
      *         or if {@code timeout} is not positive or exceeds {@link Integer#MAX_VALUE}
      * @throws IllegalStateException if the optional Kryo dependency is not on the classpath or cannot be initialized (checked
-     *         after {@code serverUrl} is found non-blank and before any shard client is built)
+     *         after {@code timeout} and non-blank {@code serverUrl} validation, before server addresses are parsed or any shard client is built)
      * @throws RuntimeException if a shard's client pool cannot be constructed (the shard clients
      *         already built are closed first). Note that an unresolvable hostname does NOT fail
      *         construction: the failure surfaces on the first operation routed to that shard.
      * @see #JRedis(String)
      */
-    public JRedis(final String serverUrl, final long timeout) throws IllegalArgumentException, RuntimeException {
+    public JRedis(final String serverUrl, final long timeout) throws IllegalArgumentException, IllegalStateException, RuntimeException {
+        this(serverUrl, buildClientConfig(timeout), buildPoolConfig(timeout));
+    }
+
+    /**
+     * Creates a new {@code JRedis} instance with custom Jedis client and connection-pool configurations.
+     * Use this constructor when authentication (password/ACL), TLS/SSL, non-default database selection,
+     * client naming, or custom pool sizing is required.
+     *
+     * @param serverUrl the Redis server URL(s) as comma- or whitespace-separated {@code host:port} pairs;
+     *                  must not be {@code null}, empty, or blank
+     * @param clientConfig the Jedis client configuration (timeouts, credentials, TLS, database, etc.); must not be {@code null}
+     * @param poolConfig the commons-pool2 configuration applied to each shard's connection pool; must not be {@code null}
+     * @throws IllegalArgumentException if {@code serverUrl} is {@code null}, empty, blank, or invalid,
+     *         or if {@code clientConfig} or {@code poolConfig} is {@code null}
+     * @throws IllegalStateException if the optional Kryo dependency is not on the classpath or cannot be initialized
+     * @throws RuntimeException if a shard's client pool cannot be constructed (any already-built shard clients are closed first)
+     * @see #JRedis(String, long)
+     * @see #JRedis(String, List)
+     */
+    public JRedis(final String serverUrl, final JedisClientConfig clientConfig, final GenericObjectPoolConfig<Connection> poolConfig)
+            throws IllegalArgumentException, IllegalStateException, RuntimeException {
         super(serverUrl);
 
-        final JedisClientConfig clientConfig = buildClientConfig(timeout);
+        N.checkArgNotNull(clientConfig, cs.clientConfig);
+        N.checkArgNotNull(poolConfig, cs.poolConfig);
         final List<InetSocketAddress> addressList = resolveServerAddresses(serverUrl);
 
         final List<RedisClient> shardClients = new ArrayList<>(addressList.size());
@@ -219,18 +245,16 @@ public class JRedis<T> extends AbstractJedisCacheClient<T> {
         try {
             for (final InetSocketAddress addr : addressList) {
                 // Use getHostString() (returns the literal host or IP) instead of getHostName(), which
-                // performs a reverse DNS lookup. Reverse DNS can block startup, fail if no PTR record
-                // exists, or substitute a hostname that Jedis would then resolve again. Shard routing
-                // itself depends only on the cache-key bytes and the configured address order.
+                // performs a reverse DNS lookup.
                 shardClients.add(runCommand(() -> RedisClient.builder()
                         .hostAndPort(new HostAndPort(addr.getHostString(), addr.getPort()))
                         .clientConfig(clientConfig)
-                        .poolConfig(buildPoolConfig(timeout))
+                        .poolConfig(poolConfig)
                         .build()));
             }
         } catch (final RuntimeException | Error e) {
             // Closing a pool can clear the interrupt status (see AbstractJedisCacheClient.disconnect()),
-            // so note a status the caller set before the cleanup clears it.
+            // so capture it before cleanup (runCommand already restored any consumed interrupt).
             final boolean interrupted = Thread.currentThread().isInterrupted();
 
             // If a later shard's construction fails, close the already-built ones: each owns a
@@ -243,27 +267,47 @@ public class JRedis<T> extends AbstractJedisCacheClient<T> {
                 } catch (final RuntimeException | Error suppressed) {
                     // Attach any cleanup failure (including an Error) as suppressed so it neither masks
                     // the original construction failure nor aborts closing the remaining shards.
-                    // Throwable.addSuppressed rejects self-suppression. It is unusual but legal for
-                    // two collaborators to throw the same reusable exception/error instance; never
-                    // let that edge case replace the construction failure with IllegalArgumentException.
                     if (suppressed != e) {
                         e.addSuppressed(suppressed);
                     }
                 }
             }
 
-            // Re-assert the interrupt only after the cleanup, which could clear it again: the status
-            // the caller had set, or the one Jedis consumed while building the failing shard.
             if (interrupted) {
                 Thread.currentThread().interrupt();
-            } else if (e instanceof final RuntimeException re) {
-                restoreInterruptIfConsumed(re);
             }
 
             throw e;
         }
 
         clients = shardClients;
+    }
+
+    /**
+     * Creates a {@code JRedis} around caller-supplied, pre-built {@link RedisClient} shard instances.
+     * This instance takes ownership of {@code clients} and closes each shard on {@link #disconnect()};
+     * if this constructor throws, the caller retains ownership and must close them.
+     *
+     * @param serverUrl the server URL(s) to report via {@link #serverUrl()}; must not be {@code null}, empty, or blank
+     * @param clients the ordered list of pre-built shard clients; must not be {@code null}, empty, or contain {@code null} elements
+     * @throws IllegalArgumentException if {@code serverUrl} is blank or {@code clients} is {@code null}, empty, or contains {@code null}
+     * @throws IllegalStateException if the optional Kryo dependency is not on the classpath or cannot be initialized
+     */
+    public JRedis(final String serverUrl, final List<RedisClient> clients) throws IllegalArgumentException, IllegalStateException {
+        super(serverUrl);
+
+        N.checkArgNotEmpty(clients, cs.clients);
+        final List<RedisClient> copy = new ArrayList<>(clients.size());
+        int index = 0;
+        for (final RedisClient client : clients) {
+            if (client == null) {
+                throw new IllegalArgumentException("'clients' cannot contain a null element at index: " + index);
+            }
+            copy.add(client);
+            index++;
+        }
+
+        this.clients = List.copyOf(copy);
     }
 
     /**
@@ -293,7 +337,8 @@ public class JRedis<T> extends AbstractJedisCacheClient<T> {
         final CRC32 crc = new CRC32();
         crc.update(keyBytes);
 
-        return Math.floorMod(crc.getValue(), shardCount);
+        // CRC32.getValue() is unsigned 32-bit in [0, 2^32 - 1], so plain remainder is non-negative.
+        return (int) (crc.getValue() % shardCount);
     }
 
     /**
@@ -322,18 +367,49 @@ public class JRedis<T> extends AbstractJedisCacheClient<T> {
 
         // Size the result conservatively because a very large request can have few hits.
         final Map<String, T> result = HashMap.newHashMap(Math.min(keyCount, MGET_BATCH_SIZE));
-        if (clients.size() == 1 && usesBuiltInEncoding()) {
-            // Two independent cursors over our stable insertion-ordered snapshot avoid a
-            // second list of names and an extra copy of each batch's byte-array references.
-            final var entries = keyBytesByKey.entrySet().iterator();
-            final Iterator<String> names = keyBytesByKey.keySet().iterator();
-            for (int remaining = keyCount; remaining > 0;) {
-                final byte[][] encoded = new byte[Math.min(remaining, MGET_BATCH_SIZE)][];
-                for (int i = 0; i < encoded.length; i++) {
-                    encoded[i] = bulkKeyBytes(entries.next());
+        final int shardCount = clients.size();
+        if (usesBuiltInEncoding()) {
+            if (shardCount == 1) {
+                // Two independent cursors over our stable insertion-ordered snapshot avoid a
+                // second list of names and an extra copy of each batch's byte-array references.
+                final var entries = keyBytesByKey.entrySet().iterator();
+                final Iterator<String> names = keyBytesByKey.keySet().iterator();
+                final RedisClient soleClient = clients.getFirst();
+                for (int remaining = keyCount; remaining > 0;) {
+                    assertNotShutdown();
+                    final byte[][] encoded = new byte[Math.min(remaining, MGET_BATCH_SIZE)][];
+                    for (int i = 0; i < encoded.length; i++) {
+                        encoded[i] = bulkKeyBytes(entries.next());
+                    }
+                    readBatch(soleClient, encoded, names, result);
+                    remaining -= encoded.length;
                 }
-                readBatch(clients.getFirst(), encoded, names, result);
-                remaining -= encoded.length;
+                return result;
+            }
+
+            // Built-in multi-shard fast path: reuse one CRC32 across all keys and index batches
+            // directly by shard without IdentityHashMap hashing or non-deterministic flush order.
+            final MgetBatch[] shardBatches = new MgetBatch[shardCount];
+            final int expectedKeys = Math.ceilDiv(keyCount, shardCount);
+            final CRC32 crc = new CRC32();
+
+            for (final Map.Entry<String, byte[]> entry : keyBytesByKey.entrySet()) {
+                final byte[] bytes = bulkKeyBytes(entry);
+                crc.reset();
+                crc.update(bytes);
+                final int shard = (int) (crc.getValue() % shardCount);
+                MgetBatch batch = shardBatches[shard];
+                if (batch == null) {
+                    batch = new MgetBatch(clients.get(shard), expectedKeys);
+                    shardBatches[shard] = batch;
+                }
+                batch.add(this, entry.getKey(), bytes, result);
+            }
+
+            for (final MgetBatch batch : shardBatches) {
+                if (batch != null) {
+                    batch.flush(this, result);
+                }
             }
             return result;
         }
@@ -341,19 +417,18 @@ public class JRedis<T> extends AbstractJedisCacheClient<T> {
         // All keys have already been validated. Route each UTF-8 buffer once and release full
         // batches immediately, keeping at most one partial batch per shard. A routing override
         // can return a different client from any of the configured pools, so group by identity.
-        final Map<UnifiedJedis, MgetBatch> batches = new IdentityHashMap<>(Math.min(clients.size(), keyCount));
+        final Map<UnifiedJedis, MgetBatch> batches = new IdentityHashMap<>(Math.min(shardCount, keyCount));
         // A custom router may return thousands of clients even with one configured shard.
         // In that case size each new batch for one key and grow it only as needed.
-        final int expectedKeys = usesBuiltInEncoding() ? Math.ceilDiv(keyCount, clients.size()) : 1;
-        final Function<UnifiedJedis, MgetBatch> newBatch = client -> new MgetBatch(client, expectedKeys);
+        final Function<UnifiedJedis, MgetBatch> newBatch = client -> new MgetBatch(client, 1);
 
         for (final Map.Entry<String, byte[]> entry : keyBytesByKey.entrySet()) {
             final byte[] bytes = bulkKeyBytes(entry);
-            batches.computeIfAbsent(route(bytes), newBatch).add(entry.getKey(), bytes, result);
+            batches.computeIfAbsent(route(bytes), newBatch).add(this, entry.getKey(), bytes, result);
         }
 
         for (final MgetBatch batch : batches.values()) {
-            batch.flush(result);
+            batch.flush(this, result);
         }
         return result;
     }
@@ -362,34 +437,54 @@ public class JRedis<T> extends AbstractJedisCacheClient<T> {
     static final int MGET_BATCH_SIZE = 1000;
 
     /** Names match replies by position, including nil replies for missing keys. */
-    private final class MgetBatch {
+    private static final class MgetBatch {
         private final UnifiedJedis client;
-        private final List<String> keys;
-        private final List<byte[]> encoded;
+        private String[] keys;
+        private byte[][] encoded;
+        private int count;
 
         MgetBatch(final UnifiedJedis client, final int expectedKeys) {
             this.client = client;
-            final int capacity = Math.min(expectedKeys, MGET_BATCH_SIZE);
-            keys = new ArrayList<>(capacity);
-            encoded = new ArrayList<>(capacity);
+            final int capacity = Math.max(1, Math.min(expectedKeys, MGET_BATCH_SIZE));
+            keys = new String[capacity];
+            encoded = new byte[capacity][];
         }
 
-        void add(final String key, final byte[] bytes, final Map<String, T> result) {
-            keys.add(key);
-            encoded.add(bytes);
-            if (keys.size() == MGET_BATCH_SIZE) {
-                flush(result);
+        <T> void add(final JRedis<T> owner, final String key, final byte[] bytes, final Map<String, T> result) {
+            if (encoded == null) {
+                encoded = new byte[keys.length][];
+            } else if (count == keys.length) {
+                final int newCapacity = Math.min(MGET_BATCH_SIZE, Math.max(count + 1, count + (count >> 1)));
+                keys = Arrays.copyOf(keys, newCapacity);
+                encoded = Arrays.copyOf(encoded, newCapacity);
+            }
+            keys[count] = key;
+            encoded[count] = bytes;
+            count++;
+            if (count == MGET_BATCH_SIZE) {
+                flush(owner, result);
             }
         }
 
-        void flush(final Map<String, T> result) {
-            if (keys.isEmpty()) {
+        <T> void flush(final JRedis<T> owner, final Map<String, T> result) {
+            if (count == 0) {
                 return;
             }
 
-            readBatch(client, encoded.toArray(byte[][]::new), keys.iterator(), result);
-            keys.clear();
-            encoded.clear();
+            final int batchSize = count;
+            final byte[][] payload;
+            if (batchSize == encoded.length) {
+                // Hand off the exact-size array directly without copying, and drop our reference
+                // so a subsequent batch never mutates an array previously passed to client.mget().
+                payload = encoded;
+                encoded = null;
+            } else {
+                payload = Arrays.copyOf(encoded, batchSize);
+                Arrays.fill(encoded, 0, batchSize, null);
+            }
+            owner.readBatch(client, payload, keys, batchSize, result);
+            Arrays.fill(keys, 0, batchSize, null);
+            count = 0;
         }
     }
 
@@ -405,6 +500,20 @@ public class JRedis<T> extends AbstractJedisCacheClient<T> {
             final T decoded = decode(bytes);
             if (decoded != null) {
                 result.put(key, decoded);
+            }
+        }
+    }
+
+    private void readBatch(final UnifiedJedis client, final byte[][] encoded, final String[] names, final int count, final Map<String, T> result) {
+        final List<byte[]> values = dispatch(() -> client.mget(encoded));
+        if (values == null || values.size() != count) {
+            throw new JedisException("Expected " + count + " MGET results, received " + (values == null ? "null" : values.size()));
+        }
+
+        for (int i = 0; i < count; i++) {
+            final T decoded = decode(values.get(i));
+            if (decoded != null) {
+                result.put(names[i], decoded);
             }
         }
     }

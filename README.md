@@ -156,9 +156,6 @@ Backend differences remain visible even though the read/write API is shared:
 | `CaffeineCache` | Wraps a configured Caffeine cache | Both arguments ignored; configure Caffeine | `keySet()` unsupported; estimated `size()` | `CacheStats`, `caffeineStats()` |
 | `Ehcache` | Wraps a configured Ehcache 3 cache | Both arguments ignored; configure Ehcache | `keySet()` and `size()` unsupported | Use Ehcache's statistics facilities |
 | `DistributedCache` | Wraps a Memcached, Redis, or custom client | TTL only; idle argument ignored | `keySet()` and `size()` unsupported | No common statistics method |
-| `ChronicleMap` | Deprecated `LocalCache` compatibility subclass | Same as `LocalCache` | Same as `LocalCache` | `CacheStats` |
-
-`com.landawn.abacus.cache.ChronicleMap` is not an OpenHFT Chronicle Map integration and supplies no native-memory or persistent-map behavior. Use `LocalCache` directly for that compatibility behavior.
 
 ## Common Cache API
 
@@ -312,7 +309,7 @@ try {
 }
 ```
 
-Enable `recordStats()` to collect delegate hit/miss/eviction metrics. `size()` is an estimate capped at `Integer.MAX_VALUE`; `keySet()` is unsupported. `close()` marks the wrapper closed and invalidates **all entries in the delegate**, including directly written entries. The wrapper reads with `getIfPresent`; it does not invoke a Caffeine loading-cache loader on a miss.
+Enable `recordStats()` to collect delegate hit/miss/eviction metrics. `size()` is an estimate capped at `Integer.MAX_VALUE`; `keySet()` is unsupported (because Caffeine's `weakKeys()` uses reference identity). By default, `close()` detaches the wrapper and leaves entries in the delegate intact (matching `Ehcache`); pass `invalidateOnClose = true` to `new CaffeineCache<>(delegate, true)` to invalidate all entries in the delegate on close. The adapter also exposes `putIfAbsent`, `remove(key, value)`, `replace`, `getAll`, `putAll`, and `removeAll`. Reads use `getIfPresent` and do not invoke a Caffeine loading-cache loader on a miss.
 
 ### Ehcache
 
@@ -528,7 +525,7 @@ Use stable, unique key strings, preferably with an explicit type/version namespa
 
 `get`, `getOrNull`, and `containsKey` use this behavior. A miss cannot distinguish absence, expiration, decoding failure, an unavailable backend, or an open circuit. Use source-of-truth fallback and backend/log monitoring accordingly. Opening is logged at warning level; individual read failures at debug level.
 
-The breaker does **not** protect `put`, `remove`, or `clear`; those still reach the client and may throw. It does not queue writes or coordinate a single retry probe. A threshold of `0` opens after the first failure; a retry delay of `0` disables the waiting interval. Neither means all reads are permanently disabled.
+The breaker does **not** protect `put`, `remove`, or `clear`; those still reach the client and may throw. It does not queue writes. Once `retryDelay` elapses while open, it coordinates a single half-open probe read while concurrent readers continue to fail fast until that probe completes. A threshold of `0` opens after the first failure; a retry delay of `0` disables the waiting interval. Neither means all reads are permanently disabled.
 
 ## Distributed client reference
 
@@ -578,11 +575,11 @@ Counters use native Redis integer commands. A missing counter starts from zero, 
 
 ### Redis Cluster: JRedisCluster
 
-`JRedisCluster<T>` requires servers in Redis Cluster mode. Supply one or more seed nodes. Jedis handles slot routing and redirections. TTL, serialization, timeout validation, and counter behavior match `JRedis`. Cluster bulk reads issue one `GET` per distinct key so the keys can span slots. A non-string value can therefore produce a Redis `WRONGTYPE` error.
+`JRedisCluster<T>` requires servers in Redis Cluster mode. Supply one or more seed nodes. Jedis handles slot routing and redirections. TTL, serialization, timeout validation, and counter behavior match `JRedis`. Cluster bulk reads group keys by Redis Cluster hash slot: slots with multiple keys (for example, hash-tagged keys) are batched into `MGET` commands of up to 1,000 keys (encoding UTF-8 lazily per batch), while single-key slots use `GET` (where a non-string value can produce a Redis `WRONGTYPE` error).
 
-Both Redis clients require an `OK` reply from `FLUSHALL`. A cluster with no known primaries fails the call. A failed flush can still have cleared some servers.
+Both Redis clients also expose `containsKey`, `add` (`SET ... NX`), and `replace` (`SET ... XX`). Note that under `JRedisCluster`, Jedis's automatic retries can make a non-idempotent `add` return `false` if Redis committed the first attempt before its reply was lost. Both clients require an `OK` reply from `FLUSHALL`. A cluster with no known primaries fails the call. A failed flush can still have cleared some servers.
 
-The bundled Redis constructors accept address lists and a timeout, not a full application-specific Jedis configuration for credentials, TLS, or database selection. For features beyond these constructors, implement `DistributedCacheClient` around a suitably configured client and wrap it with `CacheFactory.createDistributedCache`.
+In addition to the `(serverUrl[, timeout])` constructors, both `JRedis` and `JRedisCluster` provide constructors accepting custom `JedisClientConfig` and `GenericObjectPoolConfig<Connection>` (for credentials, TLS, database selection, or pool tuning), as well as constructors wrapping pre-built Jedis clients.
 
 ## Configuration strings
 
@@ -723,7 +720,7 @@ try (MemcachedLock<String, String> lock = new MemcachedLock<>("localhost:11211")
 | `client()` | Exposes the underlying `SpyMemcached`. |
 | `close()` | Disconnects the client; does not explicitly release every outstanding lease. |
 
-Lock keys use the target's string representation and raw Memcached validation, not `DistributedCache` Base64 encoding. Add your own namespace. `lock`, `unlock`, and `tryUnlockQuietly` are deprecated aliases; prefer the methods above.
+Lock keys use the target's string representation and raw Memcached validation, not `DistributedCache` Base64 encoding. Pass a `keyPrefix` to `new MemcachedLock<>(serverUrl, keyPrefix[, timeout])` or override `toKey` to isolate leases in their own namespace. Use `close(long timeout)` to wait for in-flight releases to drain on shutdown.
 
 **Lease limitations matter for correctness:** release deletes without checking ownership. If a holder pauses beyond expiry and another acquires the key, the first holder can delete the newer lease. Eviction, restart, or a global flush can also allow overlapping holders. Metadata is diagnostic, not an ownership token checked during release. There is no ownership-safe renewal API. Use coordination with fencing and atomic conditional release when overlapping execution would violate correctness. An acquisition exception can leave the acquisition state indeterminate; it differs from a definite `false` result.
 
@@ -735,8 +732,8 @@ Create and share cache instances at an appropriate application scope. Built-in i
 | --- | --- |
 | `LocalCache` | Closes its pool, including a caller-supplied pool. |
 | Either off-heap cache | Stops maintenance, removes tracked entries, frees native memory, and closes its store. |
-| `CaffeineCache` | Marks the wrapper closed and invalidates the delegate's contents. |
-| `Ehcache` | Marks only the wrapper closed; the application owns manager shutdown. |
+| `CaffeineCache` | By default detaches the wrapper without invalidating entries; with `invalidateOnClose = true`, invalidates the delegate's contents. |
+| `Ehcache` | By default detaches only the wrapper; with `Ehcache(UserManagedCache, true)`, also closes the standalone `UserManagedCache`. |
 | `DistributedCache` | Marks the wrapper closed and disconnects its client; does not flush server data. |
 | Direct distributed client | Use `disconnect()`; the interface is not `AutoCloseable`. |
 | `MemcachedLock` | Disconnects its owned client. |

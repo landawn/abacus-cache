@@ -1094,4 +1094,31 @@ class AbstractCacheTest {
             return closed;
         }
     }
+
+    @Test
+    void conditionalPropertyUpdatesWithNullExpectedNeverInvokeStoredEquals() {
+        final LocalCache<String, String> cache = newCache();
+        try {
+            final Properties<String, Object> properties = cache.getProperties();
+            final Object hostile = new Object() {
+                @Override
+                public boolean equals(final Object obj) {
+                    if (obj == null) {
+                        throw new AssertionError("equals(null) must not be called when expected is null");
+                    }
+                    return this == obj;
+                }
+            };
+            properties.put("k", hostile);
+            assertFalse(properties.remove("k", null));
+            assertFalse(properties.replace("k", null, "replacement"));
+            assertSame(hostile, properties.get("k"));
+
+            // Empty putAll is a safe no-op.
+            properties.putAll(Map.of());
+            assertSame(hostile, properties.get("k"));
+        } finally {
+            cache.close();
+        }
+    }
 }

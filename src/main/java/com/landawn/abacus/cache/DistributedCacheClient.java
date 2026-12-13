@@ -154,7 +154,9 @@ public interface DistributedCacheClient<T> {
      * @param key the cache key, must not be {@code null}
      * @param value the value to cache; may be {@code null} if supported by the implementation. Support for
      *              {@code null} values is implementation-defined: the bundled Redis clients store it as an
-     *              empty payload, whereas a Memcached client using spymemcached's stock
+     *              empty payload, {@link SpyMemcached} with {@link KryoTranscoder} stores a Kryo null marker
+     *              (returning {@code null} from {@code get} and retaining the key mapped to {@code null} in
+     *              {@code getBulk}), and a Memcached client using spymemcached's stock
      *              {@code SerializingTranscoder} rejects it with {@code IllegalArgumentException}
      * @param liveTime the time-to-live in milliseconds ({@code 0} or negative for no expiration)
      * @return {@code true} if the operation was successful, {@code false} otherwise
@@ -274,7 +276,7 @@ public interface DistributedCacheClient<T> {
      *         result exceeds the backend's supported counter range
      * @throws ArithmeticException if Memcached returned a result above {@link Long#MAX_VALUE}
      */
-    long incr(String key) throws IllegalStateException, IllegalArgumentException, RuntimeException;
+    long incr(String key) throws IllegalStateException, IllegalArgumentException, ArithmeticException, RuntimeException;
 
     /**
      * Increments a native counter by a non-negative amount. With zero, Redis reads the
@@ -293,7 +295,7 @@ public interface DistributedCacheClient<T> {
      *         result exceeds the backend's supported counter range
      * @throws ArithmeticException if Memcached returned a result above {@link Long#MAX_VALUE}
      */
-    long incr(String key, long delta) throws IllegalStateException, IllegalArgumentException, RuntimeException;
+    long incr(String key, long delta) throws IllegalStateException, IllegalArgumentException, ArithmeticException, RuntimeException;
 
     /**
      * Decrements a native counter by one. Memcached clamps existing counters at zero,
@@ -312,7 +314,7 @@ public interface DistributedCacheClient<T> {
      *         result exceeds the backend's supported counter range
      * @throws ArithmeticException if Memcached returned a result above {@link Long#MAX_VALUE}
      */
-    long decr(String key) throws IllegalStateException, IllegalArgumentException, RuntimeException;
+    long decr(String key) throws IllegalStateException, IllegalArgumentException, ArithmeticException, RuntimeException;
 
     /**
      * Decrements a native counter by a non-negative amount. Memcached clamps the result at
@@ -331,7 +333,7 @@ public interface DistributedCacheClient<T> {
      *         result exceeds the backend's supported counter range
      * @throws ArithmeticException if Memcached returned a result above {@link Long#MAX_VALUE}
      */
-    long decr(String key, long delta) throws IllegalStateException, IllegalArgumentException, RuntimeException;
+    long decr(String key, long delta) throws IllegalStateException, IllegalArgumentException, ArithmeticException, RuntimeException;
 
     /**
      * Flushes the backend scope defined by the client. <b>This can delete data belonging to

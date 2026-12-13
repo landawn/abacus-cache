@@ -107,7 +107,7 @@ class AbstractJedisCacheClientTest {
     @Test
     void emptyResolvedAddressListIsRejected() {
         try (MockedStatic<AddrUtil> addresses = Mockito.mockStatic(AddrUtil.class)) {
-            addresses.when(() -> AddrUtil.getAddressList("127.0.0.1:6379")).thenReturn(List.of());
+            addresses.when(() -> AddrUtil.getServerList("127.0.0.1:6379")).thenReturn(List.of());
             assertTrue(assertThrows(IllegalArgumentException.class, () -> AbstractJedisCacheClient.resolveServerAddresses("127.0.0.1:6379")).getMessage()
                     .contains("No valid server addresses"));
         }
@@ -117,6 +117,34 @@ class AbstractJedisCacheClientTest {
     void resolveServerAddressesRejectsPortZero() {
         final IllegalArgumentException ex = assertThrows(IllegalArgumentException.class, () -> AbstractJedisCacheClient.resolveServerAddresses("127.0.0.1:0"));
         assertTrue(ex.getMessage().contains("Invalid port"), ex.getMessage());
+    }
+
+    @Test
+    void resolveServerAddressesParsesIpv6AndUnresolvableHostsSyntactically() {
+        final List<java.net.InetSocketAddress> addrs = AbstractJedisCacheClient
+                .resolveServerAddresses("[::1]:6379, [fe80::1%eth0]:6381, nonexistent.invalid:6380, 127.0.0.1:65535");
+        assertEquals(4, addrs.size());
+        assertEquals("::1", addrs.get(0).getHostString());
+        assertEquals(6379, addrs.get(0).getPort());
+        assertTrue(addrs.get(0).isUnresolved());
+        assertEquals("fe80::1%eth0", addrs.get(1).getHostString());
+        assertEquals(6381, addrs.get(1).getPort());
+        assertEquals("nonexistent.invalid", addrs.get(2).getHostString());
+        assertEquals(6380, addrs.get(2).getPort());
+        assertTrue(addrs.get(2).isUnresolved());
+        assertEquals(65535, addrs.get(3).getPort());
+
+        for (final String bad : List.of("127.0.0.1:0", "127.0.0.1:06379", "127.0.0.1:006379", "127.0.0.1:65536", "127.0.0.1:+6379", "127.0.0.1:-1",
+                "127.0.0.1:", ":6379", "[::1]", "[::1]:", "::1", "2001:db8::6379", "redis://localhost:6379", "a:b:6379", "[localhost]:6379", "[127.0.0.1]:6379",
+                "[fe80::1%]:6379", "[::1%a/b]:6379")) {
+            assertThrows(IllegalArgumentException.class, () -> AbstractJedisCacheClient.resolveServerAddresses(bad), bad);
+        }
+    }
+
+    @Test
+    void buildPoolConfigRejectsNonPositiveTimeout() {
+        assertThrows(IllegalArgumentException.class, () -> AbstractJedisCacheClient.buildPoolConfig(0L));
+        assertThrows(IllegalArgumentException.class, () -> AbstractJedisCacheClient.buildPoolConfig(-5L));
     }
 
     @Test
@@ -934,5 +962,201 @@ class AbstractJedisCacheClientTest {
 
     private static byte[] utf8(String s) {
         return s.getBytes(StandardCharsets.UTF_8);
+    }
+
+    @Test
+    void containsKeyAddAndReplaceDelegateWithExpectedRedisSemantics() {
+        when(mockJedis.exists(utf8("k1"))).thenReturn(true);
+        when(mockJedis.exists(utf8("k2"))).thenReturn(false);
+        assertTrue(cache.containsKey("k1"));
+        assertFalse(cache.containsKey("k2"));
+        assertThrows(IllegalArgumentException.class, () -> cache.containsKey(null));
+
+        when(mockJedis.set(eq(utf8("add-ttl")), any(byte[].class), eq(SetParams.setParams().nx().px(5_000L)))).thenReturn("OK");
+        when(mockJedis.set(eq(utf8("add-exists")), any(byte[].class), eq(SetParams.setParams().nx()))).thenReturn(null);
+        assertTrue(cache.add("add-ttl", "v1", 5_000L));
+        assertFalse(cache.add("add-exists", "v1", 0L));
+
+        when(mockJedis.set(eq(utf8("rep-ttl")), any(byte[].class), eq(SetParams.setParams().xx().px(3_000L)))).thenReturn("OK");
+        when(mockJedis.set(eq(utf8("rep-miss")), any(byte[].class), eq(SetParams.setParams().xx()))).thenReturn(null);
+        assertTrue(cache.replace("rep-ttl", "v2", 3_000L));
+        assertFalse(cache.replace("rep-miss", "v2", -1L));
+
+        cache.disconnect();
+        assertThrows(IllegalStateException.class, () -> cache.containsKey("k1"));
+        assertThrows(IllegalStateException.class, () -> cache.add("k1", "v", 1_000L));
+        assertThrows(IllegalStateException.class, () -> cache.replace("k1", "v", 1_000L));
+    }
+
+    @Test
+    void getBulkCollectionRejectsDisconnectTriggeredDuringIteration() {
+        final Collection<String> disconnectingEmpty = new java.util.AbstractCollection<>() {
+            @Override
+            public java.util.Iterator<String> iterator() {
+                cache.disconnect();
+                return java.util.Collections.emptyIterator();
+            }
+
+            @Override
+            public int size() {
+                return 0;
+            }
+        };
+        assertThrows(IllegalStateException.class, () -> cache.getBulk(disconnectingEmpty));
+
+        final AbstractJedisCacheClient<Object> second = new AbstractJedisCacheClient<>("unit.test:6379") {
+            @Override
+            protected UnifiedJedis clientFor(final byte[] keyBytes) {
+                return mockJedis;
+            }
+
+            @Override
+            protected void closeClients() {
+                mockJedis.close();
+            }
+
+            @Override
+            public void flushAll() {
+                assertNotShutdown();
+            }
+        };
+        final Collection<String> disconnectingMidIteration = new java.util.AbstractCollection<>() {
+            @Override
+            public java.util.Iterator<String> iterator() {
+                return new java.util.Iterator<>() {
+                    private int index;
+
+                    @Override
+                    public boolean hasNext() {
+                        return index < 2;
+                    }
+
+                    @Override
+                    public String next() {
+                        if (index++ == 0) {
+                            second.disconnect();
+                            return "first";
+                        }
+                        return "second";
+                    }
+                };
+            }
+
+            @Override
+            public int size() {
+                return 2;
+            }
+        };
+        assertThrows(IllegalStateException.class, () -> second.getBulk(disconnectingMidIteration));
+    }
+
+    @Test
+    void nullReturningSubclassHooksFailFastWithIllegalStateException() {
+        final AbstractJedisCacheClient<String> nullClient = new AbstractJedisCacheClient<>("unit.test:6379") {
+            @Override
+            protected UnifiedJedis clientFor(final byte[] keyBytes) {
+                return null;
+            }
+
+            @Override
+            protected void closeClients() {
+            }
+
+            @Override
+            public void flushAll() {
+            }
+        };
+        final AbstractJedisCacheClient<String> nullKeyBytes = new AbstractJedisCacheClient<>("unit.test:6379") {
+            @Override
+            protected UnifiedJedis clientFor(final byte[] keyBytes) {
+                return mockJedis;
+            }
+
+            @Override
+            protected byte[] getKeyBytes(final String key) {
+                return null;
+            }
+
+            @Override
+            protected void closeClients() {
+            }
+
+            @Override
+            public void flushAll() {
+            }
+        };
+        final AbstractJedisCacheClient<String> nullEncode = new AbstractJedisCacheClient<>("unit.test:6379") {
+            @Override
+            protected UnifiedJedis clientFor(final byte[] keyBytes) {
+                return mockJedis;
+            }
+
+            @Override
+            protected byte[] encode(final Object value) {
+                return null;
+            }
+
+            @Override
+            protected void closeClients() {
+            }
+
+            @Override
+            public void flushAll() {
+            }
+        };
+
+        try {
+            assertThrows(IllegalStateException.class, () -> nullClient.get("k"));
+            assertThrows(IllegalStateException.class, () -> nullKeyBytes.get("k"));
+            assertThrows(IllegalStateException.class, () -> nullKeyBytes.getBulk("k"));
+            assertThrows(IllegalStateException.class, () -> nullEncode.put("k", "v", 0L));
+        } finally {
+            nullClient.disconnect();
+            nullKeyBytes.disconnect();
+            nullEncode.disconnect();
+        }
+    }
+
+    @Test
+    void lockFreeActiveCommandsClosesClientsExactlyOnceAfterInFlightCommandFinishes() throws Exception {
+        final java.util.concurrent.CountDownLatch entered = new java.util.concurrent.CountDownLatch(1);
+        final java.util.concurrent.CountDownLatch release = new java.util.concurrent.CountDownLatch(1);
+        final java.util.concurrent.atomic.AtomicInteger closeCount = new java.util.concurrent.atomic.AtomicInteger();
+        final UnifiedJedis blockingJedis = mock(UnifiedJedis.class);
+        when(blockingJedis.get(utf8("slow"))).thenAnswer(inv -> {
+            entered.countDown();
+            release.await(5, java.util.concurrent.TimeUnit.SECONDS);
+            return null;
+        });
+
+        final AbstractJedisCacheClient<Object> client = new AbstractJedisCacheClient<>("unit.test:6379") {
+            @Override
+            protected UnifiedJedis clientFor(final byte[] keyBytes) {
+                return blockingJedis;
+            }
+
+            @Override
+            protected void closeClients() {
+                closeCount.incrementAndGet();
+            }
+
+            @Override
+            public void flushAll() {
+            }
+        };
+
+        final Thread worker = new Thread(() -> client.get("slow"));
+        worker.start();
+        assertTrue(entered.await(5, java.util.concurrent.TimeUnit.SECONDS));
+
+        client.disconnect();
+        client.disconnect();
+        assertEquals(0, closeCount.get(), "closeClients must wait for the in-flight command to finish");
+        assertThrows(IllegalStateException.class, () -> client.get("after-disconnect"));
+
+        release.countDown();
+        worker.join(5_000);
+        assertFalse(worker.isAlive());
+        assertEquals(1, closeCount.get(), "last exiting command must close clients exactly once");
     }
 }

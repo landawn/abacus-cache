@@ -143,12 +143,18 @@ public abstract class AbstractDistributedCacheClient<T> implements DistributedCa
     protected static void checkUtf8Key(final String key) throws IllegalArgumentException {
         N.checkArgNotNull(key, cs.key);
 
+        checkUtf8Surrogates(key, -1);
+    }
+
+    private static void checkUtf8Surrogates(final String key, final int elementIndex) {
         for (int i = 0, len = key.length(); i < len; i++) {
             final char ch = key.charAt(i);
 
             if (Character.isSurrogate(ch)) {
                 if (Character.isHighSurrogate(ch) && i + 1 < len && Character.isLowSurrogate(key.charAt(i + 1))) {
                     i++;
+                } else if (elementIndex >= 0) {
+                    throw new IllegalArgumentException("'keys' element at index " + elementIndex + " contains an unpaired UTF-16 surrogate at index: " + i);
                 } else {
                     throw new IllegalArgumentException("key contains an unpaired UTF-16 surrogate at index: " + i);
                 }
@@ -197,7 +203,7 @@ public abstract class AbstractDistributedCacheClient<T> implements DistributedCa
         if (key == null) {
             throw new IllegalArgumentException("'keys' cannot contain a null element at index: " + index);
         }
-        checkUtf8Key(key);
+        checkUtf8Surrogates(key, index);
     }
 
     /**
@@ -206,13 +212,35 @@ public abstract class AbstractDistributedCacheClient<T> implements DistributedCa
      * recursion for deeply nested errors. Keeping the hook here leaves Jedis an optional dependency.
      */
     static boolean containsFailure(final Throwable failure, final Predicate<Throwable> matches, final BiConsumer<Throwable, Deque<Throwable>> collectRelated) {
+        if (failure == null) {
+            return false;
+        }
+        if (matches.test(failure)) {
+            return true;
+        }
+
+        final Throwable firstCause = failure.getCause();
+        final Throwable[] firstSuppressed = failure.getSuppressed();
+        if (firstCause == null && firstSuppressed.length == 0 && collectRelated == null) {
+            return false;
+        }
+
         final Map<Throwable, Boolean> visited = new IdentityHashMap<>(4);
         final Deque<Throwable> pending = new ArrayDeque<>(4);
-        pending.push(failure);
+        visited.put(failure, Boolean.TRUE);
+        if (firstCause != null) {
+            pending.push(firstCause);
+        }
+        for (final Throwable suppressed : firstSuppressed) {
+            pending.push(suppressed);
+        }
+        if (collectRelated != null) {
+            collectRelated.accept(failure, pending);
+        }
 
         while (!pending.isEmpty()) {
             final Throwable current = pending.pop();
-            if (visited.put(current, Boolean.TRUE) != null) {
+            if (current == null || visited.put(current, Boolean.TRUE) != null) {
                 continue;
             }
 

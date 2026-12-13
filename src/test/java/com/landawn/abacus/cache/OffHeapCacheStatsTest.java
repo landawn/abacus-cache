@@ -274,4 +274,29 @@ class OffHeapCacheStatsTest {
         assertEquals(0.5D, stats.missRate());
     }
 
+    @Test
+    void memoryUtilizationIsZeroSafeAndAccurate() {
+        final MinMaxAvg z = new MinMaxAvg(0, 0, 0);
+        final OffHeapCacheStats zeroAllocated = new OffHeapCacheStats(0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, z, z, 0, Map.of());
+        assertEquals(0.0D, zeroAllocated.memoryUtilization());
+
+        final OffHeapCacheStats halfUsed = new OffHeapCacheStats(16, 8, 0, 8, 0, 0, 0, 0, 0, 0, 0, 1024, 512, 400, 0, z, z, 1024, Map.of());
+        assertEquals(0.5D, halfUsed.memoryUtilization());
+    }
+
+    @Test
+    void emptyNestedOccupiedSlotsMapIsUnmodifiableAndTrustedWrapperDelegatesDirectLookups() {
+        final MinMaxAvg z = new MinMaxAvg(0, 0, 0);
+        final OffHeapCacheStats stats = new OffHeapCacheStats(1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 64, 0, 0, 0, z, z, 64, Map.of(64, new HashMap<>()));
+        assertTrue(stats.occupiedSlots().get(64).isEmpty());
+        assertThrows(UnsupportedOperationException.class, () -> stats.occupiedSlots().get(64).put(0, 1));
+
+        assertThrows(NullPointerException.class, () -> OffHeapCacheStats.wrapTrustedOccupiedSlots(null));
+        final Map<Integer, Map<Integer, Integer>> marked = OffHeapCacheStats.wrapTrustedOccupiedSlots(Map.of(64, Map.of(0, 2)));
+        assertEquals(1, marked.size());
+        assertTrue(!marked.isEmpty());
+        assertTrue(marked.containsKey(64));
+        assertEquals(Map.of(0, 2), marked.get(64));
+    }
+
 }

@@ -14,10 +14,13 @@
 
 package com.landawn.abacus.cache;
 
+import java.lang.invoke.MethodHandles;
+import java.lang.invoke.VarHandle;
 import java.util.Map;
 import java.util.Set;
 
 import org.ehcache.Cache;
+import org.ehcache.UserManagedCache;
 import org.ehcache.spi.loaderwriter.BulkCacheLoadingException;
 import org.ehcache.spi.loaderwriter.BulkCacheWritingException;
 import org.ehcache.spi.loaderwriter.CacheLoadingException;
@@ -29,14 +32,17 @@ import com.landawn.abacus.util.N;
 
 /**
  * Adapts an Ehcache 3.x instance to the Abacus {@link com.landawn.abacus.cache.Cache Cache}
- * interface. A configured loader can supply missing values on reads. Closing the wrapper
- * releases its reference to the cache and leaves the entries and manager intact.
+ * interface. A configured loader can supply missing values on reads. By default, closing the
+ * wrapper releases its reference to the cache and leaves the entries and manager intact; use
+ * {@link #Ehcache(UserManagedCache, boolean)} with {@code closeOnClose = true} to also close a
+ * standalone {@link UserManagedCache} when this wrapper closes.
  *
  * <p>Configure an {@link org.ehcache.expiry.ExpiryPolicy} on the Ehcache builder to control
  * each entry's lifetime. The wrapper ignores the {@code liveTime} and {@code maxIdleTime}
  * arguments to {@link #put(Object, Object, long, long)}.
  *
- * <p>The adapter also exposes {@link #putIfAbsent(Object, Object)}, {@link #getAll(Set)},
+ * <p>The adapter also exposes {@link #putIfAbsent(Object, Object)}, {@link #remove(Object, Object)},
+ * {@link #replace(Object, Object)}, {@link #replace(Object, Object, Object)}, {@link #getAll(Set)},
  * {@link #putAll(Map)} and {@link #removeAll(Set)}. To obtain statistics, use the
  * {@code StatisticsService} registered on the owning {@code CacheManager}.
  *
@@ -73,11 +79,24 @@ import com.landawn.abacus.util.N;
  */
 public class Ehcache<K, V> extends AbstractCache<K, V> {
 
+    private static final VarHandle CACHE_IMPL;
+
+    static {
+        try {
+            CACHE_IMPL = MethodHandles.lookup().findVarHandle(Ehcache.class, "cacheImpl", Cache.class);
+        } catch (final ReflectiveOperationException e) {
+            throw new ExceptionInInitializerError(e);
+        }
+    }
+
     /**
      * The underlying Ehcache 3.x instance that this wrapper delegates supported operations to,
      * or {@code null} once {@link #close()} has retired this wrapper (releasing the delegate graph).
      */
     private volatile Cache<K, V> cacheImpl;
+
+    /** Whether {@link #close()} also closes a wrapped {@link UserManagedCache}. */
+    private final boolean closeOnClose;
 
     /**
      * Creates a new Ehcache wrapper instance.
@@ -104,7 +123,41 @@ public class Ehcache<K, V> extends AbstractCache<K, V> {
      * @throws IllegalArgumentException if {@code cache} is {@code null}
      */
     public Ehcache(final Cache<K, V> cache) throws IllegalArgumentException {
+        super(0L, 0L);
+
         cacheImpl = N.checkArgNotNull(cache, cs.cache);
+        closeOnClose = false;
+    }
+
+    /**
+     * Creates a new Ehcache wrapper over a standalone {@link UserManagedCache} with optional
+     * lifecycle ownership transfer.
+     *
+     * <p>When {@code closeOnClose} is {@code true}, calling {@link #close()} detaches this wrapper
+     * and invokes {@link UserManagedCache#close()} on the wrapped cache once, releasing its
+     * underlying storage tiers and threads. When {@code false}, {@link #close()} only detaches
+     * this wrapper, leaving the {@code UserManagedCache} open.
+     *
+     * <p><b>Usage Examples:</b>
+     * <pre>{@code
+     * UserManagedCache<String, User> managed = UserManagedCacheBuilder
+     *     .newUserManagedCacheBuilder(String.class, User.class)
+     *     .build(true);
+     * Ehcache<String, User> cache = new Ehcache<>(managed, true);
+     * cache.put("user:1", user);
+     * cache.close();   // detaches wrapper and closes the standalone UserManagedCache
+     * }</pre>
+     *
+     * @param cache the standalone {@link UserManagedCache} to wrap (must not be {@code null})
+     * @param closeOnClose {@code true} to close {@code cache} when {@link #close()} is called;
+     *                     {@code false} to detach without closing it
+     * @throws IllegalArgumentException if {@code cache} is {@code null}
+     */
+    public Ehcache(final UserManagedCache<K, V> cache, final boolean closeOnClose) throws IllegalArgumentException {
+        super(0L, 0L);
+
+        cacheImpl = N.checkArgNotNull(cache, cs.cache);
+        this.closeOnClose = closeOnClose;
     }
 
     /**
@@ -119,7 +172,7 @@ public class Ehcache<K, V> extends AbstractCache<K, V> {
      * <p><b>Usage Examples:</b>
      * <pre>{@code
      * Ehcache<String, User> cache = new Ehcache<>(ehcache);
-     * cache.put("userId123", user, 0, 0);          // returns true; seeds an entry
+     * cache.put("userId123", user);                // returns true; seeds an entry
      * User found = cache.getOrNull("userId123");   // returns the stored user
      * User missing = cache.getOrNull("absent");    // returns null if no loader supplies a value
      *
@@ -217,7 +270,7 @@ public class Ehcache<K, V> extends AbstractCache<K, V> {
      * <p><b>Usage Examples:</b>
      * <pre>{@code
      * Ehcache<String, User> cache = new Ehcache<>(ehcache);
-     * cache.put("userId123", user, 0, 0);   // returns true; seeds an entry
+     * cache.put("userId123", user);         // returns true; seeds an entry
      * cache.remove("userId123");            // a later read may invoke a loader
      * cache.remove("absent");               // a configured writer still receives a delete
      *
@@ -251,7 +304,7 @@ public class Ehcache<K, V> extends AbstractCache<K, V> {
      * <p><b>Usage Examples:</b>
      * <pre>{@code
      * Ehcache<String, User> cache = new Ehcache<>(ehcache);
-     * cache.put("userId123", user, 0, 0);                 // returns true; seeds an entry
+     * cache.put("userId123", user);                       // returns true; seeds an entry
      * boolean present = cache.containsKey("userId123");   // returns true
      * boolean absent = cache.containsKey("missing");      // returns false
      *
@@ -326,6 +379,105 @@ public class Ehcache<K, V> extends AbstractCache<K, V> {
     }
 
     /**
+     * Atomically removes the entry for a key only if it is currently mapped to {@code value}.
+     * Delegates to Ehcache's atomic {@code remove(key, value)}.
+     *
+     * <p><b>Usage Examples:</b>
+     * <pre>{@code
+     * Ehcache<String, User> cache = new Ehcache<>(ehcache);
+     * cache.put("user:1", alice);
+     * cache.remove("user:1", bob);     // returns false (value mismatch)
+     * cache.remove("user:1", alice);   // returns true (entry removed)
+     * }</pre>
+     *
+     * @param key the cache key (must not be {@code null})
+     * @param value the expected current value (must not be {@code null})
+     * @return {@code true} if the entry was removed, {@code false} otherwise
+     * @throws IllegalStateException if the cache has been closed, or if the underlying Ehcache instance is not available
+     * @throws IllegalArgumentException if {@code key} or {@code value} is {@code null}
+     * @throws ClassCastException if {@code key} or {@code value} does not match the underlying cache's configured types
+     * @throws CacheLoadingException if a configured cache loader fails
+     * @throws CacheWritingException if a configured cache writer fails
+     * @throws RuntimeException if a configured copier or resilience strategy fails
+     */
+    public boolean remove(final K key, final V value)
+            throws IllegalStateException, IllegalArgumentException, ClassCastException, CacheLoadingException, CacheWritingException, RuntimeException {
+        final Cache<K, V> cache = openCache();
+
+        N.checkArgNotNull(key, cs.key);
+        N.checkArgNotNull(value, cs.value);
+
+        return cache.remove(key, value);
+    }
+
+    /**
+     * Atomically replaces the entry for a key only if it is currently mapped to some value.
+     * Delegates to Ehcache's atomic {@code replace(key, value)}.
+     *
+     * <p><b>Usage Examples:</b>
+     * <pre>{@code
+     * Ehcache<String, User> cache = new Ehcache<>(ehcache);
+     * cache.replace("user:1", alice);   // returns null (absent; cache unchanged)
+     * cache.put("user:1", alice);
+     * cache.replace("user:1", bob);     // returns alice; bob is stored
+     * }</pre>
+     *
+     * @param key the cache key (must not be {@code null})
+     * @param value the replacement value (must not be {@code null})
+     * @return the previous value associated with {@code key}, or {@code null} if absent
+     * @throws IllegalStateException if the cache has been closed, or if the underlying Ehcache instance is not available
+     * @throws IllegalArgumentException if {@code key} or {@code value} is {@code null}
+     * @throws ClassCastException if {@code key}, {@code value}, or a loaded value does not match the underlying cache's configured types
+     * @throws CacheLoadingException if a configured cache loader fails
+     * @throws CacheWritingException if a configured cache writer fails
+     * @throws RuntimeException if a configured copier or resilience strategy fails
+     */
+    @MayReturnNull
+    public V replace(final K key, final V value)
+            throws IllegalStateException, IllegalArgumentException, ClassCastException, CacheLoadingException, CacheWritingException, RuntimeException {
+        final Cache<K, V> cache = openCache();
+
+        N.checkArgNotNull(key, cs.key);
+        N.checkArgNotNull(value, cs.value);
+
+        return cache.replace(key, value);
+    }
+
+    /**
+     * Atomically replaces the entry for a key only if it is currently mapped to {@code oldValue}.
+     * Delegates to Ehcache's atomic {@code replace(key, oldValue, newValue)}.
+     *
+     * <p><b>Usage Examples:</b>
+     * <pre>{@code
+     * Ehcache<String, User> cache = new Ehcache<>(ehcache);
+     * cache.put("user:1", alice);
+     * cache.replace("user:1", bob, charlie);   // returns false (value mismatch)
+     * cache.replace("user:1", alice, bob);     // returns true (updated to bob)
+     * }</pre>
+     *
+     * @param key the cache key (must not be {@code null})
+     * @param oldValue the expected current value (must not be {@code null})
+     * @param newValue the replacement value (must not be {@code null})
+     * @return {@code true} if the value was replaced, {@code false} otherwise
+     * @throws IllegalStateException if the cache has been closed, or if the underlying Ehcache instance is not available
+     * @throws IllegalArgumentException if {@code key}, {@code oldValue}, or {@code newValue} is {@code null}
+     * @throws ClassCastException if {@code key}, {@code oldValue}, {@code newValue}, or a loaded value does not match the underlying cache's configured types
+     * @throws CacheLoadingException if a configured cache loader fails
+     * @throws CacheWritingException if a configured cache writer fails
+     * @throws RuntimeException if a configured copier or resilience strategy fails
+     */
+    public boolean replace(final K key, final V oldValue, final V newValue)
+            throws IllegalStateException, IllegalArgumentException, ClassCastException, CacheLoadingException, CacheWritingException, RuntimeException {
+        final Cache<K, V> cache = openCache();
+
+        N.checkArgNotNull(key, cs.key);
+        N.checkArgNotNull(oldValue, cs.oldValue);
+        N.checkArgNotNull(newValue, cs.newValue);
+
+        return cache.replace(key, oldValue, newValue);
+    }
+
+    /**
      * Retrieves multiple values from the cache in a single bulk call.
      * Ehcache's built-in stores still process the requested keys one at a time.
      *
@@ -359,8 +511,8 @@ public class Ehcache<K, V> extends AbstractCache<K, V> {
      * <p><b>Usage Examples:</b>
      * <pre>{@code
      * Ehcache<String, User> cache = new Ehcache<>(ehcache);
-     * cache.put("user:1", alice, 0, 0);   // returns true; seeds an entry
-     * cache.put("user:2", bob, 0, 0);     // returns true; seeds an entry
+     * cache.put("user:1", alice);         // returns true; seeds an entry
+     * cache.put("user:2", bob);           // returns true; seeds an entry
      *
      * Set<String> keys = Set.of("user:1", "user:2", "user:3");
      * Map<String, User> results = cache.getAll(keys);   // size 3: an entry for every requested key
@@ -444,16 +596,7 @@ public class Ehcache<K, V> extends AbstractCache<K, V> {
         final Cache<K, V> cache = openCache();
 
         N.checkArgNotNull(entries, cs.entries);
-
-        entries.forEach((key, value) -> {
-            if (key == null) {
-                throw new IllegalArgumentException("null key is found in entries");
-            }
-
-            if (value == null) {
-                throw new IllegalArgumentException("null value is found in entries");
-            }
-        });
+        validateNonNullEntries(entries);
 
         cache.putAll(entries);
     }
@@ -486,8 +629,8 @@ public class Ehcache<K, V> extends AbstractCache<K, V> {
      * <p><b>Usage Examples:</b>
      * <pre>{@code
      * Ehcache<String, User> cache = new Ehcache<>(ehcache);
-     * cache.put("user:1", alice, 0, 0);   // returns true; seeds an entry
-     * cache.put("user:2", bob, 0, 0);     // returns true; seeds an entry
+     * cache.put("user:1", alice);         // returns true; seeds an entry
+     * cache.put("user:2", bob);           // returns true; seeds an entry
      *
      * Set<String> keysToRemove = Set.of("user:1", "user:2");
      * cache.removeAll(keysToRemove);                 // both entries removed
@@ -584,7 +727,7 @@ public class Ehcache<K, V> extends AbstractCache<K, V> {
      * <p><b>Usage Examples:</b>
      * <pre>{@code
      * Ehcache<String, User> cache = new Ehcache<>(ehcache);
-     * cache.put("userId123", user, 0, 0);  // returns true; seeds an entry
+     * cache.put("userId123", user);        // returns true; seeds an entry
      * cache.clear();                       // removes all entries from the cache
      * cache.getOrNull("userId123");        // returns null unless a loader supplies a value
      * }</pre>
@@ -600,13 +743,14 @@ public class Ehcache<K, V> extends AbstractCache<K, V> {
 
     /**
      * Closes this wrapper and releases its reference to the underlying Ehcache instance.
-     * The underlying Ehcache instance is NOT cleared or disposed
-     * because its lifecycle is owned by the {@code CacheManager} that created it (or, for a
-     * {@code UserManagedCache}, by the code that built it) —
-     * multiple wrappers may share the same Ehcache instance, and its owner is free to
-     * keep using it directly after this wrapper is closed. After closing, supported entry
-     * operations reject calls with {@link IllegalStateException}; {@link #isClosed()} remains
-     * available, while {@link #keySet()} and {@link #size()} remain unsupported.
+     * When constructed with {@link #Ehcache(Cache)}, the underlying Ehcache instance is NOT cleared
+     * or disposed because its lifecycle is owned by the {@code CacheManager} that created it (or, for
+     * a {@code UserManagedCache}, by the code that built it) — multiple wrappers may share the same
+     * Ehcache instance, and its owner is free to keep using it directly after this wrapper is closed.
+     * When constructed with {@link #Ehcache(UserManagedCache, boolean)} and {@code closeOnClose = true},
+     * closing this wrapper also closes the standalone {@code UserManagedCache} once. After closing,
+     * supported entry operations reject calls with {@link IllegalStateException}; {@link #isClosed()}
+     * remains available, while {@link #keySet()} and {@link #size()} remain unsupported.
      *
      * <p><b>Thread Safety:</b> This method is lock-free, thread-safe, and idempotent.
      * Calling it multiple times has no additional effect beyond the first invocation and will not throw exceptions.
@@ -619,7 +763,7 @@ public class Ehcache<K, V> extends AbstractCache<K, V> {
      * <p><b>Usage Examples:</b>
      * <pre>{@code
      * Ehcache<String, User> applicationCache = new Ehcache<>(ehcache);
-     * applicationCache.put("userId123", user, 0, 0);   // returns true
+     * applicationCache.put("userId123", user);   // returns true
      *
      * // Deliberately retire the wrapper early, after all application users have stopped.
      * applicationCache.close();                 // does not dispose the manager-owned Ehcache
@@ -627,10 +771,15 @@ public class Ehcache<K, V> extends AbstractCache<K, V> {
      * applicationCache.getOrNull("userId123");  // throws IllegalStateException (wrapper closed)
      * }</pre>
      *
+     * @throws RuntimeException if {@code closeOnClose} is {@code true} and closing the wrapped
+     *         {@code UserManagedCache} fails; the wrapper remains closed and detached
      */
     @Override
-    public void close() {
-        cacheImpl = null;
+    public void close() throws RuntimeException {
+        final Cache<K, V> delegate = (Cache<K, V>) CACHE_IMPL.getAndSet(this, null);
+        if (delegate != null && closeOnClose && delegate instanceof final UserManagedCache<?, ?> managed) {
+            managed.close();
+        }
     }
 
     /**
@@ -685,7 +834,11 @@ public class Ehcache<K, V> extends AbstractCache<K, V> {
     }
 
     private Cache<K, V> openCache() throws IllegalStateException {
-        assertNotClosed();
+        // Avoid a redundant second volatile read on direct Ehcache instances while still
+        // honoring custom assertNotClosed() overrides in subclasses.
+        if (getClass() != Ehcache.class) {
+            assertNotClosed();
+        }
         // close() can detach the delegate between the overridable check and this read.
         final Cache<K, V> cache = cacheImpl;
         if (cache == null) {

@@ -184,4 +184,38 @@ class CacheKryoTest {
         final byte[] truncated = Arrays.copyOf(encoded, encoded.length - 1);
         assertThrows(KryoException.class, () -> cache.decode(truncated));
     }
+
+    @Test
+    void corruptPayloadsThrowingIllegalArgumentExceptionAreWrappedInKryoException() {
+        // BigIntegerSerializer throws NumberFormatException (extends IllegalArgumentException) on zero-length magnitude.
+        final byte[] bigIntBytes = cache.encode(java.math.BigInteger.ZERO);
+        final byte[] badBigInt = new byte[] { bigIntBytes[0], 1 };
+        final KryoException bigIntFailure = assertThrows(KryoException.class, () -> CacheKryo.decode(cache, badBigInt, "test"));
+        assertTrue(bigIntFailure.getCause() instanceof IllegalArgumentException);
+
+        // CollectionSerializer throws IllegalArgumentException on negative collection capacity.
+        // Preserve the full Kryo class tag prefix before replacing the trailing 1-byte length (1 = empty).
+        final byte[] listBytes = cache.encode(new java.util.ArrayList<>());
+        final byte[] badList;
+        try (Output out = new Output(listBytes.length + 8)) {
+            out.write(listBytes, 0, listBytes.length - 1);
+            out.writeVarIntFlag(false, Integer.MIN_VALUE + 1, true);
+            badList = out.toBytes();
+        }
+        final KryoException listFailure = assertThrows(KryoException.class, () -> CacheKryo.decode(cache, badList, "test"));
+        assertTrue(listFailure.getCause() instanceof IllegalArgumentException);
+
+        assertThrows(IllegalArgumentException.class, () -> CacheKryo.decode(cache, null, "test"));
+    }
+
+    @Test
+    void timestampSerializerSupportsCopyIncludingRangeBoundaries() {
+        for (final Timestamp ts : new Timestamp[] { Timestamp.from(Instant.ofEpochSecond(0, 123_456_789)),
+                Timestamp.from(Instant.ofEpochSecond(-1, 987_654_321)), new Timestamp(Long.MIN_VALUE), new Timestamp(Long.MAX_VALUE) }) {
+            final Timestamp copy = cache.deepCopy(ts);
+            assertEquals(ts.getTime(), copy.getTime());
+            assertEquals(ts.getNanos(), copy.getNanos());
+            org.junit.jupiter.api.Assertions.assertNotSame(ts, copy);
+        }
+    }
 }

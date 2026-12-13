@@ -610,4 +610,211 @@ class JRedisClusterTest {
     private static byte[] utf8(final String s) {
         return s.getBytes(StandardCharsets.UTF_8);
     }
+
+    @Test
+    void customClientAndPoolConfigConstructorForwardsConfigsAndValidatesNulls() {
+        final redis.clients.jedis.JedisClientConfig clientConfig = redis.clients.jedis.DefaultJedisClientConfig.builder().timeoutMillis(300).build();
+        final org.apache.commons.pool2.impl.GenericObjectPoolConfig<redis.clients.jedis.Connection> poolConfig = AbstractJedisCacheClient.buildPoolConfig(300L);
+
+        assertThrows(IllegalArgumentException.class, () -> new JRedisCluster<>("127.0.0.1:7000", null, poolConfig));
+        assertThrows(IllegalArgumentException.class, () -> new JRedisCluster<>("127.0.0.1:7000", clientConfig, null));
+
+        final RedisClusterClient built = Mockito.mock(RedisClusterClient.class);
+        final RedisClusterClient.Builder builder = Mockito.mock(RedisClusterClient.Builder.class, Mockito.RETURNS_SELF);
+        when(builder.build()).thenReturn(built);
+
+        try (org.mockito.MockedStatic<RedisClusterClient> factory = Mockito.mockStatic(RedisClusterClient.class)) {
+            factory.when(RedisClusterClient::builder).thenReturn(builder);
+            final JRedisCluster<Object> local = new JRedisCluster<>("127.0.0.1:7000", clientConfig, poolConfig);
+            try {
+                verify(builder).clientConfig(clientConfig);
+                verify(builder).poolConfig(poolConfig);
+            } finally {
+                local.disconnect();
+            }
+            verify(built).close();
+        }
+    }
+
+    @Test
+    void getBulkBatchesSameSlotHashTaggedKeysWithMgetAndUsesGetForSingleKeySlots() {
+        final com.landawn.abacus.parser.KryoParser kryo = com.landawn.abacus.parser.ParserFactory.createKryoParser();
+        when(mockCluster.mget(any(byte[][].class))).thenAnswer(invocation -> {
+            final Object[] raw = invocation.getArguments();
+            final java.util.List<byte[]> replies = new java.util.ArrayList<>(raw.length);
+            for (final Object o : raw) {
+                final String k = new String((byte[]) o, StandardCharsets.UTF_8);
+                replies.add("{tenant}:missing".equals(k) ? null : kryo.encode("val:" + k));
+            }
+            return replies;
+        });
+        when(mockCluster.get(utf8("{other}:solo"))).thenReturn(kryo.encode("val:solo"));
+
+        final java.util.Map<String, Object> result = cache.getBulk("{tenant}:a", "{tenant}:b", "{tenant}:missing", "{other}:solo");
+        assertEquals(java.util.Map.of("{tenant}:a", "val:{tenant}:a", "{tenant}:b", "val:{tenant}:b", "{other}:solo", "val:solo"), result);
+        verify(mockCluster, times(1)).mget(any(byte[][].class));
+        verify(mockCluster, times(1)).get(utf8("{other}:solo"));
+    }
+
+    @Test
+    void getBulkSplitsOver1000SameSlotKeysIntoBoundedMgetBatches() {
+        final com.landawn.abacus.parser.KryoParser kryo = com.landawn.abacus.parser.ParserFactory.createKryoParser();
+        final java.util.List<Integer> batchSizes = new java.util.ArrayList<>();
+        when(mockCluster.mget(any(byte[][].class))).thenAnswer(invocation -> {
+            final Object[] raw = invocation.getArguments();
+            batchSizes.add(raw.length);
+            final java.util.List<byte[]> replies = new java.util.ArrayList<>(raw.length);
+            for (final Object o : raw) {
+                replies.add(kryo.encode(new String((byte[]) o, StandardCharsets.UTF_8)));
+            }
+            return replies;
+        });
+
+        final int total = JRedis.MGET_BATCH_SIZE + 250;
+        final java.util.List<String> keys = new java.util.ArrayList<>(total);
+        for (int i = 0; i < total; i++) {
+            keys.add("{same-slot}:" + i);
+        }
+
+        final java.util.Map<String, Object> result = cache.getBulk(keys);
+        assertEquals(total, result.size());
+        assertEquals(java.util.List.of(JRedis.MGET_BATCH_SIZE, 250), batchSizes);
+    }
+
+    @Test
+    void getBulkHandlesExact1001SameSlotKeysConsistentlyUsingMgetForTail() {
+        final com.landawn.abacus.parser.KryoParser kryo = com.landawn.abacus.parser.ParserFactory.createKryoParser();
+        final java.util.List<Integer> mgetSizes = new java.util.ArrayList<>();
+        when(mockCluster.mget(any(byte[][].class))).thenAnswer(invocation -> {
+            final Object[] raw = invocation.getArguments();
+            mgetSizes.add(raw.length);
+            final java.util.List<byte[]> replies = new java.util.ArrayList<>(raw.length);
+            for (final Object o : raw) {
+                replies.add(kryo.encode(new String((byte[]) o, StandardCharsets.UTF_8)));
+            }
+            return replies;
+        });
+
+        final int total = JRedis.MGET_BATCH_SIZE + 1;
+        final String tailKey = "{slot}:1000";
+        final java.util.List<String> keys = new java.util.ArrayList<>(total);
+        for (int i = 0; i < total; i++) {
+            keys.add("{slot}:" + i);
+        }
+
+        final java.util.Map<String, Object> result = cache.getBulk(keys);
+        assertEquals(total, result.size());
+        assertEquals(tailKey, result.get(tailKey));
+        // Multi-key slots must stay on MGET even for the 1-key tail so non-string handling never changes at the 1001 boundary.
+        assertEquals(java.util.List.of(JRedis.MGET_BATCH_SIZE, 1), mgetSizes);
+        verify(mockCluster, Mockito.never()).get(any(byte[].class));
+    }
+
+    @Test
+    void utf8ClusterSlotMatchesUtf8BytesEvenWhenSafeEncoderDefaultCharsetIsAscii() {
+        final java.nio.charset.Charset previous = redis.clients.jedis.util.SafeEncoder.DEFAULT_CHARSET;
+        try {
+            redis.clients.jedis.util.SafeEncoder.DEFAULT_CHARSET = StandardCharsets.US_ASCII;
+
+            final java.util.List<String> samples = java.util.List.of("漢", "字", "{漢}:a", "{}:漢", "prefix:{tag}:suffix", "café", "emoji:\uD83D\uDE00",
+                    "{emoji:\uD83D\uDE00}:k", "", "plain-ascii");
+            for (final String sample : samples) {
+                final int expected = redis.clients.jedis.util.JedisClusterCRC16.getSlot(sample.getBytes(StandardCharsets.UTF_8));
+                assertEquals(expected, JRedisCluster.utf8ClusterSlot(sample), () -> "slot mismatch for: " + sample);
+            }
+            assertEquals(7257, JRedisCluster.utf8ClusterSlot("漢"));
+            assertEquals(5053, JRedisCluster.utf8ClusterSlot("字"));
+
+            // Because "漢" (7257) and "字" (5053) occupy different UTF-8 slots, bulk get must NOT group them into one MGET.
+            final com.landawn.abacus.parser.KryoParser kryo = com.landawn.abacus.parser.ParserFactory.createKryoParser();
+            when(mockCluster.get(utf8("漢"))).thenReturn(kryo.encode("v1"));
+            when(mockCluster.get(utf8("字"))).thenReturn(kryo.encode("v2"));
+
+            assertEquals(java.util.Map.of("漢", "v1", "字", "v2"), cache.getBulk("漢", "字"));
+            verify(mockCluster, Mockito.never()).mget(any(byte[][].class));
+            verify(mockCluster, times(1)).get(utf8("漢"));
+            verify(mockCluster, times(1)).get(utf8("字"));
+        } finally {
+            redis.clients.jedis.util.SafeEncoder.DEFAULT_CHARSET = previous;
+        }
+    }
+
+    @Test
+    void addReturnsFalseWhenClusterRetryCommitsFirstAttemptLosesReplyAndRetriesSetNx() {
+        // Drive Jedis's real RedisClusterClient + ClusterCommandExecutor retry loop over a fake
+        // server connection that honors actual SET arguments (NX, PX) and GET.
+        final java.util.Map<String, byte[]> serverStore = new java.util.HashMap<>();
+        final java.util.concurrent.atomic.AtomicInteger setAttempts = new java.util.concurrent.atomic.AtomicInteger();
+        final java.util.concurrent.atomic.AtomicBoolean observedNx = new java.util.concurrent.atomic.AtomicBoolean();
+        final java.util.concurrent.atomic.AtomicLong observedPx = new java.util.concurrent.atomic.AtomicLong(-1L);
+
+        final redis.clients.jedis.Connection mockConnection = mock(redis.clients.jedis.Connection.class);
+        when(mockConnection.executeCommand(any(redis.clients.jedis.CommandObject.class))).thenAnswer(invocation -> {
+            final redis.clients.jedis.CommandObject<?> cmd = invocation.getArgument(0);
+            final redis.clients.jedis.CommandArguments args = cmd.getArguments();
+            final String commandName = new String(args.get(0).getRaw(), StandardCharsets.US_ASCII).toUpperCase(java.util.Locale.ROOT);
+            final String key = new String(args.get(1).getRaw(), StandardCharsets.UTF_8);
+
+            if ("SET".equals(commandName)) {
+                final byte[] value = args.get(2).getRaw();
+                boolean nx = false;
+                for (int i = 3; i < args.size(); i++) {
+                    final String opt = new String(args.get(i).getRaw(), StandardCharsets.US_ASCII).toUpperCase(java.util.Locale.ROOT);
+                    if ("NX".equals(opt)) {
+                        nx = true;
+                    } else if ("PX".equals(opt) && i + 1 < args.size()) {
+                        observedPx.set(Long.parseLong(new String(args.get(++i).getRaw(), StandardCharsets.US_ASCII)));
+                    }
+                }
+                observedNx.set(nx);
+
+                final int attempt = setAttempts.incrementAndGet();
+                final boolean inserted;
+                if (nx) {
+                    inserted = serverStore.putIfAbsent(key, value.clone()) == null;
+                } else {
+                    serverStore.put(key, value.clone());
+                    inserted = true;
+                }
+                if (attempt == 1) {
+                    // Server committed attempt 1, then the socket dropped before the reply reached Jedis;
+                    // Jedis's ClusterCommandExecutor catches JedisConnectionException and retries SET NX.
+                    throw new redis.clients.jedis.exceptions.JedisConnectionException("simulated lost reply after commit");
+                }
+                return inserted ? "OK" : null;
+            }
+
+            if ("GET".equals(commandName)) {
+                final byte[] stored = serverStore.get(key);
+                return stored == null ? null : stored.clone();
+            }
+
+            throw new AssertionError("Unexpected Redis command: " + commandName);
+        });
+
+        final redis.clients.jedis.providers.ClusterConnectionProvider mockProvider = mock(redis.clients.jedis.providers.ClusterConnectionProvider.class);
+        when(mockProvider.getConnection(any(redis.clients.jedis.CommandArguments.class))).thenReturn(mockConnection);
+        when(mockProvider.getConnection()).thenReturn(mockConnection);
+        when(mockProvider.getConnectionFromSlot(org.mockito.ArgumentMatchers.anyInt())).thenReturn(mockConnection);
+        when(mockProvider.getConnection(any(redis.clients.jedis.HostAndPort.class))).thenReturn(mockConnection);
+
+        final RedisClusterClient realCluster = RedisClusterClient.builder()
+                .nodes(java.util.Set.of(new redis.clients.jedis.HostAndPort("127.0.0.1", 7000)))
+                .connectionProvider(mockProvider)
+                .maxAttempts(3)
+                .maxTotalRetriesDuration(java.time.Duration.ofMillis(500))
+                .build();
+
+        final JRedisCluster<String> realCache = new JRedisCluster<>("127.0.0.1:7000", realCluster);
+        try {
+            org.junit.jupiter.api.Assertions.assertFalse(realCache.add("k", "token-1", 5_000L));
+            assertEquals(2, setAttempts.get(), "Jedis ClusterCommandExecutor must have retried SET NX once");
+            assertTrue(observedNx.get(), "add() must transmit NX to Redis");
+            assertEquals(5_000L, observedPx.get(), "add() must transmit PX expiration to Redis");
+            // As documented in add()'s Javadoc, verifying via get() detects that our token was committed.
+            assertEquals("token-1", realCache.get("k"));
+        } finally {
+            realCache.disconnect();
+        }
+    }
 }

@@ -50,9 +50,8 @@ import com.landawn.abacus.util.N;
  * <li>Hit metrics: conceptually, {@code hitCount + missCount = getCount}. {@code hitCountFromDisk}
  *     is the subset of {@code hitCount} whose value was reconstructed from bytes read from the
  *     disk store. A lookup that finds a disk-backed entry whose backing bytes are missing counts
- *     as a miss. A lookup that finds live bytes but then throws while deserializing remains
- *     counted in {@code hitCount} (there is no separate counter for exceptional reconstruction)
- *     but is not counted in {@code hitCountFromDisk}.</li>
+ *     as a miss. A lookup that throws while reading or deserializing (or whose custom deserializer
+ *     returns {@code null}) is counted in neither {@code hitCount} nor {@code hitCountFromDisk}.</li>
  * <li>Put metrics: {@code putCount} counts successful {@code put} operations — those that stored
  *     the value in off-heap memory or in the disk store, including a put that threw after its value
  *     was already mapped (a throwing key method; see the cache's {@code put}). Failed attempts (no memory available and
@@ -76,8 +75,8 @@ import com.landawn.abacus.util.N;
  * // ... use cache ...
  * OffHeapCacheStats stats = cache.stats();
  *
- * // Memory efficiency
- * double memUtilization = (double) stats.occupiedMemory() / stats.allocatedMemory();
+ * // Memory efficiency (memoryUtilization() is zero-safe)
+ * double memUtilization = stats.memoryUtilization();
  * System.out.println("Memory utilization: " + (memUtilization * 100) + "%");
  *
  * // Hit rate (hitRate() is zero-safe: it returns 0.0 when there have been no requests)
@@ -107,8 +106,9 @@ import com.landawn.abacus.util.N;
  * @param size the current number of mapped entries in the cache, counting both memory-resident and disk-spilled
  *             entries (including expired entries not yet removed by an access or maintenance sweep), capped at
  *             {@link Integer#MAX_VALUE} (unlike the {@code long} {@code sizeOnDisk}). To compute
- *             the memory-only entry count safely under concurrent updates, use
- *             {@code Math.max(0L, stats.size() - stats.sizeOnDisk())}.
+ *             the memory-only entry count safely under concurrent updates when the total entry count is below
+ *             {@link Integer#MAX_VALUE}, use {@code Math.max(0L, stats.size() - stats.sizeOnDisk())}; if
+ *             {@code size} has saturated at {@link Integer#MAX_VALUE}, that difference is only a lower bound.
  * @param sizeOnDisk the number of disk-backed mappings, including expired entries awaiting
  *                   removal and entries whose missing bytes the cache has yet to discover.
  *                   These mappings count toward {@code size}. Unmapped keys awaiting a store
@@ -128,11 +128,11 @@ import com.landawn.abacus.util.N;
  *                 Failures before that classification (such as a throwing store read or a corrupt
  *                 payload length) are not counted. Conceptually, {@code getCount = hitCount + missCount};
  *                 the sum saturates at {@link Long#MAX_VALUE} if the two counters would overflow.
- * @param hitCount the number of get operations that found a live entry and its bytes. A get that finds a
- *                 disk-backed entry whose backing bytes are confirmed missing counts as a miss, not a hit.
- *                 To approximate hits served purely from off-heap memory, subtract {@code hitCountFromDisk}
- *                 from {@code hitCount}. A get that found live bytes but then threw during deserialization
- *                 remains counted here because exceptional reconstruction is not tracked separately.
+ * @param hitCount the number of get operations that found a live entry and successfully reconstructed
+ *                 its value. A get that finds a disk-backed entry whose backing bytes are confirmed missing
+ *                 counts as a miss, not a hit. A get that throws while reading or deserializing (or whose
+ *                 deserializer returns {@code null}) is not counted here. To approximate hits served purely
+ *                 from off-heap memory, subtract {@code hitCountFromDisk} from {@code hitCount}.
  * @param hitCountFromDisk the number of get operations whose value was successfully reconstructed from
  *                       bytes read from the configured {@link OffHeapStore}. A later promotion failure
  *                       does not reverse the hit. This normally forms a subset of {@code hitCount},
@@ -219,6 +219,26 @@ public record OffHeapCacheStats(int capacity, int size, long sizeOnDisk, long pu
         }
 
         @Override
+        public int size() {
+            return unmodifiableDelegate.size();
+        }
+
+        @Override
+        public boolean isEmpty() {
+            return unmodifiableDelegate.isEmpty();
+        }
+
+        @Override
+        public boolean containsKey(final Object key) {
+            return unmodifiableDelegate.containsKey(key);
+        }
+
+        @Override
+        public Map<Integer, Integer> get(final Object key) {
+            return unmodifiableDelegate.get(key);
+        }
+
+        @Override
         public Set<Entry<Integer, Map<Integer, Integer>>> entrySet() {
             return unmodifiableDelegate.entrySet();
         }
@@ -232,6 +252,7 @@ public record OffHeapCacheStats(int capacity, int size, long sizeOnDisk, long pu
      * this; only {@link AbstractOffHeapCache#stats()} calls it.
      */
     static Map<Integer, Map<Integer, Integer>> wrapTrustedOccupiedSlots(final Map<Integer, Map<Integer, Integer>> unmodifiableSlots) {
+        Objects.requireNonNull(unmodifiableSlots, "unmodifiableSlots cannot be null");
         return unmodifiableSlots.isEmpty() ? Map.of() : new TrustedOccupiedSlots(unmodifiableSlots);
     }
 
@@ -315,6 +336,18 @@ public record OffHeapCacheStats(int capacity, int size, long sizeOnDisk, long pu
     }
 
     /**
+     * Returns the fraction of allocated off-heap memory currently occupied by memory-resident entries,
+     * computed as {@code (double) occupiedMemory / allocatedMemory}.
+     *
+     * @return the memory utilization ratio, or {@code 0.0} when {@code allocatedMemory == 0}
+     * @see #occupiedMemory()
+     * @see #allocatedMemory()
+     */
+    public double memoryUtilization() {
+        return allocatedMemory == 0L ? 0.0D : (double) occupiedMemory / allocatedMemory;
+    }
+
+    /**
      * Returns a map of occupied memory slots organized by slot size.
      * The outer map's key is the slot size in bytes, and the inner map contains the segment
      * index as key and the number of occupied slots in that segment as value. This provides
@@ -381,6 +414,11 @@ public record OffHeapCacheStats(int capacity, int size, long sizeOnDisk, long pu
                     () -> "occupiedSlots contains a null nested map for slot size: " + sizeOfSlot);
             N.checkArgument(sizeOfSlot > 0, () -> "occupiedSlots contains a non-positive slot size: " + sizeOfSlot);
 
+            if (segmentSlots.isEmpty()) {
+                copy.put(sizeOfSlot, Map.of());
+                continue;
+            }
+
             final Map<Integer, Integer> segmentCopy = LinkedHashMap.newLinkedHashMap(segmentSlots.size());
             for (final Map.Entry<Integer, Integer> segmentEntry : segmentSlots.entrySet()) {
                 final Integer segmentIndex = Objects.requireNonNull(segmentEntry.getKey(),
@@ -416,7 +454,8 @@ public record OffHeapCacheStats(int capacity, int size, long sizeOnDisk, long pu
      *
      * @param min the minimum observed value ({@code 0.0} if no observations have been recorded)
      * @param max the maximum observed value ({@code 0.0} if no observations have been recorded)
-     * @param avg the average of all observed values ({@code 0.0} if no observations have been recorded)
+     * @param avg the average of all observed values, rounded to two decimal places by cache timing
+     *            snapshots ({@code 0.0} if no observations have been recorded)
      */
     public record MinMaxAvg(double min, double max, double avg) {
         /**
@@ -441,7 +480,7 @@ public record OffHeapCacheStats(int capacity, int size, long sizeOnDisk, long pu
             max = max == 0.0D ? 0.0D : max;
             avg = avg == 0.0D ? 0.0D : avg;
 
-            if (min > max || avg < min || avg > max) {
+            if (avg < min || avg > max) {
                 throw new IllegalArgumentException("Expected min <= avg <= max but was: min=" + min + ", avg=" + avg + ", max=" + max);
             }
         }

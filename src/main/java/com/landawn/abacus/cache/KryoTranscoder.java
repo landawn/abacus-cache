@@ -45,7 +45,7 @@ import net.spy.memcached.transcoders.Transcoder;
  * By default, the cache preserves {@link java.sql.Timestamp} nanoseconds, accesses
  * {@link java.util.UUID} without reflection and reads both types in their previous default
  * formats. An existing global UUID registration or custom timestamp serializer takes precedence.
- * The constructor checks Kryo availability. The first operation needing the shared parser
+ * The default-parser constructors check Kryo availability. The first operation needing the shared parser
  * inspects the registrations. Complete all {@link ParserFactory#registerKryo} calls before using
  * the default codecs and keep the configuration identical on every node. Upgrade readers before
  * writing the new formats, or use a fresh key namespace. A caller-supplied parser retains its
@@ -61,7 +61,7 @@ import net.spy.memcached.transcoders.Transcoder;
  * whose object graphs are trees.
  *
  * <p><b>Thread Safety:</b> This class is thread-safe. Concurrency safety is delegated to the
- * underlying shared {@link KryoParser}, which internally pools Kryo/Output/Input instances.
+ * underlying {@link KryoParser} (either the shared default parser or a caller-supplied parser), which internally pools Kryo/Output/Input instances.
  * The pool is guarded by internal locks rather than thread-locals, so highly concurrent
  * encode/decode workloads may contend on the shared pool; correctness is unaffected. Treat parser
  * configuration as initialization-only: finish class registration and other configuration before
@@ -107,6 +107,10 @@ public class KryoTranscoder<T> implements Transcoder<T> {
     private final KryoParser customParser;
 
     private final int maxSize;
+
+    // Caches the Kryo encoding of an empty byte[] for the default shared parser so value-less
+    // lock acquisitions (MemcachedLock.tryLock) skip Kryo pool locking and stream allocation.
+    private volatile byte[] cachedEmptyByteArrayEncoded;
 
     /**
      * Creates a new {@code KryoTranscoder} configured with the default maximum size.
@@ -333,13 +337,27 @@ public class KryoTranscoder<T> implements Transcoder<T> {
      */
     @Override
     public CachedData encode(final T o) throws IllegalArgumentException, RuntimeException, StackOverflowError {
+        if (customParser == null && o instanceof final byte[] bytes && bytes.length == 0) {
+            byte[] cached = cachedEmptyByteArrayEncoded;
+            if (cached == null) {
+                cached = encodeStreaming(o);
+                cachedEmptyByteArrayEncoded = cached;
+            }
+            // Clone so callers mutating CachedData.getData() cannot corrupt the cached template.
+            return new CachedData(0, cached.clone(), maxSize);
+        }
+
+        return new CachedData(0, encodeStreaming(o), maxSize);
+    }
+
+    private byte[] encodeStreaming(final T o) throws IllegalArgumentException, RuntimeException, StackOverflowError {
         final SizeLimitedOutputStream output = new SizeLimitedOutputStream(maxSize);
 
         try {
             // writeClass=true preserves KryoParser.encode's wire format, while the streaming path
             // stops oversized values before they can grow an unrestricted buffer and a full copy.
             parser().serialize(o, ENCODING_CONFIG, output);
-            return new CachedData(0, output.toByteArray(), maxSize);
+            return output.toByteArray();
         } catch (final RuntimeException e) {
             final IllegalArgumentException sizeFailure = output.sizeFailure;
 
@@ -418,7 +436,8 @@ public class KryoTranscoder<T> implements Transcoder<T> {
         @Override
         public void write(final int value) {
             checkSize(1);
-            ensureActiveChunk(1);
+            // Single-byte writes should grow normally instead of triggering a 1-byte short-tail allocation.
+            ensureActiveChunk(1, false);
             activeChunk[activeChunkPos++] = (byte) value;
             size++;
         }
@@ -442,7 +461,7 @@ public class KryoTranscoder<T> implements Transcoder<T> {
             int remaining = length;
 
             while (remaining > 0) {
-                ensureActiveChunk(remaining);
+                ensureActiveChunk(remaining, true);
                 final int toCopy = Math.min(remaining, activeChunk.length - activeChunkPos);
                 System.arraycopy(data, srcPos, activeChunk, activeChunkPos, toCopy);
                 activeChunkPos += toCopy;
@@ -452,7 +471,7 @@ public class KryoTranscoder<T> implements Transcoder<T> {
             }
         }
 
-        private void ensureActiveChunk(final int minNeeded) {
+        private void ensureActiveChunk(final int minNeeded, final boolean allowShortTail) {
             if (activeChunk != null && activeChunkPos < activeChunk.length) {
                 return;
             }
@@ -470,7 +489,7 @@ public class KryoTranscoder<T> implements Transcoder<T> {
 
             // Kryo normally flushes whole 8 KiB buffers followed by one short tail. At a
             // growth boundary even a one-byte tail would otherwise allocate up to 1 MiB.
-            final boolean shortTail = size > 0 && size % INITIAL_CHUNK_SIZE == 0 && minNeeded < INITIAL_CHUNK_SIZE;
+            final boolean shortTail = allowShortTail && size > 0 && size % INITIAL_CHUNK_SIZE == 0 && minNeeded < INITIAL_CHUNK_SIZE;
             final int target = shortTail ? minNeeded : Math.max(minNeeded, Math.min(nextChunkSize, maxSize - size));
             activeChunk = new byte[target];
             activeChunkPos = 0;
@@ -602,7 +621,7 @@ public class KryoTranscoder<T> implements Transcoder<T> {
      */
     @MayReturnNull
     @Override
-    public T decode(final CachedData d) throws RuntimeException {
+    public T decode(final CachedData d) throws IllegalArgumentException, RuntimeException {
         if (d == null) {
             return null;
         }

@@ -237,7 +237,8 @@ class JRedisTest {
 
     @Test
     void poolConfigDisablesJmxAndLimitsExhaustedPoolWait() {
-        final org.apache.commons.pool2.impl.GenericObjectPoolConfig<redis.clients.jedis.Connection> poolConfig = AbstractJedisCacheClient.buildPoolConfig();
+        final org.apache.commons.pool2.impl.GenericObjectPoolConfig<redis.clients.jedis.Connection> poolConfig = AbstractJedisCacheClient
+                .buildPoolConfig(DistributedCacheClient.DEFAULT_TIMEOUT);
         assertTrue(!poolConfig.getJmxEnabled());
         assertEquals(Duration.ofMillis(DistributedCacheClient.DEFAULT_TIMEOUT), poolConfig.getMaxWaitDuration());
 
@@ -1171,5 +1172,85 @@ class JRedisTest {
 
     private static byte[] utf8(String s) {
         return s.getBytes(StandardCharsets.UTF_8);
+    }
+
+    @Test
+    void customClientAndPoolConfigConstructorForwardsConfigsAndValidatesNulls() {
+        final redis.clients.jedis.JedisClientConfig clientConfig = redis.clients.jedis.DefaultJedisClientConfig.builder().timeoutMillis(250).build();
+        final org.apache.commons.pool2.impl.GenericObjectPoolConfig<redis.clients.jedis.Connection> poolConfig = AbstractJedisCacheClient.buildPoolConfig(250L);
+
+        assertThrows(IllegalArgumentException.class, () -> new JRedis<>("127.0.0.1:6379", null, poolConfig));
+        assertThrows(IllegalArgumentException.class, () -> new JRedis<>("127.0.0.1:6379", clientConfig, null));
+
+        final RedisClient mockClient = Mockito.mock(RedisClient.class);
+        final RedisClient.Builder builder = Mockito.mock(RedisClient.Builder.class, Mockito.RETURNS_SELF);
+        when(builder.build()).thenReturn(mockClient);
+
+        try (MockedStatic<RedisClient> factory = Mockito.mockStatic(RedisClient.class)) {
+            factory.when(RedisClient::builder).thenReturn(builder);
+            final JRedis<Object> local = new JRedis<>("127.0.0.1:6379", clientConfig, poolConfig);
+            try {
+                verify(builder).clientConfig(clientConfig);
+                verify(builder).poolConfig(poolConfig);
+            } finally {
+                local.disconnect();
+            }
+            verify(mockClient).close();
+        }
+    }
+
+    @Test
+    void preBuiltClientsConstructorValidatesRoutesAndClosesAllShards() {
+        assertThrows(IllegalArgumentException.class, () -> new JRedis<>("127.0.0.1:6379", (List<RedisClient>) null));
+        assertThrows(IllegalArgumentException.class, () -> new JRedis<>("127.0.0.1:6379", List.of()));
+        assertThrows(IllegalArgumentException.class, () -> new JRedis<>("127.0.0.1:6379", java.util.Arrays.asList(Mockito.mock(RedisClient.class), null)));
+
+        final RedisClient shard0 = Mockito.mock(RedisClient.class);
+        final RedisClient shard1 = Mockito.mock(RedisClient.class);
+        final List<RedisClient> mutableInput = new ArrayList<>(List.of(shard0, shard1));
+        final JRedis<Object> local = new JRedis<>("127.0.0.1:6379,127.0.0.1:6380", mutableInput);
+        mutableInput.clear(); // defensive copy must isolate internal shard list
+        local.disconnect();
+        verify(shard0).close();
+        verify(shard1).close();
+    }
+
+    @Test
+    void multiShardBuiltInBulkReadBatchesDeterministicallyWithoutMutatingDispatchedArrays() {
+        final com.landawn.abacus.parser.KryoParser kryo = com.landawn.abacus.parser.ParserFactory.createKryoParser();
+        final JRedis<Object> sharded = newShardedCache("127.0.0.1:6379,127.0.0.1:6380");
+        final List<byte[][]> capturedBatches = new ArrayList<>();
+        for (final RedisClient shard : shards) {
+            when(shard.mget(any(byte[][].class))).thenAnswer(invocation -> {
+                final Object[] raw = invocation.getArguments();
+                final byte[][] keysArr = new byte[raw.length][];
+                final List<byte[]> replies = new ArrayList<>(raw.length);
+                for (int i = 0; i < raw.length; i++) {
+                    keysArr[i] = (byte[]) raw[i];
+                    replies.add(kryo.encode(new String(keysArr[i], StandardCharsets.UTF_8)));
+                }
+                capturedBatches.add(keysArr);
+                return replies;
+            });
+        }
+
+        final int totalKeys = 2_400;
+        final List<String> keys = new ArrayList<>(totalKeys);
+        for (int i = 0; i < totalKeys; i++) {
+            keys.add("multi-" + i);
+        }
+
+        final java.util.Map<String, Object> result = sharded.getBulk(keys);
+        assertEquals(totalKeys, result.size());
+        for (final String key : keys) {
+            assertEquals(key, result.get(key));
+        }
+        assertTrue(capturedBatches.size() >= 3, "expected at least 3 bounded MGET batches across 2 shards");
+        for (final byte[][] batch : capturedBatches) {
+            assertTrue(batch.length <= JRedis.MGET_BATCH_SIZE);
+            for (final byte[] keyBytes : batch) {
+                assertTrue(keyBytes != null && keyBytes.length > 0);
+            }
+        }
     }
 }

@@ -50,6 +50,7 @@ import java.util.Map;
 import java.util.UUID;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.CountDownLatch;
+import java.util.concurrent.CyclicBarrier;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
 import java.util.concurrent.Future;
@@ -58,6 +59,7 @@ import java.util.concurrent.TimeUnit;
 import java.util.concurrent.TimeoutException;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicInteger;
+import java.util.concurrent.atomic.AtomicLong;
 import java.util.concurrent.atomic.AtomicReference;
 import java.util.concurrent.atomic.LongAdder;
 import java.util.concurrent.locks.ReentrantReadWriteLock;
@@ -2259,8 +2261,10 @@ class AbstractOffHeapCacheTest {
                         replacementThread.set(Thread.currentThread());
                         return cache.put("k", replacement);
                     });
-                    com.landawn.abacus.TestSupport.awaitCondition("replacement to block behind the stale read",
-                            () -> replacementThread.get() != null && replacementThread.get().getState() == Thread.State.BLOCKED);
+                    com.landawn.abacus.TestSupport.awaitCondition("replacement to wait behind the stale read", () -> {
+                        final Thread t = replacementThread.get();
+                        return t != null && (t.getState() == Thread.State.WAITING || t.getState() == Thread.State.BLOCKED);
+                    });
                     releaseFirstRead.countDown();
 
                     assertEquals(null, staleRead.get(5, TimeUnit.SECONDS));
@@ -4740,7 +4744,7 @@ class AbstractOffHeapCacheTest {
         try {
             final Field counter = AbstractOffHeapCache.class.getDeclaredField("evictionCountFromDisk");
             counter.setAccessible(true);
-            ((java.util.concurrent.atomic.LongAdder) counter.get(cache)).add(-1L);
+            ((AtomicLong) counter.get(cache)).set(-1L);
 
             assertThrows(IllegalArgumentException.class, cache::stats);
         } finally {
@@ -5493,49 +5497,53 @@ class AbstractOffHeapCacheTest {
         }
     }
 
-    /** A LongAdder whose next increase, once armed, throws a simulated OutOfMemoryError (as a failed cell growth would). */
-    private static final class FailingLongAdder extends java.util.concurrent.atomic.LongAdder {
+    /**
+     * An OffHeapCache subclass whose next {@link #install(Entry)} call, once armed, throws a simulated
+     * {@link OutOfMemoryError} so rollback behavior can be verified without mutating final fields.
+     */
+    private static final class InstallFailingOffHeapCache<K, V> extends OffHeapCache<K, V> {
         private volatile boolean armed;
 
-        void armNextIncrease() {
+        InstallFailingOffHeapCache(final OffHeapStore<K> offHeapStore,
+                final com.landawn.abacus.util.function.TriPredicate<ActivityPrint, Integer, Long> promotionTester,
+                final com.landawn.abacus.util.function.TriFunction<? super K, ? super V, Integer, Integer> storeSelector) {
+            super(1, DEFAULT_MAX_BLOCK_SIZE, 0, 0, 0, DEFAULT_VACATING_FACTOR, null, null, offHeapStore, false, promotionTester, storeSelector);
+        }
+
+        void armNextInstallFailure() {
             armed = true;
         }
 
         @Override
-        public void add(final long x) {
-            if (armed && x > 0) {
+        void install(final Entry<V> entry) {
+            if (armed) {
                 armed = false;
-                throw new OutOfMemoryError("simulated counter cell growth OOM");
+                throw new OutOfMemoryError("simulated install OOM");
             }
-            super.add(x);
+            super.install(entry);
         }
     }
 
-    /** Replaces one of the cache's final LongAdder counters with a {@link FailingLongAdder} holding the same value. */
-    private static FailingLongAdder installFailingLongAdder(final AbstractOffHeapCache<?, ?> cache, final String name) throws ReflectiveOperationException {
-        final Field field = AbstractOffHeapCache.class.getDeclaredField(name);
-        field.setAccessible(true);
-        final FailingLongAdder failing = new FailingLongAdder();
-        failing.add(((java.util.concurrent.atomic.LongAdder) field.get(cache)).sum());
-        field.set(cache, failing);
-        return failing;
-    }
-
-    /** A LongAdder whose next decrease, once armed, parks the calling thread until released. */
-    private static final class ParkingLongAdder extends java.util.concurrent.atomic.LongAdder {
-        private static final long serialVersionUID = 1L;
-
+    /**
+     * An OffHeapCache subclass whose next {@link #recordFreeAccounting(Entry, FreeCause)} call, once
+     * armed, parks the calling thread right after the old entry is retired (with no entry lock held).
+     */
+    private static final class ParkingFreeOffHeapCache<K, V> extends OffHeapCache<K, V> {
         final CountDownLatch parked = new CountDownLatch(1);
         final CountDownLatch release = new CountDownLatch(1);
         private volatile boolean armed;
 
-        void parkNextDecrease() {
+        ParkingFreeOffHeapCache() {
+            super(1, DEFAULT_MAX_BLOCK_SIZE, 0, 0, 0, DEFAULT_VACATING_FACTOR, null, null, null, false, null, null);
+        }
+
+        void parkNextFree() {
             armed = true;
         }
 
         @Override
-        public void add(final long x) {
-            if (armed && x < 0) {
+        void recordFreeAccounting(final Entry<V> entry, final FreeCause cause) {
+            if (armed) {
                 armed = false;
                 parked.countDown();
                 try {
@@ -5544,18 +5552,8 @@ class AbstractOffHeapCacheTest {
                     Thread.currentThread().interrupt();
                 }
             }
-            super.add(x);
+            super.recordFreeAccounting(entry, cause);
         }
-    }
-
-    /** Replaces one of the cache's final LongAdder counters with a {@link ParkingLongAdder} holding the same value. */
-    private static ParkingLongAdder installParkingLongAdder(final AbstractOffHeapCache<?, ?> cache, final String name) throws ReflectiveOperationException {
-        final Field field = AbstractOffHeapCache.class.getDeclaredField(name);
-        field.setAccessible(true);
-        final ParkingLongAdder parking = new ParkingLongAdder();
-        parking.add(((java.util.concurrent.atomic.LongAdder) field.get(cache)).sum());
-        field.set(cache, parking);
-        return parking;
     }
 
     private static AtomicBoolean vacatingGateOf(final AbstractOffHeapCache<?, ?> cache) throws ReflectiveOperationException {
@@ -5952,26 +5950,20 @@ class AbstractOffHeapCacheTest {
      * entry's store bytes were gone. The replacement is now accounted for first.
      */
     @Test
-    void installFailureDuringReplacementKeepsThePriorEntry() throws Exception {
+    void installFailureDuringReplacementKeepsThePriorEntry() {
         final Map<String, byte[]> backing = new ConcurrentHashMap<>();
-        final OffHeapCache<String, byte[]> cache = OffHeapCache.<String, byte[]> builder()
-                .capacityInMB(1)
-                .evictDelay(0)
-                .offHeapStore(newInMemoryStore(backing))
-                .storeSelector((key, value, size) -> size > 4 ? 2 : 0) // larger values go to disk
-                .build();
+        final InstallFailingOffHeapCache<String, byte[]> cache = new InstallFailingOffHeapCache<>(newInMemoryStore(backing), null,
+                (key, value, size) -> size > 4 ? 2 : 0); // larger values go to disk
         try {
-            final FailingLongAdder dataSize = installFailingLongAdder(cache, "totalDataSize");
-
             // A memory put replacing a memory entry.
             assertTrue(cache.put("memory", new byte[] { 1 }));
-            dataSize.armNextIncrease();
+            cache.armNextInstallFailure();
             assertThrows(OutOfMemoryError.class, () -> cache.put("memory", new byte[] { 2 }));
             assertArrayEquals(new byte[] { 1 }, cache.getOrNull("memory"), "the prior entry must survive");
 
             // A disk put replacing a memory entry.
             assertTrue(cache.put("disk", new byte[] { 3 }));
-            dataSize.armNextIncrease();
+            cache.armNextInstallFailure();
             assertThrows(OutOfMemoryError.class, () -> cache.put("disk", new byte[] { 4, 4, 4, 4, 4, 4 }));
             assertArrayEquals(new byte[] { 3 }, cache.getOrNull("disk"), "the prior entry must survive");
             assertFalse(backing.containsKey("disk"), "the failed put's store bytes must be removed");
@@ -5987,19 +5979,13 @@ class AbstractOffHeapCacheTest {
     @Test
     void installFailureDuringPromotionKeepsTheDiskEntry() throws Exception {
         final Map<String, byte[]> backing = new ConcurrentHashMap<>();
-        final OffHeapCache<String, byte[]> cache = OffHeapCache.<String, byte[]> builder()
-                .capacityInMB(1)
-                .evictDelay(0)
-                .offHeapStore(newInMemoryStore(backing))
-                .storeSelector((key, value, size) -> 2)
-                .testerForLoadingItemFromDiskToMemory((activity, size, elapsed) -> true)
-                .build();
+        final InstallFailingOffHeapCache<String, byte[]> cache = new InstallFailingOffHeapCache<>(newInMemoryStore(backing), (activity, size, elapsed) -> true,
+                (key, value, size) -> 2);
         try {
             assertTrue(cache.put("k", new byte[] { 1, 2, 3 }));
             markSpilled(cache, "k"); // promotable like a default-routed spill
-            final FailingLongAdder dataSize = installFailingLongAdder(cache, "totalDataSize");
 
-            dataSize.armNextIncrease();
+            cache.armNextInstallFailure();
             assertThrows(OutOfMemoryError.class, () -> cache.getOrNull("k"));
             assertTrue(backing.containsKey("k"), "the disk entry's store bytes must survive the failed promotion");
             assertEquals(1L, cache.stats().sizeOnDisk());
@@ -6059,20 +6045,15 @@ class AbstractOffHeapCacheTest {
 
     @ParameterizedTest
     @ValueSource(booleans = { false, true })
-    void diskReplacementRollsBackAccountingAndRetriesFailedOrphanCleanup(final boolean removalFails) throws Exception {
+    void diskReplacementRollsBackAccountingAndRetriesFailedOrphanCleanup(final boolean removalFails) {
         final Map<String, byte[]> backing = new ConcurrentHashMap<>();
         final AtomicInteger failingRemoves = new AtomicInteger();
         final StoreError removalFailure = new StoreError("cannot remove overwritten store bytes");
-        final OffHeapCache<String, byte[]> cache = OffHeapCache.<String, byte[]> builder()
-                .capacityInMB(1)
-                .evictDelay(0)
-                .offHeapStore(newRemoveFailingStore(backing, failingRemoves, removalFailure))
-                .storeSelector((key, value, size) -> 2)
-                .build();
+        final InstallFailingOffHeapCache<String, byte[]> cache = new InstallFailingOffHeapCache<>(
+                newRemoveFailingStore(backing, failingRemoves, removalFailure), null, (key, value, size) -> 2);
         try {
             assertTrue(cache.put("key", new byte[] { 1 }));
-            final FailingLongAdder count = installFailingLongAdder(cache, "entryCount");
-            count.armNextIncrease();
+            cache.armNextInstallFailure();
             if (removalFails) {
                 failingRemoves.set(1);
             }
@@ -6266,20 +6247,18 @@ class AbstractOffHeapCacheTest {
          */
         @Test
         void readAndContainsKeyDuringMemoryReplacementSeeTheReplacement() throws Exception {
-            final AbstractOffHeapCache<String, byte[]> cache = OffHeapCache.<String, byte[]> builder().capacityInMB(1).evictDelay(0).build();
+            final ParkingFreeOffHeapCache<String, byte[]> cache = new ParkingFreeOffHeapCache<>();
             final ExecutorService pool = Executors.newFixedThreadPool(3);
-            ParkingLongAdder occupied = null;
 
             try {
                 final byte[] oldValue = { 1 };
                 final byte[] newValue = { 2, 2 };
                 assertTrue(cache.put("k", oldValue));
                 final AbstractOffHeapCache.Entry<byte[]> oldEntry = entriesOf(cache).get("k");
-                occupied = installParkingLongAdder(cache, "totalOccupiedMemorySize");
-                occupied.parkNextDecrease();
+                cache.parkNextFree();
 
                 final Future<Boolean> writer = pool.submit(() -> cache.put("k", newValue));
-                assertTrue(occupied.parked.await(5, TimeUnit.SECONDS), "the writer must park while retiring the old entry");
+                assertTrue(cache.parked.await(5, TimeUnit.SECONDS), "the writer must park while retiring the old entry");
                 assertTrue(oldEntry.freed);
                 assertSame(oldEntry, entriesOf(cache).get("k"), "the replacement is not published before the writer's compute returns");
 
@@ -6298,7 +6277,7 @@ class AbstractOffHeapCacheTest {
                         () -> reader.isDone() || readerThread.get() != null && readerThread.get().getState() == Thread.State.BLOCKED);
                 awaitCondition("probe to answer or wait for the writer",
                         () -> probe.isDone() || probeThread.get() != null && probeThread.get().getState() == Thread.State.BLOCKED);
-                occupied.release.countDown();
+                cache.release.countDown();
 
                 assertTrue(writer.get(5, TimeUnit.SECONDS));
                 final byte[] read = reader.get(5, TimeUnit.SECONDS);
@@ -6308,9 +6287,7 @@ class AbstractOffHeapCacheTest {
                 assertEquals(1L, cache.stats().hitCount());
                 assertEquals(0L, cache.stats().missCount());
             } finally {
-                if (occupied != null) {
-                    occupied.release.countDown();
-                }
+                cache.release.countDown();
                 pool.shutdownNow();
                 pool.awaitTermination(5, TimeUnit.SECONDS);
                 cache.close();
@@ -6546,20 +6523,14 @@ class AbstractOffHeapCacheTest {
         @Test
         void candidateSnapshotGrowsWhenMemoryEntriesArriveAfterTheSizeSample() throws Exception {
             final Map<String, byte[]> backing = new ConcurrentHashMap<>();
-            final OffHeapCache<String, byte[]> cache = OffHeapCache.<String, byte[]> builder()
-                    .capacityInMB(1)
-                    .evictDelay(0)
-                    .vacatingFactor(0.01f)
-                    .offHeapStore(newInMemoryStore(backing))
-                    .storeSelector((key, value, size) -> "disk".equals(key) ? 2 : 1)
-                    .build();
             final CountDownLatch sampled = new CountDownLatch(1);
             final CountDownLatch inserted = new CountDownLatch(1);
             final AtomicBoolean pause = new AtomicBoolean();
-            final LongAdder counter = new LongAdder() {
+            final OffHeapCache<String, byte[]> cache = new OffHeapCache<>(1, AbstractOffHeapCache.DEFAULT_MAX_BLOCK_SIZE, 0, 0, 0, 0.01f, null, null,
+                    newInMemoryStore(backing), false, null, (key, value, size) -> "disk".equals(key) ? 2 : 1) {
                 @Override
-                public long sum() {
-                    final long estimate = super.sum();
+                long memoryEntryCount() {
+                    final long estimate = super.memoryEntryCount();
                     if (pause.compareAndSet(true, false)) {
                         sampled.countDown();
                         try {
@@ -6574,9 +6545,6 @@ class AbstractOffHeapCacheTest {
             };
 
             try {
-                final Field countField = AbstractOffHeapCache.class.getDeclaredField("entryCount");
-                countField.setAccessible(true);
-                countField.set(cache, counter);
                 assertTrue(cache.put("oldest", new byte[64]));
                 setActivityTime(entriesOf(cache).get("oldest").activityPrint, "lastAccessTime", System.currentTimeMillis() - 20_000);
                 assertTrue(cache.put("disk", new byte[] { 1 }));
@@ -6866,5 +6834,407 @@ class AbstractOffHeapCacheTest {
         final Field field = AbstractOffHeapCache.Entry.class.getDeclaredField("activityPrint");
         field.setAccessible(true);
         field.set(entry, activityPrint);
+    }
+
+    /**
+     * Concurrent readers of the same hot key acquire a shared read hold on the entry and therefore
+     * execute {@link OffHeapStore#get} in parallel rather than serializing on the entry monitor.
+     */
+    @Test
+    void concurrentHotKeyDiskReadsProceedInParallel() throws Exception {
+        final Map<String, byte[]> backing = new ConcurrentHashMap<>();
+        final CyclicBarrier bothInsideStoreGet = new CyclicBarrier(2);
+        final OffHeapStore<String> barrierStore = new OffHeapStore<>() {
+            @Override
+            public boolean put(final String key, final byte[] value) {
+                backing.put(key, value);
+                return true;
+            }
+
+            @Override
+            public byte[] get(final String key) {
+                try {
+                    bothInsideStoreGet.await(5, TimeUnit.SECONDS);
+                } catch (final Exception e) {
+                    throw new AssertionError("concurrent reads on the same key must not serialize", e);
+                }
+                return backing.get(key);
+            }
+
+            @Override
+            public boolean remove(final String key) {
+                return backing.remove(key) != null;
+            }
+        };
+
+        final OffHeapCache<String, byte[]> cache = OffHeapCache.<String, byte[]> builder()
+                .capacityInMB(1)
+                .evictDelay(0)
+                .offHeapStore(barrierStore)
+                .storeSelector((k, v, size) -> 2)
+                .build();
+        final ExecutorService pool = Executors.newFixedThreadPool(2);
+        try {
+            final byte[] payload = { 7, 8, 9 };
+            assertTrue(cache.put("hot", payload));
+
+            final Future<byte[]> first = pool.submit(() -> cache.getOrNull("hot"));
+            final Future<byte[]> second = pool.submit(() -> cache.getOrNull("hot"));
+
+            assertArrayEquals(payload, first.get(5, TimeUnit.SECONDS));
+            assertArrayEquals(payload, second.get(5, TimeUnit.SECONDS));
+            assertEquals(2L, cache.stats().hitCount());
+            assertEquals(2L, cache.stats().hitCountFromDisk());
+        } finally {
+            pool.shutdownNow();
+            pool.awaitTermination(5, TimeUnit.SECONDS);
+            cache.close();
+        }
+    }
+
+    /** A deserializer that throws does not count as a hit in either memory or disk tier. */
+    @Test
+    void throwingDeserializerDoesNotIncrementHitCount() {
+        final Map<String, byte[]> backing = new ConcurrentHashMap<>();
+        final OffHeapCache<String, String> cache = OffHeapCache.<String, String> builder()
+                .capacityInMB(1)
+                .evictDelay(0)
+                .offHeapStore(newInMemoryStore(backing))
+                .storeSelector((k, v, size) -> "disk".equals(k) ? 2 : 1)
+                .serializer((value, output) -> {
+                    final byte[] bytes = value.getBytes(StandardCharsets.UTF_8);
+                    output.write(bytes, 0, bytes.length);
+                })
+                .deserializer((bytes, type) -> {
+                    throw new IllegalStateException("corrupt payload");
+                })
+                .build();
+        try {
+            assertTrue(cache.put("mem", "v1"));
+            assertTrue(cache.put("disk", "v2"));
+
+            assertThrows(IllegalStateException.class, () -> cache.getOrNull("mem"));
+            assertThrows(IllegalStateException.class, () -> cache.getOrNull("disk"));
+
+            final OffHeapCacheStats stats = cache.stats();
+            assertEquals(0L, stats.hitCount());
+            assertEquals(0L, stats.hitCountFromDisk());
+            assertEquals(0L, stats.getCount());
+        } finally {
+            cache.close();
+        }
+    }
+
+    /** A disk entry too large to ever fit in off-heap memory skips the promotion predicate entirely. */
+    @Test
+    void oversizedDiskEntryNeverConsultsPromotionPredicate() {
+        final Map<String, byte[]> backing = new ConcurrentHashMap<>();
+        final AtomicInteger predicateCalls = new AtomicInteger();
+        final OffHeapCache<String, byte[]> cache = OffHeapCache.<String, byte[]> builder()
+                .capacityInMB(1)
+                .evictDelay(0)
+                .offHeapStore(newInMemoryStore(backing))
+                .testerForLoadingItemFromDiskToMemory((activity, size, elapsed) -> {
+                    predicateCalls.incrementAndGet();
+                    return true;
+                })
+                .build();
+        try {
+            final byte[] oversized = new byte[AbstractOffHeapCache.SEGMENT_SIZE + 128];
+            oversized[0] = 42;
+            assertTrue(cache.put("huge", oversized));
+            assertArrayEquals(oversized, cache.getOrNull("huge"));
+            assertEquals(0, predicateCalls.get(), "doomed promotion of an oversized entry must not invoke the promotion predicate");
+        } finally {
+            cache.close();
+        }
+    }
+
+    /** When {@code reclaimEmptySegments()} fails inside {@code clear()}, it must not be invoked a second time. */
+    @Test
+    void clearRunsReclaimEmptySegmentsOnlyOnceWhenReclamationFails() throws Exception {
+        final Logger logger = mock(Logger.class);
+        final HeapOffHeapCache cache = new HeapOffHeapCache(logger);
+        final AtomicBoolean armed = new AtomicBoolean(true);
+        try {
+            assertTrue(cache.put("k", new byte[AbstractOffHeapCache.SEGMENT_SIZE]));
+            final AtomicInteger clearCalls = new AtomicInteger();
+            final java.util.BitSet countingFailing = new java.util.BitSet(16) {
+                @Override
+                public void clear() {
+                    if (armed.get()) {
+                        clearCalls.incrementAndGet();
+                        throw new OutOfMemoryError("simulated reclamation failure");
+                    }
+                    super.clear();
+                }
+            };
+            final Field classesField = AbstractOffHeapCache.class.getDeclaredField("classesWithEmptySegments");
+            classesField.setAccessible(true);
+            classesField.set(cache, countingFailing);
+
+            assertThrows(OutOfMemoryError.class, cache::clear);
+            assertEquals(1, clearCalls.get(), "clear() must not invoke reclaimEmptySegments() a second time after it fails");
+        } finally {
+            armed.set(false);
+            cache.close();
+        }
+    }
+
+    /**
+     * Regression: under concurrent shared read holds, Reader 2 can observe an entry as idle-expired
+     * while Reader 1 is still executing a slow disk read before calling {@code entry.touch()}. When
+     * {@code removeIfCurrent} waits for Reader 1 and preserves the now-refreshed entry, Reader 2 must
+     * re-read it rather than returning a false {@code null} miss.
+     */
+    @Test
+    void concurrentIdleTimeRefreshDuringDelayedDiskReadDoesNotReturnFalseMiss() throws Exception {
+        final Map<String, byte[]> backing = new ConcurrentHashMap<>();
+        final CountDownLatch reader1InStore = new CountDownLatch(1);
+        final CountDownLatch releaseReader1 = new CountDownLatch(1);
+        final AtomicBoolean firstRead = new AtomicBoolean(true);
+        final OffHeapStore<String> slowStore = new OffHeapStore<>() {
+            @Override
+            public boolean put(final String key, final byte[] bytes) {
+                backing.put(key, bytes.clone());
+                return true;
+            }
+
+            @Override
+            public byte[] get(final String key) {
+                if (firstRead.compareAndSet(true, false)) {
+                    reader1InStore.countDown();
+                    try {
+                        releaseReader1.await(5, TimeUnit.SECONDS);
+                    } catch (final InterruptedException e) {
+                        Thread.currentThread().interrupt();
+                    }
+                }
+                final byte[] v = backing.get(key);
+                return v == null ? null : v.clone();
+            }
+
+            @Override
+            public boolean remove(final String key) {
+                return backing.remove(key) != null;
+            }
+
+            @Override
+            public void close() {
+                backing.clear();
+            }
+        };
+
+        final OffHeapCache<String, byte[]> cache = OffHeapCache.<String, byte[]> builder()
+                .capacityInMB(1)
+                .evictDelay(0)
+                .offHeapStore(slowStore)
+                .storeSelector((k, v, size) -> 2)
+                .build();
+        try {
+            assertTrue(cache.put("k", new byte[] { 12 }, 60_000L, 400L));
+            final var entry = entriesOf(cache).get("k");
+            // Reader 1 starts while entry is still valid (not idle-expired) and blocks inside offHeapStore.get.
+            final java.util.concurrent.FutureTask<byte[]> r1 = new java.util.concurrent.FutureTask<>(() -> cache.getOrNull("k"));
+            final Thread t1 = new Thread(r1);
+            t1.start();
+            assertTrue(reader1InStore.await(5, TimeUnit.SECONDS));
+
+            // Age lastAccessTime past maxIdleTime (400 ms) so Reader 2 initially observes isExpired() == true.
+            setActivityTime(entry.activityPrint, "lastAccessTime", System.currentTimeMillis() - 1_000L);
+
+            // Reader 2 enters, sees expired, releases read hold, and blocks in removeIfCurrent -> lockWrite() waiting for Reader 1.
+            final java.util.concurrent.FutureTask<byte[]> r2 = new java.util.concurrent.FutureTask<>(() -> cache.getOrNull("k"));
+            final Thread t2 = new Thread(r2);
+            t2.start();
+            awaitCondition("reader 2 waiting in removeIfCurrent for reader 1",
+                    () -> t2.getState() == Thread.State.WAITING || t2.getState() == Thread.State.BLOCKED);
+
+            // Release Reader 1: it finishes offHeapStore.get and calls entry.touch(), refreshing lastAccessTime!
+            releaseReader1.countDown();
+
+            assertArrayEquals(new byte[] { 12 }, r1.get(5, TimeUnit.SECONDS));
+            assertArrayEquals(new byte[] { 12 }, r2.get(5, TimeUnit.SECONDS), "reader 2 must retry the refreshed entry instead of returning null");
+            assertArrayEquals(new byte[] { 12 }, cache.getOrNull("k"));
+            assertEquals(0L, cache.stats().missCount());
+            assertEquals(3L, cache.stats().hitCount());
+        } finally {
+            releaseReader1.countDown();
+            cache.close();
+        }
+    }
+
+    /** Concurrent shared readers must never move {@code ActivityPrint.lastAccessTime} backwards. */
+    @Test
+    void concurrentReadsKeepLastAccessTimeMonotonic() throws Exception {
+        final OffHeapCache<String, byte[]> cache = OffHeapCache.<String, byte[]> builder().capacityInMB(1).evictDelay(0).build();
+        try {
+            assertTrue(cache.put("hot", new byte[] { 1, 2, 3 }));
+            final var activity = entriesOf(cache).get("hot").activityPrint;
+            final AtomicBoolean stop = new AtomicBoolean();
+            final AtomicBoolean regressed = new AtomicBoolean();
+            final AtomicReference<Throwable> workerFailure = new AtomicReference<>();
+            final AtomicLong totalReads = new AtomicLong();
+            final CountDownLatch allStarted = new CountDownLatch(4);
+            final List<Thread> readers = new ArrayList<>();
+            for (int i = 0; i < 4; i++) {
+                final Thread t = new Thread(() -> {
+                    allStarted.countDown();
+                    try {
+                        while (!stop.get()) {
+                            assertArrayEquals(new byte[] { 1, 2, 3 }, cache.getOrNull("hot"));
+                            totalReads.incrementAndGet();
+                        }
+                    } catch (final Throwable failure) {
+                        workerFailure.compareAndSet(null, failure);
+                    }
+                });
+                readers.add(t);
+                t.start();
+            }
+
+            assertTrue(allStarted.await(5, TimeUnit.SECONDS));
+            long prev = activity.getLastAccessTime();
+            final long end = System.nanoTime() + TimeUnit.MILLISECONDS.toNanos(150);
+            while (System.nanoTime() < end) {
+                final long current = activity.getLastAccessTime();
+                if (current < prev) {
+                    regressed.set(true);
+                    break;
+                }
+                prev = current;
+                Thread.onSpinWait();
+            }
+
+            stop.set(true);
+            for (final Thread t : readers) {
+                t.join(5_000);
+                assertFalse(t.isAlive(), "reader thread must terminate promptly");
+            }
+            assertNull(workerFailure.get(), () -> "worker failed: " + workerFailure.get());
+            assertTrue(totalReads.get() > 100L, "expected meaningful concurrent read activity, got " + totalReads.get());
+            assertFalse(regressed.get(), "lastAccessTime must never move backwards under concurrent reads");
+        } finally {
+            cache.close();
+        }
+    }
+
+    /**
+     * Regression: {@code Entry.touch()} must NOT synchronize on the exposed {@code ActivityPrint}
+     * passed to {@code testerForLoadingItemFromDiskToMemory}. Holding {@code activityPrint}'s
+     * monitor while calling {@code remove(key)} must never deadlock with a concurrent reader's
+     * {@code touch()} running under the shared read hold.
+     */
+    @Test
+    void holdingActivityPrintMonitorDuringRemoveDoesNotDeadlockWithConcurrentTouch() throws Exception {
+        final Map<String, byte[]> backing = new ConcurrentHashMap<>();
+        final CountDownLatch readerInStore = new CountDownLatch(1);
+        final CountDownLatch releaseReader = new CountDownLatch(1);
+        final AtomicBoolean firstRead = new AtomicBoolean(true);
+        final OffHeapStore<String> store = new OffHeapStore<>() {
+            @Override
+            public boolean put(final String key, final byte[] bytes) {
+                backing.put(key, bytes.clone());
+                return true;
+            }
+
+            @Override
+            public byte[] get(final String key) {
+                if (firstRead.compareAndSet(true, false)) {
+                    readerInStore.countDown();
+                    try {
+                        releaseReader.await(5, TimeUnit.SECONDS);
+                    } catch (final InterruptedException e) {
+                        Thread.currentThread().interrupt();
+                    }
+                }
+                final byte[] v = backing.get(key);
+                return v == null ? null : v.clone();
+            }
+
+            @Override
+            public boolean remove(final String key) {
+                return backing.remove(key) != null;
+            }
+
+            @Override
+            public void close() {
+                backing.clear();
+            }
+        };
+
+        final OffHeapCache<String, byte[]> cache = OffHeapCache.<String, byte[]> builder()
+                .capacityInMB(1)
+                .evictDelay(0)
+                .offHeapStore(store)
+                .storeSelector((k, v, size) -> 2)
+                .build();
+        Thread readerThread = null;
+        Thread removerThread = null;
+        try {
+            assertTrue(cache.put("k", new byte[] { 7 }));
+            final var entry = entriesOf(cache).get("k");
+            // Age lastAccessTime so touch() definitely enters its millisecond-advance slow path.
+            setActivityTime(entry.activityPrint, "lastAccessTime", System.currentTimeMillis() - 10_000L);
+
+            final java.util.concurrent.FutureTask<byte[]> reader = new java.util.concurrent.FutureTask<>(() -> cache.getOrNull("k"));
+            readerThread = new Thread(reader);
+            readerThread.setDaemon(true);
+            readerThread.start();
+            assertTrue(readerInStore.await(5, TimeUnit.SECONDS));
+
+            // Hold the exposed ActivityPrint monitor while removing the same key (waits on entry.lockWrite()).
+            final CountDownLatch removerHoldingActivityMonitor = new CountDownLatch(1);
+            removerThread = new Thread(() -> {
+                synchronized (entry.activityPrint) {
+                    removerHoldingActivityMonitor.countDown();
+                    cache.remove("k");
+                }
+            });
+            removerThread.setDaemon(true);
+            removerThread.start();
+            assertTrue(removerHoldingActivityMonitor.await(5, TimeUnit.SECONDS));
+            final Thread observedRemover = removerThread;
+            awaitCondition("remover waiting for reader to release shared hold",
+                    () -> observedRemover.getState() == Thread.State.WAITING || observedRemover.getState() == Thread.State.BLOCKED);
+
+            // Release the reader: it now runs entry.touch() while remover holds synchronized(entry.activityPrint).
+            releaseReader.countDown();
+
+            assertArrayEquals(new byte[] { 7 }, reader.get(5, TimeUnit.SECONDS));
+            readerThread.join(5_000);
+            removerThread.join(5_000);
+            assertFalse(readerThread.isAlive(), "reader must complete without deadlocking against Entry.touch()");
+            assertFalse(removerThread.isAlive(), "remover must complete without deadlocking against Entry.touch()");
+            assertFalse(cache.containsKey("k"));
+        } finally {
+            releaseReader.countDown();
+            if (readerThread != null && readerThread.isAlive()) {
+                readerThread.interrupt();
+                readerThread.join(250);
+            }
+            if (removerThread != null && removerThread.isAlive()) {
+                removerThread.interrupt();
+                removerThread.join(250);
+            }
+            // Only close when no worker still holds lifecycleLock.readLock(); otherwise a regressed
+            // deadlock would block indefinitely in cache.close() and hang the suite instead of failing.
+            // Also detach the JVM shutdown hook on the deadlocked path so JVM exit does not hang in close().
+            if ((readerThread == null || !readerThread.isAlive()) && (removerThread == null || !removerThread.isAlive())) {
+                cache.close();
+            } else {
+                try {
+                    final Field hookField = AbstractOffHeapCache.class.getDeclaredField("shutdownHook");
+                    hookField.setAccessible(true);
+                    final Thread hook = (Thread) hookField.get(cache);
+                    if (hook != null) {
+                        Runtime.getRuntime().removeShutdownHook(hook);
+                        hookField.set(cache, null);
+                    }
+                } catch (final IllegalStateException ignored) {
+                    // JVM is already shutting down; preserve the primary test failure.
+                }
+            }
+        }
     }
 }

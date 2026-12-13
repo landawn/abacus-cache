@@ -44,7 +44,10 @@ import com.landawn.abacus.util.Strings;
  *
  * <p>Reads can return a miss during an outage. See {@link #getOrNull(Object)} for the circuit
  * breaker policy. Writes, removals and flushes bypass the breaker and propagate client errors.
- * Only time-to-live affects expiration. {@link #put(Object, Object)} uses {@link Cache#DEFAULT_LIVE_TIME}.
+ * Only time-to-live affects expiration. {@link #put(Object, Object)} uses the configured default
+ * live time ({@link Cache#DEFAULT_LIVE_TIME} unless customized via
+ * {@link #DistributedCache(DistributedCacheClient, String, int, long, long)} or
+ * {@link CacheFactory#createDistributedCache(DistributedCacheClient, String, int, long, long)}).
  *
  * <pre>{@code
  * DistributedCache<String, User> users = CacheFactory.createDistributedCache(
@@ -88,7 +91,8 @@ public class DistributedCache<K, V> extends AbstractCache<K, V> {
 
     // Base64 of an empty byte sequence is the empty string, which is not a legal Memcached key.
     // '-' is outside the standard Base64 alphabet, so it cannot collide with any non-empty encoded key.
-    private static final String EMPTY_KEY_MARKER = "-";
+    /** Marker used in place of an empty Base64-encoded key part. */
+    protected static final String EMPTY_KEY_MARKER = "-";
 
     // The exact message of the SocketException that java.net.Socket throws (JDK 21+) when an
     // interrupt closes a virtual thread's blocking socket; see isSocketClosedByInterrupt.
@@ -97,7 +101,7 @@ public class DistributedCache<K, V> extends AbstractCache<K, V> {
     // Precomputed from retryDelay; TimeUnit.toNanos saturates at Long.MAX_VALUE for huge delays.
     private final long retryDelayNanos;
 
-    private static final CircuitBreakerState INITIAL_STATE = new CircuitBreakerState(0, 0L, 0L);
+    private static final CircuitBreakerState INITIAL_STATE = new CircuitBreakerState(0, 0L, 0L, false);
 
     // Publish the count, timestamp and sequence together. With independent atomics, a concurrent
     // success could clear a newly written timestamp while leaving a positive failure count.
@@ -151,6 +155,29 @@ public class DistributedCache<K, V> extends AbstractCache<K, V> {
      */
     protected DistributedCache(final DistributedCacheClient<V> client, final String keyPrefix, final int maxFailuresBeforeCircuitOpen, final long retryDelay)
             throws IllegalArgumentException {
+        this(client, keyPrefix, maxFailuresBeforeCircuitOpen, retryDelay, DEFAULT_LIVE_TIME);
+    }
+
+    /**
+     * Wraps a client with the specified key prefix, read circuit breaker, and default entry time-to-live.
+     * See {@link CacheFactory#createDistributedCache(DistributedCacheClient, String, int, long, long)}.
+     *
+     * @param client the distributed cache client to wrap (must not be {@code null})
+     * @param keyPrefix the key prefix to prepend to all keys (may be empty string or {@code null} for no prefix)
+     * @param maxFailuresBeforeCircuitOpen number of consecutive read failures that opens the circuit.
+     *        Zero and one both open it on the first failure.
+     * @param retryDelay milliseconds to skip reads after the most recent failure while the circuit
+     *        is open. Zero disables skipping and still counts failures.
+     * @param defaultLiveTime default time-to-live in milliseconds for entries added via {@link #put(Object, Object)}
+     *        ({@code 0} or negative for no expiration)
+     * @throws IllegalArgumentException if {@code client} is {@code null}, {@code keyPrefix} contains a
+     *         non-printable-ASCII character, a space, or a control character, {@code maxFailuresBeforeCircuitOpen}
+     *         is negative, or {@code retryDelay} is negative
+     */
+    protected DistributedCache(final DistributedCacheClient<V> client, final String keyPrefix, final int maxFailuresBeforeCircuitOpen, final long retryDelay,
+            final long defaultLiveTime) throws IllegalArgumentException {
+        super(defaultLiveTime, 0L);
+
         N.checkArgNotNull(client, cs.client);
 
         final String normalizedKeyPrefix = checkKeyPrefix(keyPrefix);
@@ -206,10 +233,11 @@ public class DistributedCache<K, V> extends AbstractCache<K, V> {
      * and returns {@code null}. A cache miss and an outage are indistinguishable to callers.
      *
      * <p>When the failure count reaches the configured threshold, reads skip the client until
-     * the retry delay has elapsed since the latest failure. All reads may then try again.
-     * A successful read, including a miss, clears only failures observed when that read passed
-     * its circuit check. Failures recorded while it was in flight still count. Only the first
-     * crossing of the threshold in a run of failures is logged at WARN.
+     * the retry delay has elapsed since the latest failure. Once that delay expires, a single
+     * half-open probe read is admitted while concurrent reads continue failing fast until the
+     * probe completes. A successful read, including a miss, clears only failures observed when
+     * that read passed its circuit check. Failures recorded while it was in flight still count.
+     * Only the first crossing of the threshold in a run of failures is logged at WARN.
      *
      * <p>Local key validation runs even when the circuit is open. Client validation runs only
      * when the backend is called. {@link IllegalArgumentException} propagates without affecting
@@ -253,68 +281,125 @@ public class DistributedCache<K, V> extends AbstractCache<K, V> {
         // Read count + timestamp as one coherent snapshot. Elapsed time is measured with
         // System.nanoTime(), so wall-clock corrections cannot extend the fail-fast window.
         // Skip the clock read when retryDelay == 0 so fail-fast is strictly disabled.
-        final CircuitBreakerState breakerSnapshot = circuitBreaker.get();
+        CircuitBreakerState breakerSnapshot = circuitBreaker.get();
+        boolean claimedProbe = false;
 
-        if (retryDelayNanos > 0 && breakerSnapshot.failedCount >= maxFailuresBeforeCircuitOpen
-                && System.nanoTime() - breakerSnapshot.lastFailedTime < retryDelayNanos) {
-            return null;
+        if (retryDelayNanos > 0 && (breakerSnapshot.probeInFlight || breakerSnapshot.failedCount >= maxFailuresBeforeCircuitOpen)) {
+            // Half-open single-probe gate: while a probe is active, every concurrent reader fails
+            // fast even if an older pre-open success meanwhile lowered failedCount below threshold.
+            // Once retryDelay elapses with no probe in flight, admit one probe read via CAS so
+            // concurrent callers do not flood an unresponsive backend with a thundering herd.
+            for (;;) {
+                if (breakerSnapshot.probeInFlight) {
+                    return null;
+                }
+                if (breakerSnapshot.failedCount < maxFailuresBeforeCircuitOpen) {
+                    break;
+                }
+                if (System.nanoTime() - breakerSnapshot.lastFailedTime < retryDelayNanos) {
+                    return null;
+                }
+                final CircuitBreakerState probing = new CircuitBreakerState(breakerSnapshot.failedCount, breakerSnapshot.lastFailedTime,
+                        breakerSnapshot.failureSequence, true);
+                if (circuitBreaker.compareAndSet(breakerSnapshot, probing)) {
+                    breakerSnapshot = probing;
+                    claimedProbe = true;
+                    break;
+                }
+                breakerSnapshot = circuitBreaker.get();
+            }
         }
 
-        final String cacheKey = defaultKeyGeneration ? encodeValidatedKey(keyString) : keyString;
-        final V result;
-
+        boolean probeHandled = false;
         try {
-            result = client.get(cacheKey);
-        } catch (final IllegalArgumentException e) {
-            // A hot invalid key (e.g. over Memcached's length limit) should not disable every read.
-            throw e;
-        } catch (final Exception e) {
-            // A custom client can propagate a checked interruption directly. Unlike a
-            // wrapped worker failure, that exception normally clears this thread's flag.
-            if (e instanceof InterruptedException || isCausedByCallerInterrupt(e)) {
-                try {
-                    if (logger.isDebugEnabled()) {
-                        logger.debug("Distributed cache read failed on an interrupted thread (treated as cache miss; not counted by the circuit breaker)", e);
+            final String cacheKey = defaultKeyGeneration ? encodeValidatedKey(keyString) : keyString;
+            final V result;
+
+            try {
+                result = client.get(cacheKey);
+            } catch (final IllegalArgumentException e) {
+                // A hot invalid key (e.g. over Memcached's length limit) should not disable every read.
+                throw e;
+            } catch (final Exception e) {
+                // A custom client can propagate a checked interruption directly. Unlike a
+                // wrapped worker failure, that exception normally clears this thread's flag.
+                if (e instanceof InterruptedException || isCausedByCallerInterrupt(e)) {
+                    try {
+                        if (logger.isDebugEnabled()) {
+                            logger.debug("Distributed cache read failed on an interrupted thread (treated as cache miss; not counted by the circuit breaker)",
+                                    e);
+                        }
+                    } finally {
+                        if (!Thread.currentThread().isInterrupted()) {
+                            Thread.currentThread().interrupt();
+                        }
                     }
-                } finally {
-                    if (!Thread.currentThread().isInterrupted()) {
-                        Thread.currentThread().interrupt();
-                    }
+
+                    return null;
                 }
 
+                if (isClosed) {
+                    // close() marks the cache closed before it disconnects the client, so a read still
+                    // in flight then typically fails because of that disconnect. The breaker no longer
+                    // matters (every later operation throws), and counting such failures could log a
+                    // spurious "circuit breaker opened" WARN during a normal shutdown.
+                    return null;
+                }
+
+                recordReadFailure(e, claimedProbe);
+                probeHandled = true;
                 return null;
             }
 
-            if (isClosed) {
-                // close() marks the cache closed before it disconnects the client, so a read still
-                // in flight then typically fails because of that disconnect. The breaker no longer
-                // matters (every later operation throws), and counting such failures could log a
-                // spurious "circuit breaker opened" WARN during a normal shutdown.
-                return null;
+            // Steady-state fast path: no atomic write when no failure was recorded before the request
+            // (failures recorded while it was in flight are left alone) or none is recorded any more.
+            if (breakerSnapshot.failedCount > 0 || claimedProbe) {
+                for (;;) {
+                    final CircuitBreakerState current = circuitBreaker.get();
+                    final CircuitBreakerState next = stateAfterSuccess(current, breakerSnapshot.failureSequence, claimedProbe);
+                    if (next == current || circuitBreaker.compareAndSet(current, next)) {
+                        break;
+                    }
+                }
+                probeHandled = true;
             }
 
-            recordReadFailure(e);
-            return null;
+            return result;
+        } finally {
+            // Always release the half-open probe slot on any non-counting exit (IllegalArgumentException,
+            // caller interrupt, shutdown race, or Error) so future readers are never permanently gated.
+            if (claimedProbe && !probeHandled) {
+                releaseProbe();
+            }
         }
-
-        // Steady-state fast path: no atomic write when no failure was recorded before the request
-        // (failures recorded while it was in flight are left alone) or none is recorded any more.
-        if (breakerSnapshot.failedCount > 0 && circuitBreaker.get().failedCount > 0) {
-            circuitBreaker.getAndUpdate(current -> stateAfterSuccess(current, breakerSnapshot.failureSequence));
-        }
-
-        return result;
     }
 
-    private void recordReadFailure(final Exception failure) {
+    private void releaseProbe() {
+        // Because only the single thread holding claimedProbe == true may clear probeInFlight,
+        // release it unconditionally even if an older concurrent failure advanced failureSequence.
+        for (;;) {
+            final CircuitBreakerState current = circuitBreaker.get();
+            if (!current.probeInFlight) {
+                return;
+            }
+            final CircuitBreakerState released = new CircuitBreakerState(current.failedCount, current.lastFailedTime, current.failureSequence, false);
+            if (circuitBreaker.compareAndSet(current, released)) {
+                return;
+            }
+        }
+    }
+
+    private void recordReadFailure(final Exception failure, final boolean claimedProbe) {
         // Publish the new timestamp and capped count in one CAS update. Besides preventing
         // a torn state, this keeps the counter from overflowing after prolonged outages.
         // Sample the clock inside the update function so a delayed failure cannot overwrite
         // a newer failure's timestamp with an older one and prematurely end the retry delay.
         // A CAS retry after another update also samples the clock again.
+        // Preserve probeInFlight unless this failing request is the active probe itself, so an
+        // older pre-open request failing late cannot release another thread's half-open probe gate.
         final CircuitBreakerState previousState = circuitBreaker.getAndUpdate(
                 current -> new CircuitBreakerState(current.failedCount < maxFailuresBeforeCircuitOpen ? current.failedCount + 1 : current.failedCount,
-                        System.nanoTime(), current.failureSequence + 1));
+                        System.nanoTime(), current.failureSequence + 1, !claimedProbe && current.probeInFlight));
 
         // Swallowed by design: the circuit breaker handles recovery, so callers see a cache
         // miss rather than an exception. Logged at debug with the post-failure count to aid
@@ -366,8 +451,9 @@ public class DistributedCache<K, V> extends AbstractCache<K, V> {
      *         {@code value}, or if the server rejects {@code liveTime} (the bundled Redis clients pass the
      *         millisecond {@code liveTime} directly to Redis, which may reject an extreme value that cannot be
      *         represented as an absolute expiration); propagated from the underlying cache client
-     * @throws StackOverflowError if a client using the bundled Kryo transcoder attempts to serialize
-     *         a cyclic collection, map, or object array in {@code value}
+     * @throws StackOverflowError if a Kryo-backed client (such as {@link JRedis}, {@link JRedisCluster},
+     *         or {@link SpyMemcached} using {@link KryoTranscoder}) attempts to serialize a cyclic
+     *         collection, map, or object array in {@code value}
      * @see #generateKey(Object)
      * @see DistributedCacheClient#put(String, Object, long)
      */
@@ -520,8 +606,9 @@ public class DistributedCache<K, V> extends AbstractCache<K, V> {
         try {
             client.disconnect();
         } catch (final Exception e) {
-            // Restore the flag after logging, including an interruption during disconnect.
-            interrupted |= e instanceof InterruptedException;
+            // Restore the flag after logging, including an interruption that occurred during disconnect
+            // (whether surfaced as InterruptedException or left set on the thread before throwing).
+            interrupted |= e instanceof InterruptedException || Thread.currentThread().isInterrupted();
             // Even if disconnect fails, the cache remains closed; not rethrown to keep close() idempotent.
             // Logged at warn because a failed disconnect may leak client-side connections/resources.
             if (logger.isWarnEnabled()) {
@@ -613,21 +700,27 @@ public class DistributedCache<K, V> extends AbstractCache<K, V> {
     }
 
     /** Removes only the failures that this read observed when it passed the circuit check. */
-    private static CircuitBreakerState stateAfterSuccess(final CircuitBreakerState current, final long sequenceAtStart) {
+    private static CircuitBreakerState stateAfterSuccess(final CircuitBreakerState current, final long sequenceAtStart, final boolean claimedProbe) {
+        final boolean nextProbeInFlight = !claimedProbe && current.probeInFlight;
+
         if (current.failedCount == 0) {
-            return current;
+            return nextProbeInFlight == current.probeInFlight ? current : new CircuitBreakerState(0, 0L, current.failureSequence, false);
         }
 
         // The sequence advances even at the count limit and survives a reset. This distinguishes
         // several failures published during a slow read, even when they share the same clock tick.
         final long newerFailures = current.failureSequence - sequenceAtStart;
         if (newerFailures == 0) {
-            return new CircuitBreakerState(0, 0L, current.failureSequence);
+            return new CircuitBreakerState(0, 0L, current.failureSequence, nextProbeInFlight);
         }
 
         // Another success may have already cleared part of this newer run. Never restore those failures.
-        return Long.compareUnsigned(newerFailures, current.failedCount) >= 0 ? current
-                : new CircuitBreakerState((int) newerFailures, current.lastFailedTime, current.failureSequence);
+        if (Long.compareUnsigned(newerFailures, current.failedCount) >= 0) {
+            return nextProbeInFlight == current.probeInFlight ? current
+                    : new CircuitBreakerState(current.failedCount, current.lastFailedTime, current.failureSequence, false);
+        }
+
+        return new CircuitBreakerState((int) newerFailures, current.lastFailedTime, current.failureSequence, nextProbeInFlight);
     }
 
     /**
@@ -658,6 +751,6 @@ public class DistributedCache<K, V> extends AbstractCache<K, V> {
     }
 
     /** A zero count means healthy. The sequence advances even when the count has saturated. */
-    private record CircuitBreakerState(int failedCount, long lastFailedTime, long failureSequence) {
+    private record CircuitBreakerState(int failedCount, long lastFailedTime, long failureSequence, boolean probeInFlight) {
     }
 }

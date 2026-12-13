@@ -380,12 +380,11 @@ class DistributedCacheCircuitBreakerTest {
         final AtomicReference<Object> state = new AtomicReference<>(breakerState(cache));
         final AtomicReference<Object> controlled = mock(AtomicReference.class);
         when(controlled.get()).thenAnswer(invocation -> state.get());
-        when(controlled.getAndUpdate(any())).thenAnswer(invocation -> {
-            final UnaryOperator<Object> update = invocation.getArgument(0);
-            update.apply(state.get());
-            // Another successful reader wins the CAS; this updater must retry against its healthy state.
+        when(controlled.compareAndSet(any(), any())).thenAnswer(invocation -> {
+            // Another successful reader wins the CAS first; this updater must retry against its healthy state
+            // and exit without issuing a second write once stateAfterSuccess returns current unchanged.
             state.set(recovered);
-            return state.getAndUpdate(update);
+            return false;
         });
         final Field field = DistributedCache.class.getDeclaredField("circuitBreaker");
         field.setAccessible(true);
@@ -396,7 +395,7 @@ class DistributedCacheCircuitBreakerTest {
             assertSame(recovered, state.get());
             assertEquals(0, intField(state.get(), "failedCount"));
             assertEquals("value", cache.getOrNull("next"));
-            verify(controlled, times(1)).getAndUpdate(any());
+            verify(controlled, times(1)).compareAndSet(any(), any());
         } finally {
             cache.close();
         }
@@ -524,6 +523,9 @@ class DistributedCacheCircuitBreakerTest {
      */
     @Test
     void slowSuccessDoesNotResetACircuitOpenedByAFailureRecordedWhileItWasInFlight() throws Exception {
+        // Threshold of 1 with positive retryDelay: when failingBeforeRequest is false, both requests
+        // start while the circuit is closed and run concurrently; when failingBeforeRequest is true,
+        // the half-open single-probe gate admits only the first reader and fails fast on the second.
         for (final boolean failingBeforeRequest : new boolean[] { false, true }) {
             final CountDownLatch slowEntered = new CountDownLatch(1);
             final CountDownLatch releaseSlow = new CountDownLatch(1);
@@ -544,23 +546,34 @@ class DistributedCacheCircuitBreakerTest {
             final ExecutorService pool = Executors.newSingleThreadExecutor();
             try {
                 if (failingBeforeRequest) {
-                    // An old failure whose retry window has elapsed: reads are allowed again.
+                    // An old failure whose retry window has elapsed: one half-open probe is admitted,
+                    // while a concurrent read fails fast without contacting the backend.
                     setBreakerState(cache, 1, System.nanoTime() - TimeUnit.SECONDS.toNanos(120));
+
+                    final Future<String> slow = pool.submit(() -> cache.getOrNull("slow"));
+                    assertTrue(slowEntered.await(5, TimeUnit.SECONDS));
+
+                    assertNull(cache.getOrNull("gated-while-probing"), "concurrent read must fail fast while half-open probe is in flight");
+                    verify(client, times(1)).get(anyString());
+
+                    releaseSlow.countDown();
+                    assertEquals("slow-value", slow.get(5, TimeUnit.SECONDS));
+                    assertEquals(0, DistributedCacheBreakerAccess.failedCounter(cache));
+                } else {
+                    final Future<String> slow = pool.submit(() -> cache.getOrNull("slow"));
+                    assertTrue(slowEntered.await(5, TimeUnit.SECONDS));
+
+                    // While the slow read is in flight, another read fails and opens the circuit (threshold 1).
+                    assertNull(cache.getOrNull("bad"));
+
+                    releaseSlow.countDown();
+                    assertEquals("slow-value", slow.get(5, TimeUnit.SECONDS));
+
+                    // The newer failure must survive the older success: the circuit is still open and the
+                    // next read fails fast without contacting the backend.
+                    assertNull(cache.getOrNull("other"));
+                    verify(client, times(2)).get(anyString());
                 }
-
-                final Future<String> slow = pool.submit(() -> cache.getOrNull("slow"));
-                assertTrue(slowEntered.await(5, TimeUnit.SECONDS));
-
-                // While the slow read is in flight, another read fails and opens the circuit (threshold 1).
-                assertNull(cache.getOrNull("bad"));
-
-                releaseSlow.countDown();
-                assertEquals("slow-value", slow.get(5, TimeUnit.SECONDS));
-
-                // The newer failure must survive the older success: the circuit is still open and the
-                // next read fails fast without contacting the backend.
-                assertNull(cache.getOrNull("other"));
-                verify(client, times(2)).get(anyString());
             } finally {
                 releaseSlow.countDown();
                 pool.shutdownNow();
@@ -1039,6 +1052,198 @@ class DistributedCacheCircuitBreakerTest {
             } finally {
                 cache.close();
             }
+        }
+    }
+
+    @Test
+    void halfOpenProbeSlotIsReleasedOnValidationErrorAndAllowsNextReaderToProbe() throws Exception {
+        @SuppressWarnings("unchecked")
+        final DistributedCacheClient<String> client = mock(DistributedCacheClient.class);
+        final IllegalArgumentException validationError = new IllegalArgumentException("key too long");
+        when(client.get(anyString())).thenThrow(validationError).thenReturn("recovered");
+
+        final DistributedCache<String, String> cache = new DistributedCache<>(client, "", 1, 60_000L);
+        try {
+            setBreakerState(cache, 1, System.nanoTime() - TimeUnit.SECONDS.toNanos(120));
+
+            assertSame(validationError, assertThrows(IllegalArgumentException.class, () -> cache.getOrNull("bad-key")));
+            assertEquals("recovered", cache.getOrNull("good-key"));
+            assertEquals(0, DistributedCacheBreakerAccess.failedCounter(cache));
+            verify(client, times(2)).get(anyString());
+        } finally {
+            cache.close();
+        }
+    }
+
+    @Test
+    void corruptKryoPayloadCountsAsReadFailureInsteadOfThrowingIllegalArgumentException() throws Exception {
+        final com.landawn.abacus.parser.KryoParser parser = CacheKryo.sharedParser();
+        final byte[] bigIntTag = parser.encode(java.math.BigInteger.ZERO);
+        final byte[] corrupt = new byte[] { bigIntTag[0], 1 };
+
+        @SuppressWarnings("unchecked")
+        final DistributedCacheClient<Object> client = mock(DistributedCacheClient.class);
+        when(client.get(anyString())).thenAnswer(invocation -> CacheKryo.decode(parser, corrupt, "test"));
+
+        final DistributedCache<String, Object> cache = new DistributedCache<>(client, "", 1, 60_000L);
+        try {
+            assertNull(cache.getOrNull("valid-key"), "corrupt Kryo payload must be handled as a miss/failure, not crash with NumberFormatException");
+            assertEquals(1, DistributedCacheBreakerAccess.failedCounter(cache));
+        } finally {
+            cache.close();
+        }
+    }
+
+    /**
+     * Regression: an older read admitted before the circuit opened that fails while a half-open
+     * probe is running must NOT clear {@code probeInFlight} and allow a second concurrent probe,
+     * and the active probe must still release {@code probeInFlight} cleanly when it finishes.
+     */
+    @Test
+    void stalePreOpenFailureDoesNotReleaseActiveHalfOpenProbe() throws Exception {
+        final CountDownLatch staleEntered = new CountDownLatch(1);
+        final CountDownLatch releaseStale = new CountDownLatch(1);
+        final CountDownLatch probeEntered = new CountDownLatch(1);
+        final CountDownLatch releaseProbe = new CountDownLatch(1);
+        final String staleEncoded = java.util.Base64.getEncoder().encodeToString("stale".getBytes(java.nio.charset.StandardCharsets.UTF_8));
+        final String probeEncoded = java.util.Base64.getEncoder().encodeToString("probe".getBytes(java.nio.charset.StandardCharsets.UTF_8));
+        final String thirdEncoded = java.util.Base64.getEncoder().encodeToString("third".getBytes(java.nio.charset.StandardCharsets.UTF_8));
+
+        @SuppressWarnings("unchecked")
+        final DistributedCacheClient<String> client = mock(DistributedCacheClient.class);
+        when(client.get(anyString())).thenAnswer(invocation -> {
+            final String k = invocation.getArgument(0);
+            if (staleEncoded.equals(k)) {
+                staleEntered.countDown();
+                assertTrue(releaseStale.await(5, TimeUnit.SECONDS));
+                throw new RuntimeException("stale pre-open failure");
+            }
+            if (probeEncoded.equals(k)) {
+                probeEntered.countDown();
+                assertTrue(releaseProbe.await(5, TimeUnit.SECONDS));
+                return "probe-ok";
+            }
+            if (thirdEncoded.equals(k)) {
+                return "third-ok";
+            }
+            throw new RuntimeException("backend down");
+        });
+
+        final DistributedCache<String, String> cache = new DistributedCache<>(client, "", 2, 40L);
+        final ExecutorService pool = Executors.newFixedThreadPool(2);
+        try {
+            // 1. Stale read admitted while circuit is closed.
+            final Future<String> stale = pool.submit(() -> cache.getOrNull("stale"));
+            assertTrue(staleEntered.await(5, TimeUnit.SECONDS));
+
+            // 2. Two failures open the circuit; backdate lastFailedTime past retryDelay (40 ms).
+            assertNull(cache.getOrNull("fail-1"));
+            assertNull(cache.getOrNull("fail-2"));
+            setBreakerState(cache, 2, System.nanoTime() - TimeUnit.SECONDS.toNanos(5));
+
+            // 3. Half-open probe starts and blocks inside backend.
+            final Future<String> probe = pool.submit(() -> cache.getOrNull("probe"));
+            assertTrue(probeEntered.await(5, TimeUnit.SECONDS));
+
+            // 4. Stale pre-open request now fails while probe is still in flight.
+            releaseStale.countDown();
+            assertNull(stale.get(5, TimeUnit.SECONDS));
+
+            // 5. Wait past retryDelay (80 ms > 40 ms) while probe is STILL running: a competing reader
+            //    must STILL be gated by probeInFlight and must NOT contact the backend.
+            Thread.sleep(80L);
+            assertNull(cache.getOrNull("third"));
+            verify(client, org.mockito.Mockito.never()).get(thirdEncoded);
+
+            // 6. Release the probe: it completes and releases probeInFlight cleanly (despite stale failure advancing failureSequence).
+            releaseProbe.countDown();
+            assertEquals("probe-ok", probe.get(5, TimeUnit.SECONDS));
+            assertFalse(DistributedCacheBreakerAccess.probeInFlight(cache), "probe completion must release probeInFlight directly");
+            // Wait naturally past retryDelay (40 ms) without resetting state via reflection so a stuck probe flag would fail here.
+            Thread.sleep(60L);
+            assertEquals("third-ok", cache.getOrNull("third"));
+            verify(client, times(1)).get(thirdEncoded);
+        } finally {
+            releaseStale.countDown();
+            releaseProbe.countDown();
+            pool.shutdownNow();
+            cache.close();
+        }
+    }
+
+    /**
+     * Regression: with threshold 2, an older pre-open request succeeding while a half-open probe is
+     * active lowers {@code failedCount} from 2 to 1 while keeping {@code probeInFlight = true}.
+     * Subsequent reads must still be gated by {@code probeInFlight} until the active probe finishes.
+     */
+    @Test
+    void olderSuccessLoweringCountBelowThresholdDoesNotAdmitConcurrentReadDuringActiveProbe() throws Exception {
+        final CountDownLatch olderEntered = new CountDownLatch(1);
+        final CountDownLatch releaseOlder = new CountDownLatch(1);
+        final CountDownLatch probeEntered = new CountDownLatch(1);
+        final CountDownLatch releaseProbe = new CountDownLatch(1);
+        final String olderEncoded = java.util.Base64.getEncoder().encodeToString("older".getBytes(java.nio.charset.StandardCharsets.UTF_8));
+        final String probeEncoded = java.util.Base64.getEncoder().encodeToString("probe".getBytes(java.nio.charset.StandardCharsets.UTF_8));
+        final String concurrentEncoded = java.util.Base64.getEncoder().encodeToString("concurrent".getBytes(java.nio.charset.StandardCharsets.UTF_8));
+
+        @SuppressWarnings("unchecked")
+        final DistributedCacheClient<String> client = mock(DistributedCacheClient.class);
+        when(client.get(anyString())).thenAnswer(invocation -> {
+            final String k = invocation.getArgument(0);
+            if (olderEncoded.equals(k)) {
+                olderEntered.countDown();
+                assertTrue(releaseOlder.await(5, TimeUnit.SECONDS));
+                return "older-ok";
+            }
+            if (probeEncoded.equals(k)) {
+                probeEntered.countDown();
+                assertTrue(releaseProbe.await(5, TimeUnit.SECONDS));
+                return "probe-ok";
+            }
+            if (concurrentEncoded.equals(k)) {
+                return "concurrent-ok";
+            }
+            throw new RuntimeException("backend down");
+        });
+
+        final DistributedCache<String, String> cache = new DistributedCache<>(client, "", 2, 40L);
+        final ExecutorService pool = Executors.newFixedThreadPool(2);
+        try {
+            // 1. One failure leaves circuit closed (failedCount=1, seq=1).
+            assertNull(cache.getOrNull("fail-1"));
+            // 2. Older read enters while closed (observing seq=1) and blocks.
+            final Future<String> older = pool.submit(() -> cache.getOrNull("older"));
+            assertTrue(olderEntered.await(5, TimeUnit.SECONDS));
+
+            // 3. Second failure opens the circuit (failedCount=2, seq=2); wait past retryDelay without mutating failureSequence.
+            assertNull(cache.getOrNull("fail-2"));
+            Thread.sleep(80L);
+
+            // 4. Half-open probe starts (probeInFlight=true) and blocks.
+            final Future<String> probe = pool.submit(() -> cache.getOrNull("probe"));
+            assertTrue(probeEntered.await(5, TimeUnit.SECONDS));
+
+            // 5. Older request succeeds, reducing failedCount 2 -> 1 while probeInFlight remains true.
+            releaseOlder.countDown();
+            assertEquals("older-ok", older.get(5, TimeUnit.SECONDS));
+            assertEquals(1, DistributedCacheBreakerAccess.failedCounter(cache));
+            assertTrue(DistributedCacheBreakerAccess.probeInFlight(cache));
+
+            // 6. Concurrent read must still fail fast without hitting the backend while probe is running.
+            assertNull(cache.getOrNull("concurrent"));
+            verify(client, org.mockito.Mockito.never()).get(concurrentEncoded);
+
+            // 7. Releasing the probe clears probeInFlight and restores normal traffic immediately.
+            releaseProbe.countDown();
+            assertEquals("probe-ok", probe.get(5, TimeUnit.SECONDS));
+            assertFalse(DistributedCacheBreakerAccess.probeInFlight(cache));
+            assertEquals("concurrent-ok", cache.getOrNull("concurrent"));
+            verify(client, times(1)).get(concurrentEncoded);
+        } finally {
+            releaseOlder.countDown();
+            releaseProbe.countDown();
+            pool.shutdownNow();
+            cache.close();
         }
     }
 

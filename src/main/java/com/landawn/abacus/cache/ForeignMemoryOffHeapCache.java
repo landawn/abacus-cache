@@ -19,6 +19,7 @@ package com.landawn.abacus.cache;
 import java.lang.foreign.Arena;
 import java.lang.foreign.MemorySegment;
 import java.lang.foreign.ValueLayout;
+import java.nio.ByteBuffer;
 import java.util.concurrent.RejectedExecutionException;
 import java.util.function.BiConsumer;
 import java.util.function.BiFunction;
@@ -50,7 +51,7 @@ import lombok.experimental.Accessors;
  * <li>Uses the Foreign Memory API instead of {@code Unsafe}</li>
  * <li>Deterministic memory lifetime through a shared {@link Arena}</li>
  * <li>Type-safe memory access via {@link MemorySegment}</li>
- * <li>{@link Arena#allocate(long)} zero-initializes the native region during construction.
+ * <li>{@link Arena#allocate(long, long)} zero-initializes the native region during construction.
  *     Allow for this startup cost when sizing a large cache.</li>
  * <li>Better compatibility with future Java versions</li>
  * </ul>
@@ -113,8 +114,8 @@ import lombok.experimental.Accessors;
  *     other uses the ordinary JSON parser format without the cache's scalar wrappers.</li>
  * <li>{@code byte[]} and {@link java.nio.ByteBuffer} values bypass serialization. A buffer stores
  *     bytes from index zero up to, but excluding, its position. A flipped buffer therefore stores
- *     zero bytes. A multi-block memory put stages direct and read-only buffers one block at a time.
- *     Disk writes and reads require a heap array large enough for the entire value. Buffer reads
+ *     zero bytes. Memory puts copy direct and read-only buffers directly into native memory without
+ *     heap staging. Disk writes and reads require a heap array large enough for the entire value. Buffer reads
  *     return independent writable, array-backed heap buffers for all inputs, including direct,
  *     read-only, and file-mapped buffers. A returned buffer's position and limit both equal the
  *     number of stored bytes, mirroring how a put reads its value, so call {@code flip()} before
@@ -140,8 +141,7 @@ import lombok.experimental.Accessors;
  * byte[] cached = cache.getOrNull("key1");
  *
  * OffHeapCacheStats stats = cache.stats();
- * System.out.println("Memory utilization: " +
- *     (double) stats.occupiedMemory() / stats.allocatedMemory());
+ * System.out.println("Memory utilization: " + stats.memoryUtilization());
  * }</pre>
  *
  * <p><b>Capacity and eviction.</b> Each 1 MiB segment holds slots of one size. A put can run
@@ -200,12 +200,8 @@ public class ForeignMemoryOffHeapCache<K, V> extends AbstractOffHeapCache<K, V> 
      *
      * <p><b>Usage Examples:</b>
      * <pre>{@code
-     * ForeignMemoryOffHeapCache<String, byte[]> cache = ForeignMemoryOffHeapCache.<String, byte[]>builder()
-     *     .capacityInMB(100)
-     *     .evictDelay(3000)
-     *     .defaultLiveTime(Cache.DEFAULT_LIVE_TIME)
-     *     .defaultMaxIdleTime(Cache.DEFAULT_MAX_IDLE_TIME)
-     *     .build();
+     * // Create a 100MB application-wide cache through the public factory
+     * ForeignMemoryOffHeapCache<String, byte[]> cache = CacheFactory.createForeignMemoryOffHeapCache(100);
      * byte[] largeData = new byte[1024];
      * cache.put("key1", largeData);
      * byte[] retrieved = cache.getOrNull("key1");
@@ -221,7 +217,7 @@ public class ForeignMemoryOffHeapCache<K, V> extends AbstractOffHeapCache<K, V> 
      * @throws IllegalStateException if the JVM is already shutting down when the cache registers its shutdown hook
      */
     ForeignMemoryOffHeapCache(final int capacityInMB) throws IllegalArgumentException, OutOfMemoryError, RejectedExecutionException, IllegalStateException {
-        this(capacityInMB, 3000);
+        this(capacityInMB, DEFAULT_EVICT_DELAY);
     }
 
     /**
@@ -239,12 +235,8 @@ public class ForeignMemoryOffHeapCache<K, V> extends AbstractOffHeapCache<K, V> 
      *
      * <p><b>Usage Examples:</b>
      * <pre>{@code
-     * ForeignMemoryOffHeapCache<Long, Data> cache = ForeignMemoryOffHeapCache.<Long, Data>builder()
-     *     .capacityInMB(200)
-     *     .evictDelay(60000)
-     *     .defaultLiveTime(Cache.DEFAULT_LIVE_TIME)
-     *     .defaultMaxIdleTime(Cache.DEFAULT_MAX_IDLE_TIME)
-     *     .build();
+     * // 200MB cache with 60 second eviction interval
+     * ForeignMemoryOffHeapCache<Long, Data> cache = CacheFactory.createForeignMemoryOffHeapCache(200, 60000);
      * Data data = new Data();
      * cache.put(123L, data, 7200000, 3600000);   // 2h TTL, 1h idle
      * Data retrieved = cache.getOrNull(123L);
@@ -279,12 +271,7 @@ public class ForeignMemoryOffHeapCache<K, V> extends AbstractOffHeapCache<K, V> 
      * <p><b>Usage Examples:</b>
      * <pre>{@code
      * // 500MB, 30s eviction, 1h TTL, 30min idle
-     * ForeignMemoryOffHeapCache<String, byte[]> cache = ForeignMemoryOffHeapCache.<String, byte[]>builder()
-     *     .capacityInMB(500)
-     *     .evictDelay(30000)
-     *     .defaultLiveTime(3600000)
-     *     .defaultMaxIdleTime(1800000)
-     *     .build();
+     * ForeignMemoryOffHeapCache<String, byte[]> cache = CacheFactory.createForeignMemoryOffHeapCache(500, 30000, 3600000, 1800000);
      * cache.put("key1", "data".getBytes());
      * byte[] data = cache.getOrNull("key1");
      * }</pre>
@@ -367,7 +354,8 @@ public class ForeignMemoryOffHeapCache<K, V> extends AbstractOffHeapCache<K, V> 
     ForeignMemoryOffHeapCache(final int capacityInMB, final int maxBlockSize, final long evictDelay, final long defaultLiveTime, final long defaultMaxIdleTime,
             final float vacatingFactor, final BiConsumer<? super V, ByteArrayOutputStream> serializer,
             final BiFunction<byte[], Type<V>, ? extends V> deserializer, final OffHeapStore<K> offHeapStore, final boolean statsTimeOnDisk,
-            final TriPredicate<ActivityPrint, Integer, Long> testerForLoadingItemFromDiskToMemory, final TriFunction<K, V, Integer, Integer> storeSelector)
+            final TriPredicate<ActivityPrint, Integer, Long> testerForLoadingItemFromDiskToMemory,
+            final TriFunction<? super K, ? super V, Integer, Integer> storeSelector)
             throws IllegalArgumentException, OutOfMemoryError, RejectedExecutionException, IllegalStateException {
         super(capacityInMB, maxBlockSize, evictDelay, defaultLiveTime, defaultMaxIdleTime, vacatingFactor, serializer, deserializer, offHeapStore,
                 statsTimeOnDisk, testerForLoadingItemFromDiskToMemory, storeSelector, logger);
@@ -385,29 +373,40 @@ public class ForeignMemoryOffHeapCache<K, V> extends AbstractOffHeapCache<K, V> 
      * <p>The memory is allocated from the native heap and is not managed by the Java garbage collector.
      * This reduces GC pressure but requires explicit release via {@link #deallocate()} to avoid leaks.
      *
-     * <p><b>Construction cost:</b> {@link Arena#allocate(long)} returns zero-initialized memory: the
-     * JDK writes zeros over the entire region before this method returns. Construction time therefore
-     * grows linearly with the capacity, and every page of the region is touched up front, which
-     * normally makes the whole capacity resident in physical memory immediately. {@link OffHeapCache}
-     * leaves its region uninitialized instead, so its untouched pages typically become resident only
-     * as slots are first written.
+     * <p><b>Construction cost:</b> {@link Arena#allocate(long, long)} returns zero-initialized memory
+     * aligned to {@link #MIN_BLOCK_SIZE} (64 bytes): the JDK writes zeros over the entire region before
+     * this method returns. Construction time therefore grows linearly with the capacity, and every page
+     * of the region is touched up front, which normally makes the whole capacity resident in physical
+     * memory immediately. {@link OffHeapCache} leaves its region uninitialized instead, so its untouched
+     * pages typically become resident only as slots are first written.
      *
      * @param capacityInBytes the number of bytes to allocate. Must be positive. Through normal
      *                        construction this is always a multiple of {@code SEGMENT_SIZE} (1,048,576 bytes).
      * @return the base address of the allocated {@link MemorySegment}, as reported by
      *         {@link MemorySegment#address()}. It is recorded as the base address from which
      *         {@link #copyToMemory} and {@link #copyFromMemory} derive a relative offset into the segment.
-     * @throws IllegalArgumentException if {@code capacityInBytes} is negative ({@link Arena#allocate(long)}
+     * @throws IllegalArgumentException if {@code capacityInBytes} is negative ({@link Arena#allocate(long, long)}
      *         rejects a negative size; a size of {@code 0} yields a zero-length segment). Unreachable through
      *         normal construction because {@code capacityInMB} is validated to be positive first.
+     * @throws IllegalStateException if this cache already holds an allocated {@link Arena}
      * @throws OutOfMemoryError if the allocation fails due to insufficient native memory
+     * @see #deallocate()
+     * @see #copyToMemory(long, byte[], int, int)
+     * @see #copyFromMemory(long, byte[], int, int)
      */
     @Override
-    protected long allocate(final long capacityInBytes) throws IllegalArgumentException, OutOfMemoryError {
+    protected long allocate(final long capacityInBytes) throws IllegalArgumentException, IllegalStateException, OutOfMemoryError {
+        // Prevent accidental re-allocation on an already-initialized cache from leaking the live
+        // shared Arena and desynchronizing buffer from the final baseAddress.
+        if (arena != null) {
+            throw new IllegalStateException("This off-heap memory region has already been allocated");
+        }
+
         final Arena newArena = Arena.ofShared();
+        final MemorySegment newBuffer;
 
         try {
-            final MemorySegment newBuffer = newArena.allocate(capacityInBytes);
+            newBuffer = newArena.allocate(capacityInBytes, MIN_BLOCK_SIZE);
 
             arena = newArena;
             buffer = newBuffer;
@@ -426,7 +425,7 @@ public class ForeignMemoryOffHeapCache<K, V> extends AbstractOffHeapCache<K, V> 
             throw allocationFailure;
         }
 
-        return buffer.address();
+        return newBuffer.address();
     }
 
     /**
@@ -461,42 +460,6 @@ public class ForeignMemoryOffHeapCache<K, V> extends AbstractOffHeapCache<K, V> 
     }
 
     /**
-     * Copies bytes from off-heap memory to a Java array using the {@link MemorySegment} API.
-     * This provides type-safe memory access compared with {@code Unsafe} operations. It is an
-     * internal hook called automatically during cache get operations and should not be called directly.
-     *
-     * <p>The method performs a low-level copy via {@link MemorySegment#copy}, which is type-safe and
-     * efficient. The relative offset within the buffer is computed by subtracting the region's base
-     * address from {@code startPtr} to determine the correct position in the segment.
-     *
-     * <p><b>Memory Management:</b> {@link MemorySegment#copy} enforces both bounds checking and
-     * thread-safe scoped-memory temporal safety. An out-of-range offset or length raises
-     * {@link IndexOutOfBoundsException}, and accessing the segment after its backing {@link Arena}
-     * has been closed (see {@link #deallocate()}) raises {@link IllegalStateException}.
-     *
-     * @param startPtr the source memory address in off-heap memory from which to copy data. Must be a
-     *                 valid address within the allocated memory region.
-     * @param bytes the destination byte array. Must not be {@code null} and must have sufficient capacity
-     *              to hold the copied data.
-     * @param destOffset the index of the first byte in {@code bytes} to write to (zero-based; no array
-     *                   header offset is applied by this implementation).
-     * @param len the number of bytes to copy. Must be non-negative (a value of 0 performs no copy) and must not exceed the available
-     *            space in the destination array starting from {@code destOffset}.
-     * @throws IllegalArgumentException if {@code bytes} is {@code null}, including for a zero-length copy
-     * @throws NullPointerException if allocation has not initialized the internal memory segment
-     * @throws IndexOutOfBoundsException if {@code destOffset}, the computed segment offset, or {@code len}
-     *         is negative, or if the copy exceeds the memory segment or destination array bounds
-     * @throws IllegalStateException if the backing {@link Arena} has already been closed
-     */
-    @Override
-    protected void copyFromMemory(final long startPtr, final byte[] bytes, final int destOffset, final int len)
-            throws IllegalArgumentException, NullPointerException, IndexOutOfBoundsException, IllegalStateException {
-        N.checkArgNotNull(bytes, cs.bytes);
-
-        MemorySegment.copy(buffer, ValueLayout.JAVA_BYTE, startPtr - baseAddress, bytes, destOffset, len);
-    }
-
-    /**
      * Copies bytes from a Java array to off-heap memory using the {@link MemorySegment} API.
      * This provides type-safe memory access compared with {@code Unsafe} operations. It is an
      * internal hook called automatically during cache put operations (and when a disk-backed value is
@@ -523,6 +486,8 @@ public class ForeignMemoryOffHeapCache<K, V> extends AbstractOffHeapCache<K, V> 
      * @throws IndexOutOfBoundsException if {@code srcOffset}, the computed segment offset, or {@code len}
      *         is negative, or if the copy exceeds the memory segment or source array bounds
      * @throws IllegalStateException if the backing {@link Arena} has already been closed
+     * @see #allocate(long)
+     * @see #copyFromMemory(long, byte[], int, int)
      */
     @Override
     protected void copyToMemory(final long startPtr, final byte[] srcBytes, final int srcOffset, final int len)
@@ -530,6 +495,64 @@ public class ForeignMemoryOffHeapCache<K, V> extends AbstractOffHeapCache<K, V> 
         N.checkArgNotNull(srcBytes, cs.srcBytes);
 
         MemorySegment.copy(srcBytes, srcOffset, buffer, ValueLayout.JAVA_BYTE, startPtr - baseAddress, len);
+    }
+
+    /**
+     * Copies bytes from off-heap memory to a Java array using the {@link MemorySegment} API.
+     * This provides type-safe memory access compared with {@code Unsafe} operations. It is an
+     * internal hook called automatically during cache get operations and should not be called directly.
+     *
+     * <p>The method performs a low-level copy via {@link MemorySegment#copy}, which is type-safe and
+     * efficient. The relative offset within the buffer is computed by subtracting the region's base
+     * address from {@code startPtr} to determine the correct position in the segment.
+     *
+     * <p><b>Memory Management:</b> {@link MemorySegment#copy} enforces both bounds checking and
+     * thread-safe scoped-memory temporal safety. An out-of-range offset or length raises
+     * {@link IndexOutOfBoundsException}, and accessing the segment after its backing {@link Arena}
+     * has been closed (see {@link #deallocate()}) raises {@link IllegalStateException}.
+     *
+     * @param startPtr the source memory address in off-heap memory from which to copy data. Must be a
+     *                 valid address within the allocated memory region.
+     * @param bytes the destination byte array. Must not be {@code null} and must have sufficient capacity
+     *              to hold the copied data.
+     * @param destOffset the index of the first byte in {@code bytes} to write to (zero-based; no array
+     *                   header offset is applied by this implementation).
+     * @param len the number of bytes to copy. Must be non-negative (a value of 0 performs no copy) and must not exceed the available
+     *            space in the destination array starting from {@code destOffset}.
+     * @throws IllegalArgumentException if {@code bytes} is {@code null}, including for a zero-length copy
+     * @throws NullPointerException if allocation has not initialized the internal memory segment
+     * @throws IndexOutOfBoundsException if {@code destOffset}, the computed segment offset, or {@code len}
+     *         is negative, or if the copy exceeds the memory segment or destination array bounds
+     * @throws IllegalStateException if the backing {@link Arena} has already been closed
+     * @see #allocate(long)
+     * @see #copyToMemory(long, byte[], int, int)
+     */
+    @Override
+    protected void copyFromMemory(final long startPtr, final byte[] bytes, final int destOffset, final int len)
+            throws IllegalArgumentException, NullPointerException, IndexOutOfBoundsException, IllegalStateException {
+        N.checkArgNotNull(bytes, cs.bytes);
+
+        MemorySegment.copy(buffer, ValueLayout.JAVA_BYTE, startPtr - baseAddress, bytes, destOffset, len);
+    }
+
+    @Override
+    boolean supportsDirectBufferCopy() {
+        // Subclasses may override copyToMemory(...); route directly only on exact ForeignMemoryOffHeapCache.
+        return getClass() == ForeignMemoryOffHeapCache.class;
+    }
+
+    @Override
+    void copyBufferToMemory(final long startPtr, final ByteBuffer src, final int srcOffset, final int len) {
+        if (getClass() != ForeignMemoryOffHeapCache.class) {
+            super.copyBufferToMemory(startPtr, src, srcOffset, len);
+            return;
+        }
+
+        // Wrap the source ByteBuffer slice (works for direct, heap, and read-only buffers without
+        // mutating src's position/limit/mark or allocating a temporary heap array) and copy straight
+        // into the target native MemorySegment.
+        final MemorySegment srcSegment = MemorySegment.ofBuffer(src.slice(srcOffset, len));
+        MemorySegment.copy(srcSegment, 0L, buffer, startPtr - baseAddress, len);
     }
 
     /**
@@ -576,9 +599,10 @@ public class ForeignMemoryOffHeapCache<K, V> extends AbstractOffHeapCache<K, V> 
      * disk spillover options. All setters return this builder instance to allow method chaining.
      *
      * <p>Callback setters reject null immediately. Numeric options are validated by {@link #build()}. Lombok's
-     * {@code @Data} and {@code @Accessors(fluent = true)} generate only the fluent getters (and
-     * {@code equals}/{@code hashCode}/{@code toString}). All fields have sensible defaults (except
-     * {@code capacityInMB}) and can be overridden before calling {@link #build()}.
+     * {@code @Data} and {@code @Accessors(chain = true, fluent = true)} generate the fluent getters (and
+     * {@code equals}/{@code hashCode}/{@code toString}), while all fluent setters are declared explicitly.
+     * All fields have sensible defaults (except {@code capacityInMB}) and can be overridden before calling
+     * {@link #build()}.
      * Custom serializers, deserializers, promotion predicates, storage selectors, and
      * stores may be invoked concurrently and therefore must be thread-safe.
      *
@@ -662,7 +686,6 @@ public class ForeignMemoryOffHeapCache<K, V> extends AbstractOffHeapCache<K, V> 
          *        .defaultLiveTime(3600000);                                  // mutates builder in place; result is the same builder reference
          * ForeignMemoryOffHeapCache<String, Data> cache = builder.build();   // allocates native memory for an application-scoped cache
          * }</pre>
-         *
          */
         public Builder() {
             // Default constructor with default values
@@ -806,7 +829,7 @@ public class ForeignMemoryOffHeapCache<K, V> extends AbstractOffHeapCache<K, V> 
          *
          * <p>Default: {@code null} (default routing behavior)
          */
-        private TriFunction<K, V, Integer, Integer> storeSelector;
+        private TriFunction<? super K, ? super V, Integer, Integer> storeSelector;
 
         /**
          * Sets the total off-heap memory capacity in megabytes ({@code capacityInMB * 1048576L} bytes).
@@ -975,7 +998,7 @@ public class ForeignMemoryOffHeapCache<K, V> extends AbstractOffHeapCache<K, V> 
          * @return this builder
          * @throws IllegalArgumentException if {@code storeSelector} is {@code null}
          */
-        public Builder<K, V> storeSelector(final TriFunction<K, V, Integer, Integer> storeSelector) throws IllegalArgumentException {
+        public Builder<K, V> storeSelector(final TriFunction<? super K, ? super V, Integer, Integer> storeSelector) throws IllegalArgumentException {
             N.checkArgNotNull(storeSelector, cs.storeSelector);
 
             this.storeSelector = storeSelector;

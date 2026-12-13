@@ -271,11 +271,118 @@ class CaffeineCacheTest {
     }
 
     @Test
-    void keySetUnsupported() {
+    void keySetIsUnsupportedIncludingForWeakKeysCaches() {
+        final CaffeineCache<String, String> cache = newCache();
+        try {
+            cache.put("a", "1");
+            assertThrows(UnsupportedOperationException.class, cache::keySet);
+        } finally {
+            cache.close();
+        }
+
+        final com.github.benmanes.caffeine.cache.Cache<Object, String> weakDelegate = Caffeine.newBuilder().weakKeys().build();
+        final CaffeineCache<Object, String> weakCache = new CaffeineCache<>(weakDelegate);
+        try {
+            weakCache.put(new String("dup"), "v1");
+            weakCache.put(new String("dup"), "v2");
+            assertThrows(UnsupportedOperationException.class, weakCache::keySet);
+        } finally {
+            weakCache.close();
+        }
+    }
+
+    @Test
+    void putAllCountsEntriesWrittenBeforeMidBatchCallbackFailure() {
+        final RuntimeException weigherFailure = new IllegalStateException("weigher failed on second entry");
+        final com.github.benmanes.caffeine.cache.Cache<String, String> delegate = Caffeine.newBuilder()
+                .maximumWeight(100)
+                .recordStats()
+                .weigher((final String k, final String v) -> {
+                    if ("k2".equals(k)) {
+                        throw weigherFailure;
+                    }
+                    return 1;
+                })
+                .build();
+        final CaffeineCache<String, String> cache = new CaffeineCache<>(delegate);
+        try {
+            final Map<String, String> ordered = new java.util.LinkedHashMap<>();
+            ordered.put("k1", "v1");
+            ordered.put("k2", "v2");
+
+            assertSame(weigherFailure, assertThrows(IllegalStateException.class, () -> cache.putAll(ordered)));
+            assertEquals("v1", cache.getOrNull("k1"));
+            assertEquals(1, cache.size());
+            assertEquals(1L, cache.stats().putCount(), "putCount must reflect the entry written before the mid-batch failure");
+        } finally {
+            cache.close();
+        }
+    }
+
+    @Test
+    void putAllPrevalidationRejectsLaterNullKeyOrValueWithoutWritingEarlierEntries() {
+        final CaffeineCache<String, String> cache = newCache();
+        try {
+            final Map<String, String> laterNullKey = new java.util.LinkedHashMap<>();
+            laterNullKey.put("k1", "v1");
+            laterNullKey.put(null, "v2");
+            assertThrows(IllegalArgumentException.class, () -> cache.putAll(laterNullKey));
+            assertFalse(cache.containsKey("k1"), "earlier valid entry must not be written when a later key is null");
+            assertEquals(0, cache.size());
+            assertEquals(0L, cache.stats().putCount());
+
+            final Map<String, String> laterNullValue = new java.util.LinkedHashMap<>();
+            laterNullValue.put("k1", "v1");
+            laterNullValue.put("k2", null);
+            assertThrows(IllegalArgumentException.class, () -> cache.putAll(laterNullValue));
+            assertFalse(cache.containsKey("k1"), "earlier valid entry must not be written when a later value is null");
+            assertEquals(0, cache.size());
+            assertEquals(0L, cache.stats().putCount());
+        } finally {
+            cache.close();
+        }
+    }
+
+    @Test
+    void bulkAndConditionalOperationsWorkAndUpdatePutCount() {
         final CaffeineCache<String, String> cache = newCache();
 
         try {
-            assertThrows(UnsupportedOperationException.class, cache::keySet);
+            assertNull(cache.putIfAbsent("a", "1"));
+            assertEquals("1", cache.putIfAbsent("a", "2"));
+            assertEquals("1", cache.getOrNull("a"));
+
+            assertFalse(cache.remove("a", "wrong"));
+            assertTrue(cache.remove("a", "1"));
+            assertNull(cache.getOrNull("a"));
+
+            assertNull(cache.replace("a", "1"));
+            cache.put("a", "1");
+            assertEquals("1", cache.replace("a", "2"));
+            assertFalse(cache.replace("a", "wrong", "3"));
+            assertTrue(cache.replace("a", "2", "3"));
+            assertEquals("3", cache.getOrNull("a"));
+
+            cache.putAll(Map.of("b", "20", "c", "30"));
+            assertEquals(Map.of("a", "3", "b", "20"), cache.getAll(Set.of("a", "b", "missing")));
+
+            cache.removeAll(Set.of("a", "b"));
+            assertFalse(cache.containsKey("a"));
+            assertFalse(cache.containsKey("b"));
+            assertTrue(cache.containsKey("c"));
+
+            assertThrows(IllegalArgumentException.class, () -> cache.putIfAbsent(null, "1"));
+            assertThrows(IllegalArgumentException.class, () -> cache.putIfAbsent("a", null));
+            assertThrows(IllegalArgumentException.class, () -> cache.remove(null, "1"));
+            assertThrows(IllegalArgumentException.class, () -> cache.remove("a", null));
+            assertThrows(IllegalArgumentException.class, () -> cache.replace(null, "1"));
+            assertThrows(IllegalArgumentException.class, () -> cache.replace("a", null));
+            assertThrows(IllegalArgumentException.class, () -> cache.replace(null, "1", "2"));
+            assertThrows(IllegalArgumentException.class, () -> cache.replace("a", null, "2"));
+            assertThrows(IllegalArgumentException.class, () -> cache.replace("a", "1", null));
+            assertThrows(IllegalArgumentException.class, () -> cache.getAll(null));
+            assertThrows(IllegalArgumentException.class, () -> cache.putAll(null));
+            assertThrows(IllegalArgumentException.class, () -> cache.removeAll(null));
         } finally {
             cache.close();
         }
@@ -388,50 +495,51 @@ class CaffeineCacheTest {
     }
 
     @Test
-    void operationsAfterCloseThrow() {
+    void operationsAfterCloseThrow() throws Exception {
         final CaffeineCache<String, String> cache = newCache();
         cache.close();
         assertThrows(IllegalStateException.class, () -> cache.getOrNull("k"));
         assertThrows(IllegalStateException.class, () -> cache.put("k", "v", 0, 0));
         assertThrows(IllegalStateException.class, () -> cache.remove("k"));
         assertThrows(IllegalStateException.class, () -> cache.containsKey("k"));
+        assertThrows(UnsupportedOperationException.class, cache::keySet);
         assertThrows(IllegalStateException.class, cache::size);
         assertThrows(IllegalStateException.class, cache::clear);
+        assertThrows(IllegalStateException.class, cache::stats);
+        assertThrows(IllegalStateException.class, cache::caffeineStats);
+        assertThrows(IllegalStateException.class, () -> cache.putIfAbsent("k", "v"));
+        assertThrows(IllegalStateException.class, () -> cache.remove("k", "v"));
+        assertThrows(IllegalStateException.class, () -> cache.replace("k", "v"));
+        assertThrows(IllegalStateException.class, () -> cache.replace("k", "v", "v2"));
+        assertThrows(IllegalStateException.class, () -> cache.getAll(Set.of("k")));
+        assertThrows(IllegalStateException.class, () -> cache.putAll(Map.of("k", "v")));
+        assertThrows(IllegalStateException.class, () -> cache.removeAll(Set.of("k")));
+
+        final java.lang.reflect.Field field = CaffeineCache.class.getDeclaredField("cacheImpl");
+        field.setAccessible(true);
+        assertNull(field.get(cache), "close() must release its strong reference to the underlying Caffeine cache");
     }
 
-    /**
-     * Pins the documented close contract: close invalidates the caller-supplied delegate without
-     * retiring it, statistics stay readable, and keySet stays unsupported rather than reporting closure.
-     */
     @Test
-    void closeInvalidatesDelegateButKeepsStatisticsAvailable() {
-        final com.github.benmanes.caffeine.cache.Cache<String, String> delegate = Caffeine.newBuilder().maximumSize(10).recordStats().build();
-        final CaffeineCache<String, String> cache = new CaffeineCache<>(delegate);
+    void defaultCloseDetachesWithoutInvalidatingDelegateAndInvalidationOptInClearsDelegate() {
+        final com.github.benmanes.caffeine.cache.Cache<String, String> shared = Caffeine.newBuilder().maximumSize(10).recordStats().build();
+        final CaffeineCache<String, String> detached = new CaffeineCache<>(shared);
+        assertEquals(0L, detached.defaultLiveTime);
+        assertEquals(0L, detached.defaultMaxIdleTime);
+        detached.put("k", "v");
+        detached.close();
 
-        cache.put("k", "v", 0, 0);
-        assertEquals("v", cache.getOrNull("k"));
-        cache.close();
+        assertTrue(detached.isClosed());
+        assertEquals("v", shared.getIfPresent("k"), "default close() must leave caller-owned delegate entries intact");
+        assertThrows(IllegalStateException.class, detached::stats);
+        assertThrows(IllegalStateException.class, detached::caffeineStats);
 
-        assertTrue(cache.isClosed());
-        assertFalse(delegate.asMap().containsKey("k"), "close invalidates the caller-supplied delegate");
-        assertThrows(UnsupportedOperationException.class, cache::keySet, "keySet stays unsupported after close");
-
-        final CacheStats stats = cache.stats();
-        assertEquals(10, stats.capacity());
-        assertEquals(0, stats.size());
-        assertEquals(1L, stats.putCount());
-        assertEquals(1L, stats.hitCount());
-        assertEquals(1L, cache.caffeineStats().hitCount());
-
-        delegate.put("direct", "d"); // the delegate itself is not retired
-        assertEquals("d", delegate.getIfPresent("direct"));
-        // The closed wrapper samples the live delegate, while its original snapshot stays fixed.
-        assertEquals(0, stats.size());
-        assertEquals(1L, stats.hitCount());
-        assertEquals(1, cache.stats().size());
-        assertEquals(2L, cache.stats().hitCount());
-        assertEquals(1L, cache.stats().putCount());
-        assertThrows(IllegalStateException.class, () -> cache.getOrNull("direct"));
+        final CaffeineCache<String, String> owned = new CaffeineCache<>(shared, true);
+        owned.put("k2", "v2");
+        owned.close();
+        assertTrue(owned.isClosed());
+        assertFalse(shared.asMap().containsKey("k"), "invalidateOnClose=true must invalidate delegate entries");
+        assertFalse(shared.asMap().containsKey("k2"));
     }
 
     // Concurrency
@@ -455,7 +563,7 @@ class CaffeineCacheTest {
             return null;
         }).when(delegate).invalidateAll();
 
-        final CaffeineCache<String, String> cache = new CaffeineCache<>(delegate);
+        final CaffeineCache<String, String> cache = new CaffeineCache<>(delegate, true);
         final Thread clearThread = new Thread(cache::clear);
         final Thread closeThread = new Thread(() -> {
             closeStarted.countDown();
@@ -499,7 +607,7 @@ class CaffeineCacheTest {
             assertTrue(finishClose.await(10, TimeUnit.SECONDS));
             return null;
         }).when(delegate).invalidateAll();
-        final CaffeineCache<String, String> cache = new CaffeineCache<>(delegate);
+        final CaffeineCache<String, String> cache = new CaffeineCache<>(delegate, true);
         final ExecutorService executor = Executors.newFixedThreadPool(2);
         try {
             final Future<?> close = executor.submit(cache::close);
@@ -543,7 +651,7 @@ class CaffeineCacheTest {
             return null;
         }).when(delegate).invalidateAll();
 
-        final CaffeineCache<String, String> cache = new CaffeineCache<>(delegate);
+        final CaffeineCache<String, String> cache = new CaffeineCache<>(delegate, true);
         cacheRef.set(cache);
         final Thread clearThread = new Thread(cache::clear);
         final Thread competingCloseThread = new Thread(cache::close);
@@ -611,7 +719,7 @@ class CaffeineCacheTest {
             return null;
         }).when(delegate).put("k", "v");
 
-        final CaffeineCache<String, String> cache = new CaffeineCache<>(delegate);
+        final CaffeineCache<String, String> cache = new CaffeineCache<>(delegate, true);
         final AtomicReference<Throwable> putFailure = new AtomicReference<>();
         final Thread putThread = new Thread(() -> {
             try {
@@ -657,7 +765,7 @@ class CaffeineCacheTest {
             return null;
         }).when(delegate).put("k", "v");
 
-        final CaffeineCache<String, String> cache = new CaffeineCache<>(delegate);
+        final CaffeineCache<String, String> cache = new CaffeineCache<>(delegate, true);
         final AtomicReference<Throwable> putFailure = new AtomicReference<>();
         final Thread putThread = new Thread(() -> {
             try {
@@ -701,7 +809,7 @@ class CaffeineCacheTest {
             return null;
         }).when(delegate).put("k", "v");
 
-        final CaffeineCache<String, String> cache = new CaffeineCache<>(delegate);
+        final CaffeineCache<String, String> cache = new CaffeineCache<>(delegate, true);
         final AtomicReference<Throwable> putFailure = new AtomicReference<>();
         final Thread putThread = new Thread(() -> {
             try {
@@ -747,13 +855,12 @@ class CaffeineCacheTest {
                 }
                 throw failure;
             }
-        });
+        }, true);
         wrapper.set(cache);
 
         assertSame(failure, assertThrows(RuntimeException.class, () -> cache.put("key", "late")));
         assertTrue(cache.isClosed());
         assertSame(replaced ? replacement : null, real.policy().getIfPresentQuietly("key"));
-        assertEquals(0L, cache.stats().putCount());
         assertEquals(0L, real.stats().requestCount());
         assertEquals(0L, real.stats().loadCount());
     }
@@ -763,7 +870,7 @@ class CaffeineCacheTest {
     @SuppressWarnings("unchecked")
     void failedPutRacingClosePreservesTheWriteFailureWhenCleanupFails(final boolean sameFailure) {
         final com.github.benmanes.caffeine.cache.Cache<String, String> delegate = mock(com.github.benmanes.caffeine.cache.Cache.class);
-        final CaffeineCache<String, String> cache = new CaffeineCache<>(delegate);
+        final CaffeineCache<String, String> cache = new CaffeineCache<>(delegate, true);
         final RuntimeException failure = new RuntimeException("write failed");
         final Throwable probe = sameFailure ? failure : new AssertionError("cleanup failed");
         doAnswer(invocation -> {
@@ -827,7 +934,7 @@ class CaffeineCacheTest {
             return null;
         }).when(delegate).invalidateAll();
 
-        final CaffeineCache<String, String> cache = new CaffeineCache<>(delegate);
+        final CaffeineCache<String, String> cache = new CaffeineCache<>(delegate, true);
         final Thread removeThread = new Thread(() -> {
             try {
                 cache.remove("k");
@@ -881,7 +988,7 @@ class CaffeineCacheTest {
             assertTrue(finishClear.await(10, TimeUnit.SECONDS));
             return null;
         }).when(delegate).invalidateAll();
-        final CaffeineCache<String, String> cache = new CaffeineCache<>(delegate);
+        final CaffeineCache<String, String> cache = new CaffeineCache<>(delegate, true);
         final ExecutorService executor = Executors.newFixedThreadPool(2);
         try {
             final Future<?> clear = executor.submit(cache::clear);
@@ -980,7 +1087,7 @@ class CaffeineCacheTest {
             }
         };
 
-        final CaffeineCache<String, String> cache = new CaffeineCache<>(latchingDelegate);
+        final CaffeineCache<String, String> cache = new CaffeineCache<>(latchingDelegate, true);
         final AtomicReference<Throwable> putFailure = new AtomicReference<>();
         final Thread putThread = new Thread(() -> {
             try {
@@ -1009,7 +1116,7 @@ class CaffeineCacheTest {
 
             assertEquals(0L, real.stats().loadSuccessCount(), "cleanup must not record a synthetic load success");
             assertEquals(0L, real.stats().loadFailureCount(), "cleanup must not record a synthetic load failure");
-            assertEquals(0L, cache.stats().putCount(), "a put that ends in IllegalStateException is not a successful put");
+            assertThrows(IllegalStateException.class, cache::stats);
         } finally {
             allowPutToFinish.countDown();
             putThread.join(5_000L);
@@ -1131,7 +1238,7 @@ class CaffeineCacheTest {
                     }
                 })
                 .build();
-        final CaffeineCache<String, String> cache = new CaffeineCache<>(delegate);
+        final CaffeineCache<String, String> cache = new CaffeineCache<>(delegate, true);
         cacheRef.set(cache);
         cache.put("first", "first");
         final Thread writer = new Thread(() -> {
@@ -1192,5 +1299,71 @@ class CaffeineCacheTest {
                 cache.close();
             }
         }
+    }
+
+    @Test
+    @SuppressWarnings("unchecked")
+    void concurrentCloseWithInvalidateOnCloseDiscardsLateWritesFromPutIfAbsentReplaceAndPutAll() {
+        // 1. putIfAbsent: close() finishes invalidateAll(), then the late write lands in delegate
+        final com.github.benmanes.caffeine.cache.Cache<String, String> real1 = Caffeine.newBuilder().build();
+        final java.util.concurrent.ConcurrentMap<String, String> map1 = Mockito.spy(real1.asMap());
+        final com.github.benmanes.caffeine.cache.Cache<String, String> del1 = Mockito.spy(real1);
+        Mockito.when(del1.asMap()).thenReturn(map1);
+        final CaffeineCache<String, String> c1 = new CaffeineCache<>(del1, true);
+        doAnswer(inv -> {
+            c1.close();
+            return real1.asMap().putIfAbsent("k1", "v1");
+        }).when(map1).putIfAbsent("k1", "v1");
+        assertThrows(IllegalStateException.class, () -> c1.putIfAbsent("k1", "v1"));
+        assertTrue(c1.isClosed());
+        assertNull(real1.getIfPresent("k1"));
+
+        // 2. replace(k, v): close() finishes invalidateAll(), then the late replacement lands in delegate
+        final com.github.benmanes.caffeine.cache.Cache<String, String> real2 = Caffeine.newBuilder().build();
+        final java.util.concurrent.ConcurrentMap<String, String> map2 = Mockito.spy(real2.asMap());
+        final com.github.benmanes.caffeine.cache.Cache<String, String> del2 = Mockito.spy(real2);
+        Mockito.when(del2.asMap()).thenReturn(map2);
+        final CaffeineCache<String, String> c2 = new CaffeineCache<>(del2, true);
+        doAnswer(inv -> {
+            c2.close();
+            real2.put("k2", "new");
+            return "old";
+        }).when(map2).replace("k2", "new");
+        assertThrows(IllegalStateException.class, () -> c2.replace("k2", "new"));
+        assertTrue(c2.isClosed());
+        assertNull(real2.getIfPresent("k2"));
+
+        // 3. replace(k, oldV, newV): close() finishes invalidateAll(), then the late CAS replacement lands
+        final com.github.benmanes.caffeine.cache.Cache<String, String> real3 = Caffeine.newBuilder().build();
+        final java.util.concurrent.ConcurrentMap<String, String> map3 = Mockito.spy(real3.asMap());
+        final com.github.benmanes.caffeine.cache.Cache<String, String> del3 = Mockito.spy(real3);
+        Mockito.when(del3.asMap()).thenReturn(map3);
+        final CaffeineCache<String, String> c3 = new CaffeineCache<>(del3, true);
+        doAnswer(inv -> {
+            c3.close();
+            real3.put("k3", "new");
+            return true;
+        }).when(map3).replace("k3", "old", "new");
+        assertThrows(IllegalStateException.class, () -> c3.replace("k3", "old", "new"));
+        assertTrue(c3.isClosed());
+        assertNull(real3.getIfPresent("k3"));
+
+        // 4. putAll: close() finishes invalidateAll() mid-batch; written entry is discarded and subsequent entries are not written
+        final com.github.benmanes.caffeine.cache.Cache<String, String> real4 = Caffeine.newBuilder().build();
+        final com.github.benmanes.caffeine.cache.Cache<String, String> del4 = Mockito.spy(real4);
+        final CaffeineCache<String, String> c4 = new CaffeineCache<>(del4, true);
+        final Map<String, String> batch = new java.util.LinkedHashMap<>();
+        batch.put("k4", "v4");
+        batch.put("k5", "v5");
+        doAnswer(inv -> {
+            c4.close();
+            real4.put("k4", "v4");
+            return null;
+        }).when(del4).put("k4", "v4");
+        assertThrows(IllegalStateException.class, () -> c4.putAll(batch));
+        assertTrue(c4.isClosed());
+        assertNull(real4.getIfPresent("k4"));
+        assertNull(real4.getIfPresent("k5"));
+        verify(del4, never()).put("k5", "v5");
     }
 }

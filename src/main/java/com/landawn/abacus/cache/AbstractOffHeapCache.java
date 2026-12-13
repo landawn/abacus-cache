@@ -15,6 +15,8 @@
 package com.landawn.abacus.cache;
 
 import java.io.ByteArrayInputStream;
+import java.lang.invoke.MethodHandles;
+import java.lang.invoke.VarHandle;
 import java.lang.reflect.Array;
 import java.lang.reflect.Modifier;
 import java.nio.ByteBuffer;
@@ -60,7 +62,6 @@ import java.util.concurrent.ScheduledThreadPoolExecutor;
 import java.util.concurrent.ThreadFactory;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
-import java.util.concurrent.atomic.AtomicIntegerFieldUpdater;
 import java.util.concurrent.atomic.AtomicLong;
 import java.util.concurrent.atomic.LongAdder;
 import java.util.concurrent.locks.ReentrantReadWriteLock;
@@ -113,10 +114,11 @@ import com.landawn.abacus.util.u;
  *     promotion, removal) runs inside the map's atomic per-key {@code compute} or
  *     {@code computeIfPresent}, so no two mutations of one key can interleave. Only
  *     {@link #close()} detaches the entire index, under the lifecycle write lock.</li>
- * <li>Each entry's monitor guards its resources: readers copy native memory (or fetch store
- *     bytes) under it, and every path that frees or overwrites those resources holds it first, so
- *     a read can never observe freed memory or another entry's bytes. A reader that finds its
- *     entry already retired by a same-key mutation follows the key to the replacing entry.</li>
+ * <li>Each entry has an inline reader-writer lock guarding its resources: concurrent readers copy
+ *     native memory (or fetch store bytes) in parallel under a shared read hold, while writers
+ *     (same-key mutations, promotions, and retirements) acquire the entry's monitor and wait for
+ *     in-flight readers to drain before overwriting or freeing resources. A reader that finds its
+ *     entry already retired follows the key to the replacing entry.</li>
  * <li>A cache-wide read-write lock makes {@link #close()} (write side) mutually exclusive with
  *     all in-flight operations that touch native memory or the store (read side), so neither is
  *     ever released underneath one. (Heap-only probes such as {@code containsKey}, {@code size},
@@ -185,35 +187,59 @@ abstract class AbstractOffHeapCache<K, V> extends AbstractCache<K, V> {
     /** Default fraction of entries evicted by a vacate pass triggered by memory pressure. */
     static final float DEFAULT_VACATING_FACTOR = 0.2f;
 
+    /** Default delay in milliseconds between periodic maintenance runs for convenience constructors. */
+    static final long DEFAULT_EVICT_DELAY = 3000L;
+
     private static final boolean KRYO_AVAILABLE = ParserFactory.isKryoParserAvailable();
 
     private static final Type<byte[]> BYTE_ARRAY_TYPE = N.typeOf(byte[].class);
 
     private static final Type<ByteBuffer> BYTE_BUFFER_TYPE = N.typeOf(ByteBuffer.class);
 
-    // Resolve the cache's Kryo registrations only on the first typed value. Raw bytes and
-    // pairs of custom callbacks never need that parser, even when Kryo is installed.
     private static final Parser<?, ?> JSON_PARSER = KRYO_AVAILABLE ? null : ParserFactory.createJsonParser();
 
     /**
      * A user-supplied reader or writer may rely on the original parser format. In particular,
      * a plain Kryo reader can mistake a precise timestamp's marker for epoch zero. Initialize
-     * the additional parser only on the first non-raw value needing the missing callback.
+     * the additional parser lazily and retryably on the first non-raw value needing the missing
+     * callback so a transient initialization failure is never permanently cached as a class error.
      */
     private static final class PlainCodec {
-        private static final Parser<?, ?> PLAIN_PARSER = KRYO_AVAILABLE ? ParserFactory.createKryoParser() : JSON_PARSER;
+        private static volatile Parser<?, ?> plainParser;
+
+        private static Parser<?, ?> parser() {
+            if (!KRYO_AVAILABLE) {
+                return JSON_PARSER;
+            }
+
+            Parser<?, ?> parser = plainParser;
+            if (parser == null) {
+                synchronized (PlainCodec.class) {
+                    parser = plainParser;
+                    if (parser == null) {
+                        parser = ParserFactory.createKryoParser();
+                        plainParser = parser;
+                    }
+                }
+            }
+
+            return parser;
+        }
 
         static void serialize(final Object value, final ByteArrayOutputStream output) {
-            PLAIN_PARSER.serialize(value, output);
+            parser().serialize(value, output);
         }
 
         @SuppressWarnings("unchecked")
         static <T> T deserialize(final byte[] bytes, final Type<T> type) {
-            return KRYO_AVAILABLE ? PLAIN_PARSER.deserialize(new ByteArrayInputStream(bytes), type.javaType())
-                    : (T) deserializePlainJson(PLAIN_PARSER, bytes, type.javaType());
+            final Parser<?, ?> parser = parser();
+            return KRYO_AVAILABLE ? parser.deserialize(new ByteArrayInputStream(bytes), type.javaType())
+                    : (T) deserializePlainJson(parser, bytes, type.javaType());
         }
     }
 
+    // Resolve the cache's Kryo registrations only on the first typed value. Raw bytes and
+    // pairs of custom callbacks never need that parser, even when Kryo is installed.
     static final BiConsumer<Object, ByteArrayOutputStream> SERIALIZER = KRYO_AVAILABLE ? (value, output) -> CacheKryo.sharedParser().serialize(value, output)
             : AbstractOffHeapCache::serializeJsonFallback;
 
@@ -488,7 +514,7 @@ abstract class AbstractOffHeapCache<K, V> extends AbstractCache<K, V> {
      * every element fits it, so the result accepts every implementation of the declared component
      * type: a {@code SequencedCollection<?>[]} left as the {@code ArrayList[]} it was read as would
      * reject other implementations with {@code ArrayStoreException}. An array
-     * whose stand-in type does not fit the declared one (e.g. {@code Set[]} for {@code EnumSet[]}) is
+     * whose stand-in type does not fit the declared one (e.g. {@code LinkedHashSet[]} for {@code EnumSet[]}) is
      * returned as read. Nested arrays are restored at every level.
      */
     private static Object restoreDeclaredArrayType(final Object value, final Class<?> declaredType) {
@@ -666,7 +692,7 @@ abstract class AbstractOffHeapCache<K, V> extends AbstractCache<K, V> {
     }
 
     /** Why an entry is being freed; determines eviction counting. */
-    private enum FreeCause {
+    enum FreeCause {
         /** Superseded by a new same-key entry; never counted as an eviction. */
         REPLACED,
         /**
@@ -689,6 +715,8 @@ abstract class AbstractOffHeapCache<K, V> extends AbstractCache<K, V> {
 
     /** Total size of the native off-heap region in bytes ({@code capacityInMB * 1048576}). */
     final long capacityInBytes;
+    /** Total number of 1 MB segments in the native region (immutable after construction). */
+    private final int segmentCount;
     /** Base address of the native region returned by {@link #allocate(long)}. */
     final long baseAddress;
     /** Maximum size of a single memory block in bytes, rounded up to a multiple of {@link #MIN_BLOCK_SIZE}. */
@@ -763,27 +791,32 @@ abstract class AbstractOffHeapCache<K, V> extends AbstractCache<K, V> {
 
     // --- statistics ------------------------------------------------------------------------
 
-    // LongAdder (rather than AtomicLong) because these counters are write-heavy on the hot
-    // get/put/evict paths and only read in stats().
+    // LongAdder (rather than AtomicLong) for write-heavy monotonic counters outside install/free.
     private final LongAdder hitCount = new LongAdder();
     private final LongAdder missCount = new LongAdder();
     private final LongAdder putCount = new LongAdder();
-    private final LongAdder evictionCount = new LongAdder();
-    private final LongAdder evictionCountFromDisk = new LongAdder();
-    private final LongAdder totalOccupiedMemorySize = new LongAdder();
-    private final LongAdder totalDataSize = new LongAdder();
-    private final LongAdder dataSizeOnDisk = new LongAdder();
-    private final LongAdder sizeOnDisk = new LongAdder();
-    /**
-     * Live entries, maintained by install/free; read by size() and stats() instead of
-     * entries.size(). ConcurrentHashMap updates its own count only after a compute has linked the
-     * node and reorganized its bin, so a failure there (e.g. a key whose compareTo throws while an
-     * overlong bin is treeified) leaves that count permanently off by the linked entry.
-     */
-    private final LongAdder entryCount = new LongAdder();
     // Named after the OffHeapCacheStats components they populate.
     private final LongAdder putCountToDisk = new LongAdder();
     private final LongAdder hitCountFromDisk = new LongAdder();
+
+    // Orthogonal AtomicLong gauges maintained by install/free (never allocate cells, so they
+    // cannot throw OutOfMemoryError mid-retirement, cannot mask slot-release failures, and keep
+    // memory vs. disk counts strictly separate so concurrent disk activity never skews vacate).
+    private final AtomicLong evictionCount = new AtomicLong();
+    private final AtomicLong evictionCountFromDisk = new AtomicLong();
+    private final AtomicLong totalOccupiedMemorySize = new AtomicLong();
+    private final AtomicLong dataSizeInMemory = new AtomicLong();
+    private final AtomicLong dataSizeOnDisk = new AtomicLong();
+    /**
+     * Live memory-resident entries, maintained by install/free; read by size(), stats(), and
+     * evictLeastRecentlyAccessed() instead of entries.size(). ConcurrentHashMap updates its own
+     * count only after a compute has linked the node and reorganized its bin, so a failure there
+     * (e.g. a key whose compareTo throws while an overlong bin is treeified) leaves that count
+     * permanently off by the linked entry.
+     */
+    private final AtomicLong sizeInMemory = new AtomicLong();
+    /** Live disk-backed entries, maintained by install/free. */
+    private final AtomicLong sizeOnDisk = new AtomicLong();
 
     private final TimingStats writeToDiskTimes = new TimingStats();
     private final TimingStats readFromDiskTimes = new TimingStats();
@@ -810,14 +843,20 @@ abstract class AbstractOffHeapCache<K, V> extends AbstractCache<K, V> {
     /** Optional predicate deciding when a disk read is promoted back into memory; {@code null} disables promotion. */
     final TriPredicate<ActivityPrint, Integer, Long> testerForLoadingItemFromDiskToMemory;
     /** Optional per-put routing function returning 0 (memory, disk fallback), 1 (memory only), or 2 (disk only). */
-    final TriFunction<K, V, Integer, Integer> storeSelector;
+    final TriFunction<? super K, ? super V, Integer, Integer> storeSelector;
     /** Store reads are timed for the timing statistics AND for the promotion tester's read-time argument. */
     private final boolean measureStoreReadTime;
     /** A custom decoder can modify its input. Built-in readers leave the bytes intact for promotion. */
     private final boolean protectPromotionBytes;
+    /**
+     * Latched to {@code true} once any entry with a finite TTL or idle timeout is put (or when a
+     * promotion predicate is configured). Lets periodic and vacate sweeps skip traversing the map
+     * when no entry can expire.
+     */
+    private volatile boolean hasExpiringEntries;
 
-    private ScheduledFuture<?> maintenanceFuture;
-    private Thread shutdownHook;
+    private volatile ScheduledFuture<?> maintenanceFuture;
+    private volatile Thread shutdownHook;
 
     // ------------------------------------------------------------------------------ construction
 
@@ -872,8 +911,9 @@ abstract class AbstractOffHeapCache<K, V> extends AbstractCache<K, V> {
     protected AbstractOffHeapCache(final int capacityInMB, final int maxBlockSize, final long evictDelay, final long defaultLiveTime,
             final long defaultMaxIdleTime, final float vacatingFactor, final BiConsumer<? super V, ByteArrayOutputStream> serializer,
             final BiFunction<byte[], Type<V>, ? extends V> deserializer, final OffHeapStore<K> offHeapStore, final boolean statsTimeOnDisk,
-            final TriPredicate<ActivityPrint, Integer, Long> testerForLoadingItemFromDiskToMemory, final TriFunction<K, V, Integer, Integer> storeSelector,
-            final Logger logger) throws IllegalArgumentException, OutOfMemoryError, RejectedExecutionException, IllegalStateException {
+            final TriPredicate<ActivityPrint, Integer, Long> testerForLoadingItemFromDiskToMemory,
+            final TriFunction<? super K, ? super V, Integer, Integer> storeSelector, final Logger logger)
+            throws IllegalArgumentException, OutOfMemoryError, RejectedExecutionException, IllegalStateException {
         super(defaultLiveTime, defaultMaxIdleTime);
 
         N.checkArgPositive(capacityInMB, cs.capacityInMB);
@@ -881,6 +921,7 @@ abstract class AbstractOffHeapCache<K, V> extends AbstractCache<K, V> {
         N.checkArgument(vacatingFactor >= 0f && vacatingFactor <= 1f, "vacatingFactor must be in the range [0.0, 1.0]: {}", vacatingFactor);
 
         this.logger = N.checkArgNotNull(logger, cs.logger);
+        segmentCount = capacityInMB;
         capacityInBytes = capacityInMB * (1024L * 1024L);
         this.maxBlockSize = roundUpToMinBlock(maxBlockSize);
         this.vacatingFactor = vacatingFactor == 0f ? DEFAULT_VACATING_FACTOR : vacatingFactor;
@@ -899,11 +940,13 @@ abstract class AbstractOffHeapCache<K, V> extends AbstractCache<K, V> {
         this.storeSelector = storeSelector;
         measureStoreReadTime = statsTimeOnDisk || testerForLoadingItemFromDiskToMemory != null;
         protectPromotionBytes = deserializer != null && testerForLoadingItemFromDiskToMemory != null;
+        // Conservatively enable expiry sweeps whenever a promotion callback receives ActivityPrint.
+        hasExpiringEntries = testerForLoadingItemFromDiskToMemory != null;
 
         // Segments are created lazily on first dedication so large caches do not allocate
         // capacityInMB Segment + BitSet objects upfront.
-        segments = new Segment[(int) (capacityInBytes / SEGMENT_SIZE)];
-        dedicatedSegments = new BitSet(segments.length);
+        segments = new Segment[segmentCount];
+        dedicatedSegments = new BitSet(segmentCount);
 
         // One head and one tail reference per possible size class (up to 16384 per cache).
         vacancyHeads = new Segment[this.maxBlockSize / MIN_BLOCK_SIZE];
@@ -916,13 +959,11 @@ abstract class AbstractOffHeapCache<K, V> extends AbstractCache<K, V> {
         // (close() is not reachable for a half-constructed instance), so release everything
         // acquired so far before propagating.
         try {
-            if (evictDelay > 0) {
-                maintenanceFuture = SCHEDULED_EXECUTOR.scheduleWithFixedDelay(this::runMaintenance, evictDelay, evictDelay, TimeUnit.MILLISECONDS);
-            }
-
-            // The JVM retains each hook for the cache's lifetime. Do not capture the request
-            // that happened to construct it in an inherited thread-local variable.
-            shutdownHook = cacheThread().name("abacus-offheap-cache-shutdown").unstarted(() -> {
+            // Register the shutdown hook before scheduling periodic maintenance so that a
+            // JVM-shutdown rejection never leaves a live maintenance task racing with cleanup.
+            // The JVM retains each hook for the cache's lifetime; do not capture the creating
+            // thread's inherited thread-locals.
+            final Thread hook = cacheThread().name("abacus-offheap-cache-shutdown").unstarted(() -> {
                 try {
                     logger.info("Closing off-heap cache on JVM shutdown");
                 } finally {
@@ -930,21 +971,62 @@ abstract class AbstractOffHeapCache<K, V> extends AbstractCache<K, V> {
                 }
             });
 
-            Runtime.getRuntime().addShutdownHook(shutdownHook);
+            // Assign shutdownHook before registration so if JVM shutdown immediately fires hook -> close(),
+            // removeShutdownHook() sees it cleanly; cleared if addShutdownHook throws.
+            shutdownHook = hook;
+            try {
+                Runtime.getRuntime().addShutdownHook(hook);
+            } catch (final Throwable t) {
+                shutdownHook = null;
+                throw t;
+            }
+
+            if (evictDelay > 0) {
+                final ScheduledFuture<?> future = SCHEDULED_EXECUTOR.scheduleWithFixedDelay(this::runMaintenance, evictDelay, evictDelay,
+                        TimeUnit.MILLISECONDS);
+                // Publish under lifecycleLock so a racing JVM shutdown hook calling close() cannot miss cancelling it.
+                lifecycleLock.writeLock().lock();
+                try {
+                    if (closed) {
+                        future.cancel(true);
+                    } else {
+                        maintenanceFuture = future;
+                    }
+                } finally {
+                    lifecycleLock.writeLock().unlock();
+                }
+            }
         } catch (final Throwable initFailure) {
             // Even an undeclared checked failure must release the native allocation before it escapes.
+            // Acquire the exclusive lifecycle lock and check !closed so a racing shutdown hook that
+            // already ran close() does not cause double deallocate() or double offHeapStore.close().
             Throwable failure = initFailure;
-            failure = runCleanupStep(failure, () -> {
-                if (maintenanceFuture != null) {
-                    maintenanceFuture.cancel(true);
+            lifecycleLock.writeLock().lock();
+            try {
+                if (!closed) {
+                    closed = true;
+                    failure = runCleanupStep(failure, () -> {
+                        if (maintenanceFuture != null) {
+                            maintenanceFuture.cancel(true);
+                            maintenanceFuture = null;
+                        }
+                    });
+                    failure = runCleanupStep(failure, this::removeShutdownHook);
+                    failure = runCleanupStep(failure, this::deallocate);
+                    runCleanupStep(failure, () -> {
+                        if (offHeapStore != null) {
+                            offHeapStore.close();
+                        }
+                    });
+                } else if (maintenanceFuture != null) {
+                    runCleanupStep(failure, () -> {
+                        maintenanceFuture.cancel(true);
+                        maintenanceFuture = null;
+                    });
                 }
-            });
-            failure = runCleanupStep(failure, this::deallocate);
-            runCleanupStep(failure, () -> {
-                if (offHeapStore != null) {
-                    offHeapStore.close();
-                }
-            });
+            } finally {
+                lifecycleLock.writeLock().unlock();
+            }
 
             throw initFailure;
         }
@@ -1075,9 +1157,9 @@ abstract class AbstractOffHeapCache<K, V> extends AbstractCache<K, V> {
 
             Entry<V> entry = entries.get(key);
 
-            // Outcome flags resolved under the entry monitor; map updates that would acquire a
-            // map bin lock are deferred until after the monitor is released (lock order: bin ->
-            // entry monitor, never the reverse).
+            // Outcome flags resolved under the entry's shared read hold; map updates that acquire
+            // a map bin lock are deferred until after the hold is released (lock order: bin ->
+            // entry write hold, never the reverse).
             FreeCause missCause = null;
             byte[] bytes = null;
             long storeReadMillis = -1L;
@@ -1088,20 +1170,24 @@ abstract class AbstractOffHeapCache<K, V> extends AbstractCache<K, V> {
                     return null;
                 }
 
-                boolean retired = false;
+                if (!entry.tryBeginRead()) {
+                    // Retired between the map lookup and the read hold by a same-key put, promotion,
+                    // or removal: read whatever now maps the key, so a key that stays mapped never reads as a miss.
+                    entry = successorOf(key, entry);
+                    continue;
+                }
 
-                synchronized (entry) {
-                    if (entry.freed) {
-                        retired = true;
-                    } else if (entry.activityPrint.isExpired()) {
+                try {
+                    if (entry.isExpired()) {
                         missCause = FreeCause.EXPIRED;
                     } else if (entry.isMemory()) {
                         bytes = new byte[entry.size];
                         copyEntryFromMemory(entry, bytes);
                         entry.touch();
                     } else {
-                        // The store fetch must stay inside the monitor: every path that overwrites or
-                        // removes this entry's bytes holds this monitor first, so bytes read here are
+                        // The store fetch runs under the entry's shared read hold: multiple concurrent
+                        // readers proceed in parallel while every path that overwrites or removes this
+                        // entry's bytes takes the exclusive write hold first, so bytes read here are
                         // guaranteed to be this entry's own.
                         final long startedAt = measureStoreReadTime ? System.nanoTime() : 0L;
                         final byte[] storeBytes = offHeapStore.get(key);
@@ -1124,28 +1210,34 @@ abstract class AbstractOffHeapCache<K, V> extends AbstractCache<K, V> {
                             entry.touch();
                         }
                     }
+                } finally {
+                    entry.endRead();
                 }
 
-                if (!retired) {
-                    break;
+                if (missCause != null) {
+                    if (statsTimeOnDisk && storeReadMillis >= 0) {
+                        readFromDiskTimes.record(storeReadMillis);
+                        storeReadMillis = -1L;
+                    }
+                    final Entry<V> refreshed = removeIfCurrent(key, entry, missCause);
+                    if (refreshed != null) {
+                        // A concurrent reader refreshed this entry's idle timestamp before
+                        // removeIfCurrent acquired its write hold, keeping it live (or promoting it).
+                        // Re-read instead of reporting a false miss.
+                        entry = refreshed;
+                        missCause = null;
+                        continue;
+                    }
+                    missCount.increment();
+                    return null;
                 }
 
-                // Retired between the map lookup and the monitor by a same-key put, promotion, or
-                // removal: read whatever now maps the key, so a key that stays mapped never reads as a miss.
-                entry = successorOf(key, entry);
+                break;
             }
 
             if (statsTimeOnDisk && storeReadMillis >= 0) {
                 readFromDiskTimes.record(storeReadMillis);
             }
-
-            if (missCause != null) {
-                removeIfCurrent(key, entry, missCause);
-                missCount.increment();
-                return null;
-            }
-
-            hitCount.increment();
 
             final boolean readFromDisk = !entry.isMemory();
             // A custom deserializer is allowed to decode in place. Preserve the pristine store
@@ -1157,9 +1249,11 @@ abstract class AbstractOffHeapCache<K, V> extends AbstractCache<K, V> {
                     && canEverFitInMemory(entry.size) ? bytes.clone() : bytes;
             final V value = deserializeValue(bytesToDeserialize, entry.type);
 
+            // Count hits only once the value has been successfully reconstructed so a throwing or
+            // null-returning deserializer is never classified as a hit (matching hitCountFromDisk).
+            hitCount.increment();
+
             if (readFromDisk) {
-                // Counted only once the value has actually been reconstructed; a throwing
-                // deserializer is not a successful disk read.
                 hitCountFromDisk.increment();
                 maybePromoteToMemory(key, entry, bytes, storeReadMillis);
             }
@@ -1179,16 +1273,14 @@ abstract class AbstractOffHeapCache<K, V> extends AbstractCache<K, V> {
      * @throws RuntimeException if the promotion predicate or native-memory copy throws an unchecked exception
      */
     private void maybePromoteToMemory(final K key, final Entry<V> diskEntry, final byte[] bytes, final long storeReadMillis) throws RuntimeException {
-        // A value the storeSelector routed disk-only must stay on disk: honor that put-time decision
-        // before consulting the promotion predicate (which then never sees such entries).
-        if (testerForLoadingItemFromDiskToMemory == null || diskEntry.diskOnly || diskEntry.freed
+        // A value the storeSelector routed disk-only, or one that can never fit in the native
+        // region, must stay on disk: skip consulting the promotion predicate for doomed promotions.
+        if (testerForLoadingItemFromDiskToMemory == null || diskEntry.diskOnly || diskEntry.freed || !canEverFitInMemory(diskEntry.size)
                 || !testerForLoadingItemFromDiskToMemory.test(diskEntry.activityPrint, diskEntry.size, Math.max(0L, storeReadMillis))) {
             return;
         }
 
-        // A value that can never be placed in the region would make the slot allocation attempt
-        // doomed (and allocator-lock-heavy); skip it, mirroring doPut's guard.
-        if (diskEntry.activityPrint.isExpired() || !canEverFitInMemory(diskEntry.size)) {
+        if (diskEntry.isExpired()) {
             return;
         }
 
@@ -1244,25 +1336,29 @@ abstract class AbstractOffHeapCache<K, V> extends AbstractCache<K, V> {
                     }
 
                     synchronized (diskEntry) {
-                        // Allocation, copying, or waiting for this key can outlast either deadline.
-                        // Recheck after prior readers finish, before installing the value.
-                        if (diskEntry.freed || diskEntry.activityPrint.isExpired()) {
-                            return current;
-                        }
+                        diskEntry.lockWrite();
+                        try {
+                            // Allocation, copying, or waiting for this key can outlast either deadline.
+                            // Recheck after prior readers finish, before installing the value.
+                            if (diskEntry.freed || diskEntry.isExpired()) {
+                                return current;
+                            }
 
-                        // Transfer the live activity record under the disk entry's monitor. Only the
-                        // new mapping can update it after publication. Its identity lets clear()
-                        // follow a promotion while still distinguishing a concurrent replacement put.
-                        final Entry<V> memoryEntry = new Entry<>(diskEntry.type, size, diskEntry.activityPrint, firstSlot, extraSlots);
-                        // Account for the replacement before retiring the disk entry: install's only
-                        // failure, an OutOfMemoryError growing a counter, then leaves the disk entry
-                        // and its store bytes intact. A retirement that fails (an Error from the
-                        // store's remove) aborts the compute, and the catch below discards the
-                        // installed but unlinked entry.
-                        install(memoryEntry);
-                        installed[0] = memoryEntry;
-                        free(k, diskEntry, FreeCause.REPLACED, true);
-                        return memoryEntry;
+                            // Transfer the live activity record under the disk entry's exclusive write hold.
+                            // Only the new mapping can update it after publication. Its identity lets clear()
+                            // follow a promotion while still distinguishing a concurrent replacement put.
+                            final Entry<V> memoryEntry = new Entry<>(diskEntry.type, size, diskEntry.activityPrint, firstSlot, extraSlots);
+                            // Account for the replacement before retiring the disk entry so any failure leaves
+                            // the disk entry and its store bytes intact. A retirement that fails (an Error from
+                            // the store's remove) aborts the compute, and the catch below discards the
+                            // installed but unlinked entry.
+                            install(memoryEntry);
+                            installed[0] = memoryEntry;
+                            free(k, diskEntry, FreeCause.REPLACED, true);
+                            return memoryEntry;
+                        } finally {
+                            diskEntry.unlockWrite();
+                        }
                     }
                 });
             } catch (final Throwable e) {
@@ -1408,6 +1504,9 @@ abstract class AbstractOffHeapCache<K, V> extends AbstractCache<K, V> {
         // ActivityPrint rejects values <= 0, so translate to Long.MAX_VALUE.
         final long effectiveLiveTime = liveTime > 0 ? liveTime : Long.MAX_VALUE;
         final long effectiveMaxIdleTime = maxIdleTime > 0 ? maxIdleTime : Long.MAX_VALUE;
+        if ((effectiveLiveTime != Long.MAX_VALUE || effectiveMaxIdleTime != Long.MAX_VALUE) && !hasExpiringEntries) {
+            hasExpiringEntries = true;
+        }
 
         // Both default readers use this recorded type. The type registry may resolve a date
         // subclass to its JDK base class even when the writer saw the original subclass.
@@ -1472,6 +1571,16 @@ abstract class AbstractOffHeapCache<K, V> extends AbstractCache<K, V> {
                             buffer);
 
                     try {
+                        // Release the pooled serialization buffer before entering the map compute (which may
+                        // contend on a bin lock or remove a prior disk entry on I/O). Kept inside the try block
+                        // with os nulled first so an OOM in Objectory.recycle still releases entry's native slots
+                        // and never double-recycles in finally.
+                        if (os != null) {
+                            final ByteArrayOutputStream toRecycle = os;
+                            os = null;
+                            Objectory.recycle(toRecycle);
+                        }
+
                         entries.compute(key, (k, old) -> {
                             installReplacement(k, old, entry, state);
                             return entry;
@@ -1507,7 +1616,15 @@ abstract class AbstractOffHeapCache<K, V> extends AbstractCache<K, V> {
             if (canBeStoredToDisk) {
                 // A store can retain the array. Never pass a pooled serializer buffer or the
                 // caller's mutable array, even when it already has exactly the required length.
-                final byte[] bytes = source == null ? bufferBytes(buffer, size) : N.copyOfRange(source, bytesOffset, bytesOffset + size);
+                final byte[] bytes = source == null ? bufferBytes(buffer, size)
+                        : (size == 0 ? N.EMPTY_BYTE_ARRAY : N.copyOfRange(source, bytesOffset, bytesOffset + size));
+
+                if (os != null) {
+                    final ByteArrayOutputStream toRecycle = os;
+                    os = null;
+                    Objectory.recycle(toRecycle);
+                }
+
                 if (putToDisk(key, type, bytes, effectiveLiveTime, effectiveMaxIdleTime, selectedStore == STORE_DISK_ONLY)) {
                     return true;
                 }
@@ -1616,35 +1733,40 @@ abstract class AbstractOffHeapCache<K, V> extends AbstractCache<K, V> {
                     // the prior's readers for the write AND the retirement, so they either complete
                     // before the overwrite or observe the entry as freed.
                     synchronized (old) {
-                        if (!timedStorePut(k, bytesToStore, state)) {
-                            return old;
-                        }
-
+                        old.lockWrite();
                         try {
-                            final Entry<V> entry = new Entry<>(type, size, liveTime, maxIdleTime, diskOnly);
-                            // The bytes now belong to the new entry; do not remove them.
-                            free(k, old, FreeCause.REPLACED, false);
-                            install(entry);
-                            state.installed = entry;
-                            return entry;
-                        } catch (final Throwable e) {
-                            // The store write above already replaced old's bytes, so old must not stay
-                            // mapped. Keeping it (as the memory-prior branch does) would serve the
-                            // failed put's bytes under old's type/size/TTL: a wrong value for an equal
-                            // size, an IllegalStateException on every read otherwise. Retire old
-                            // together with those bytes (a miss) and rethrow once the compute is done.
-                            retireOverwrittenDiskEntry(k, old, e);
-
-                            if (!old.freed) {
-                                // Defensive: the store-free retirement (free(..., false)) has no
-                                // failing step before it marks old freed, and recording the orphaned
-                                // key runs only after it. Should old still be live, abort with the
-                                // mapping unchanged rather than drop a live entry.
-                                rethrowUnchecked(e);
+                            if (!timedStorePut(k, bytesToStore, state)) {
+                                return old;
                             }
 
-                            state.deferredFailure = e;
-                            return null;
+                            try {
+                                final Entry<V> entry = new Entry<>(type, size, liveTime, maxIdleTime, diskOnly);
+                                // The bytes now belong to the new entry; do not remove them.
+                                free(k, old, FreeCause.REPLACED, false);
+                                install(entry);
+                                state.installed = entry;
+                                return entry;
+                            } catch (final Throwable e) {
+                                // The store write above already replaced old's bytes, so old must not stay
+                                // mapped. Keeping it (as the memory-prior branch does) would serve the
+                                // failed put's bytes under old's type/size/TTL: a wrong value for an equal
+                                // size, an IllegalStateException on every read otherwise. Retire old
+                                // together with those bytes (a miss) and rethrow once the compute is done.
+                                retireOverwrittenDiskEntry(k, old, e);
+
+                                if (!old.freed) {
+                                    // Defensive: the store-free retirement (free(..., false)) has no
+                                    // failing step before it marks old freed, and recording the orphaned
+                                    // key runs only after it. Should old still be live, abort with the
+                                    // mapping unchanged rather than drop a live entry.
+                                    rethrowUnchecked(e);
+                                }
+
+                                state.deferredFailure = e;
+                                return null;
+                            }
+                        } finally {
+                            old.unlockWrite();
                         }
                     }
                 } else {
@@ -1825,11 +1947,11 @@ abstract class AbstractOffHeapCache<K, V> extends AbstractCache<K, V> {
 
         while (entry != null) {
             if (!entry.freed) {
-                if (!entry.activityPrint.isExpired()) {
+                if (!entry.isExpired()) {
                     return true;
                 }
 
-                // Read without the entry's monitor, so a same-key put may have retired this entry
+                // Read without the entry's lock, so a same-key put may have retired this entry
                 // between the freed check and the expiry check. An entry still unfreed after it was
                 // seen expired was still mapped then (a retirement sets freed before it unlinks), so
                 // the key really was absent; a retired one is replaced by whatever now maps the key.
@@ -1892,9 +2014,10 @@ abstract class AbstractOffHeapCache<K, V> extends AbstractCache<K, V> {
         return currentEntryCount();
     }
 
-    /** The live-entry gauge, clamped to the int range; LongAdder.sum() is not an atomic snapshot and can transiently read below zero. */
+    /** The live-entry gauge (memory + disk), clamped to the int range. */
     private int currentEntryCount() {
-        return (int) Math.min(Math.max(0L, entryCount.sum()), Integer.MAX_VALUE);
+        final long total = Math.max(0L, sizeInMemory.get()) + Math.max(0L, sizeOnDisk.get());
+        return (int) Math.min(total, Integer.MAX_VALUE);
     }
 
     /**
@@ -1928,18 +2051,15 @@ abstract class AbstractOffHeapCache<K, V> extends AbstractCache<K, V> {
         try {
             assertNotClosed();
 
-            try {
-                entries.forEach(this::removeMapping);
-                reclaimEmptySegments();
-            } catch (final Throwable e) {
-                // Reclaim any segments emptied before the failure and retry orphaned store bytes
-                // even when a live entry cannot be removed.
-                suppressCleanupFailure(e, this::reclaimEmptySegments);
-                suppressCleanupFailure(e, this::retryOrphanedStoreKeys);
-                throw e;
-            }
+            // Run each cleanup step once in order, retaining the first failure and attaching later ones
+            // as suppressed so a reclaimEmptySegments() failure never runs reclamation a second time.
+            Throwable failure = runCleanupStep(null, () -> entries.forEach(this::removeMapping));
+            failure = runCleanupStep(failure, this::reclaimEmptySegments);
+            failure = runCleanupStep(failure, this::retryOrphanedStoreKeys);
 
-            retryOrphanedStoreKeys();
+            if (failure != null) {
+                rethrowUnchecked(failure);
+            }
         } finally {
             lifecycleLock.readLock().unlock();
         }
@@ -2011,6 +2131,7 @@ abstract class AbstractOffHeapCache<K, V> extends AbstractCache<K, V> {
             failure = runCleanupStep(failure, () -> {
                 if (maintenanceFuture != null) {
                     maintenanceFuture.cancel(true);
+                    maintenanceFuture = null;
                 }
             });
             failure = runCleanupStep(failure, this::removeShutdownHook);
@@ -2153,14 +2274,17 @@ abstract class AbstractOffHeapCache<K, V> extends AbstractCache<K, V> {
         // (clamped to Integer.MAX_VALUE for very large caches) - an upper bound on entry count.
         final int capacity = (int) Math.min(capacityInBytes / MIN_BLOCK_SIZE, Integer.MAX_VALUE);
 
-        // LongAdder.sum() is not an atomic snapshot; clamp the up-and-down gauges to >= 0 so a
-        // transiently observed decrement-without-increment cannot make the stats record throw.
-        final long gets = hits > Long.MAX_VALUE - misses ? Long.MAX_VALUE : hits + misses;
+        final long memEntries = Math.max(0L, sizeInMemory.get());
+        final long diskEntries = Math.max(0L, sizeOnDisk.get());
+        final int currentSize = (int) Math.min(memEntries + diskEntries, Integer.MAX_VALUE);
+        final long memData = Math.max(0L, dataSizeInMemory.get());
+        final long diskData = Math.max(0L, dataSizeOnDisk.get());
+        final long totalData = memData > Long.MAX_VALUE - diskData ? Long.MAX_VALUE : memData + diskData;
+        final long gets = hits >= 0L && misses >= 0L && hits > Long.MAX_VALUE - misses ? Long.MAX_VALUE : hits + misses;
 
-        return new OffHeapCacheStats(capacity, currentEntryCount(), Math.max(0L, sizeOnDisk.sum()), putCount.sum(), putCountToDisk.sum(), gets, hits,
-                hitCountFromDisk.sum(), misses, evictionCount.sum(), evictionCountFromDisk.sum(), capacityInBytes, Math.max(0L, totalOccupiedMemorySize.sum()),
-                Math.max(0L, totalDataSize.sum()), Math.max(0L, dataSizeOnDisk.sum()), writeToDiskTimes.snapshot(), readFromDiskTimes.snapshot(), SEGMENT_SIZE,
-                snapshotOccupiedSlots());
+        return new OffHeapCacheStats(capacity, currentSize, diskEntries, putCount.sum(), putCountToDisk.sum(), gets, hits, hitCountFromDisk.sum(), misses,
+                evictionCount.get(), evictionCountFromDisk.get(), capacityInBytes, Math.max(0L, totalOccupiedMemorySize.get()), totalData, diskData,
+                writeToDiskTimes.snapshot(), readFromDiskTimes.snapshot(), SEGMENT_SIZE, snapshotOccupiedSlots());
     }
 
     // -------------------------------------------------------------------------- entry lifecycle
@@ -2168,51 +2292,23 @@ abstract class AbstractOffHeapCache<K, V> extends AbstractCache<K, V> {
     /**
      * Single accounting site for an entry entering the cache. Called only inside the map's
      * per-key compute, immediately before the entry is returned as the new mapping.
+     * Package-private so tests can simulate post-allocation failures without mutating final fields.
      */
-    private void install(final Entry<V> entry) {
-        final boolean isMemory = entry.isMemory();
-        final long occupied = isMemory ? occupiedMemoryOf(entry.size) : 0L;
-        int stage = 0;
-
-        try {
-            if (isMemory) {
-                totalOccupiedMemorySize.add(occupied);
-                stage = 1;
-            } else {
-                sizeOnDisk.increment();
-                stage = 2;
-                dataSizeOnDisk.add(entry.size);
-                stage = 3;
-            }
-
-            totalDataSize.add(entry.size);
-            stage = 4;
-            entryCount.increment();
-        } catch (final Throwable e) {
-            // Roll back partial LongAdder updates if cell allocation throws OutOfMemoryError.
-            if (stage >= 4) {
-                totalDataSize.add(-entry.size);
-            }
-            if (isMemory) {
-                if (stage >= 1) {
-                    totalOccupiedMemorySize.add(-occupied);
-                }
-            } else {
-                if (stage >= 3) {
-                    dataSizeOnDisk.add(-entry.size);
-                }
-                if (stage >= 2) {
-                    sizeOnDisk.decrement();
-                }
-            }
-            throw e;
+    void install(final Entry<V> entry) {
+        if (entry.isMemory()) {
+            totalOccupiedMemorySize.addAndGet(occupiedMemoryOf(entry.size));
+            dataSizeInMemory.addAndGet(entry.size);
+            sizeInMemory.incrementAndGet();
+        } else {
+            dataSizeOnDisk.addAndGet(entry.size);
+            sizeOnDisk.incrementAndGet();
         }
     }
 
     /**
      * Single accounting-and-release site for an entry leaving the cache. Marks the entry freed
-     * under its monitor (excluding in-flight readers), releases its memory slots or disk bytes,
-     * and reverses the counters that {@link #install(Entry)} updated.
+     * under its exclusive write hold (excluding in-flight readers), releases its memory slots or
+     * disk bytes, and reverses the counters that {@link #install(Entry)} updated.
      *
      * <p>An exception from the store's {@code remove} is logged and the entry is freed anyway.
      * Unless closing, the cache records the key so it can retry the removal later.
@@ -2240,61 +2336,50 @@ abstract class AbstractOffHeapCache<K, V> extends AbstractCache<K, V> {
         Throwable releaseFailure = null;
 
         synchronized (entry) {
-            if (entry.freed) {
-                return;
-            }
-
-            if (entry.isMemory()) {
-                // Marked before the release: the slots go back to the allocator here, so the entry
-                // must never be read again, even if releasing them fails part-way.
-                entry.freed = true;
-
-                try {
-                    releaseSlots(entry);
-                } catch (final Throwable e) {
-                    // Once marked freed, the entry is skipped by every later free(), so the
-                    // accounting below must still run or size() and the memory gauges stay inflated
-                    // forever. Rethrown after it.
-                    releaseFailure = e;
+            entry.lockWrite();
+            try {
+                if (entry.freed) {
+                    return;
                 }
-            } else {
-                if (removeDiskBytes) {
+
+                if (entry.isMemory()) {
+                    // Marked before the release: the slots go back to the allocator here, so the entry
+                    // must never be read again, even if releasing them fails part-way.
+                    entry.freed = true;
+
                     try {
-                        offHeapStore.remove(key);
-                    } catch (final Exception e) {
-                        // Once the mapping is retired, only this record lets clear/close find the
-                        // bytes again. A retry checks ownership before deleting a reused key.
-                        if (!closed) {
-                            recordOrphanedStoreKeyAfter(key, e);
-                        }
-                        logger.warn("Failed to remove the backing bytes of an off-heap cache entry from the OffHeapStore", e);
+                        releaseSlots(entry);
+                    } catch (final Throwable e) {
+                        // Once marked freed, the entry is skipped by every later free(), so the
+                        // accounting below must still run or size() and the memory gauges stay inflated
+                        // forever. Rethrown after it.
+                        releaseFailure = e;
                     }
+                } else {
+                    if (removeDiskBytes) {
+                        try {
+                            offHeapStore.remove(key);
+                        } catch (final Exception e) {
+                            // Once the mapping is retired, only this record lets clear/close find the
+                            // bytes again. A retry checks ownership before deleting a reused key.
+                            if (!closed) {
+                                recordOrphanedStoreKeyAfter(key, e);
+                            }
+                            logger.warn("Failed to remove the backing bytes of an off-heap cache entry from the OffHeapStore", e);
+                        }
+                    }
+
+                    // Marked only after the store call returns. An Error from it aborts the caller's
+                    // compute, which keeps this entry mapped; marking it first would strand a freed
+                    // entry in the map, invisible to reads and skipped by every later sweep.
+                    entry.freed = true;
                 }
-
-                // Marked only after the store call returns. An Error from it aborts the caller's
-                // compute, which keeps this entry mapped; marking it first would strand a freed
-                // entry in the map, invisible to reads and skipped by every later sweep.
-                entry.freed = true;
+            } finally {
+                entry.unlockWrite();
             }
         }
 
-        if (entry.isMemory()) {
-            totalOccupiedMemorySize.add(-occupiedMemoryOf(entry.size));
-        } else {
-            sizeOnDisk.decrement();
-            dataSizeOnDisk.add(-entry.size);
-        }
-
-        totalDataSize.add(-entry.size);
-        entryCount.decrement();
-
-        if (cause == FreeCause.EXPIRED || cause == FreeCause.EVICTED) {
-            evictionCount.increment();
-
-            if (!entry.isMemory()) {
-                evictionCountFromDisk.increment();
-            }
-        }
+        recordFreeAccounting(entry, cause);
 
         if (releaseFailure != null) {
             rethrowUnchecked(releaseFailure);
@@ -2302,37 +2387,76 @@ abstract class AbstractOffHeapCache<K, V> extends AbstractCache<K, V> {
     }
 
     /**
+     * Reverses the live gauges updated by {@link #install(Entry)} and increments eviction counters.
+     * Allocation-free ({@link AtomicLong}), so freeing can never fail on counter growth or mask a
+     * slot-release failure. Package-private so concurrency tests can pause right after retirement.
+     */
+    void recordFreeAccounting(final Entry<V> entry, final FreeCause cause) {
+        if (entry.isMemory()) {
+            totalOccupiedMemorySize.addAndGet(-occupiedMemoryOf(entry.size));
+            dataSizeInMemory.addAndGet(-entry.size);
+            sizeInMemory.decrementAndGet();
+        } else {
+            dataSizeOnDisk.addAndGet(-entry.size);
+            sizeOnDisk.decrementAndGet();
+        }
+
+        if (cause == FreeCause.EXPIRED || cause == FreeCause.EVICTED) {
+            evictionCount.incrementAndGet();
+
+            if (!entry.isMemory()) {
+                evictionCountFromDisk.incrementAndGet();
+            }
+        }
+    }
+
+    /**
      * Atomically removes the mapping if it still points at {@code entry}, freeing it inside the
      * map's per-key compute so the entry's store-byte removal is serialized (by the bin lock)
      * with any concurrent same-key disk write. Expiration candidates are checked again under the
-     * entry monitor, after any preceding read has had a chance to refresh its idle timestamp.
+     * entry's exclusive write hold, after any preceding read has had a chance to refresh its idle timestamp.
+     *
+     * @return the live entry to re-read if {@code cause == FreeCause.EXPIRED} and a concurrent reader
+     *         refreshed {@code entry}'s idle time before retirement (preserving it or promoting it);
+     *         {@code null} otherwise
      */
-    private void removeIfCurrent(final K key, final Entry<V> entry, final FreeCause cause) {
-        entries.computeIfPresent(key, (k, current) -> {
+    private Entry<V> removeIfCurrent(final K key, final Entry<V> entry, final FreeCause cause) {
+        final Entry<V> remaining = entries.computeIfPresent(key, (k, current) -> {
             if (current != entry) {
                 return current;
             }
 
             synchronized (entry) {
-                // An in-flight read may refresh idle time after a sweep selected this entry
-                // but before the sweep acquired its monitor. Retire only a still-expired entry.
-                if (cause == FreeCause.EXPIRED && !entry.activityPrint.isExpired()) {
-                    return current;
-                }
+                entry.lockWrite();
+                try {
+                    // An in-flight read may refresh idle time after a sweep or another reader selected
+                    // this entry but before this call acquired its write hold. Retire only a still-expired entry.
+                    if (cause == FreeCause.EXPIRED && !entry.isExpired()) {
+                        return current;
+                    }
 
-                // A null store read already confirmed absence. Issuing a second I/O could fail
-                // and retain an orphan key even though there are no bytes left to clean up.
-                free(k, entry, cause, cause != FreeCause.STORE_MISS);
-                return null;
+                    // A null store read already confirmed absence. Issuing a second I/O could fail
+                    // and retain an orphan key even though there are no bytes left to clean up.
+                    free(k, entry, cause, cause != FreeCause.STORE_MISS);
+                    return null;
+                } finally {
+                    entry.unlockWrite();
+                }
             }
         });
+
+        if (cause == FreeCause.EXPIRED && remaining != null && (remaining == entry || !entry.isExpired())) {
+            return remaining;
+        }
+
+        return null;
     }
 
     /**
      * Evicts {@code entry} if its key still maps to it and neither its access count nor its access
      * time has changed since the vacate pass's snapshot. Every read touches the entry under its
-     * monitor, incrementing the count (until it saturates) and refreshing the time, so a read that
-     * completed before this removal takes the monitor spares the entry.
+     * shared read hold, incrementing the count (until it saturates) and refreshing the time, so a read
+     * that completed before this removal takes the write hold spares the entry.
      *
      * @param snapshotTimeKey the snapshot's access time as packed: {@code (time - oldest) >>> timeShift}
      */
@@ -2344,14 +2468,19 @@ abstract class AbstractOffHeapCache<K, V> extends AbstractCache<K, V> {
             }
 
             synchronized (entry) {
-                final ActivityPrint activity = entry.activityPrint;
+                entry.lockWrite();
+                try {
+                    final ActivityPrint activity = entry.activityPrint;
 
-                if (activity.getAccessCount() != snapshotAccessCount || (activity.getLastAccessTime() - oldest) >>> timeShift != snapshotTimeKey) {
-                    return current;
+                    if (activity.getAccessCount() != snapshotAccessCount || (activity.getLastAccessTime() - oldest) >>> timeShift != snapshotTimeKey) {
+                        return current;
+                    }
+
+                    free(k, entry, FreeCause.EVICTED, true);
+                    return null;
+                } finally {
+                    entry.unlockWrite();
                 }
-
-                free(k, entry, FreeCause.EVICTED, true);
-                return null;
             }
         });
     }
@@ -2385,7 +2514,11 @@ abstract class AbstractOffHeapCache<K, V> extends AbstractCache<K, V> {
 
         free(key, entry, FreeCause.REMOVED, false);
 
-        if (!entry.isMemory()) {
+        if (entry.isMemory()) {
+            // Reclaim any segment emptied by discarding this never-published memory entry so a
+            // failed compute cannot leave a segment dedicated to an unused size class.
+            reclaimEmptySegments();
+        } else {
             try {
                 removeStoreBytesIfUnowned(key);
             } catch (final Throwable e) {
@@ -2398,14 +2531,14 @@ abstract class AbstractOffHeapCache<K, V> extends AbstractCache<K, V> {
     }
 
     /**
-     * Removes the store bytes held under {@code key} unless a disk mapping owns them. Runs inside
+     * Removes the store bytes held under {@code key} unless a live disk mapping owns them. Runs inside
      * the key's own compute, like every other byte removal, so it cannot clobber bytes that a
-     * concurrent same-key disk put has written; a newer disk mapping owns whatever the store holds
-     * for the key, so only an unmapped or memory-mapped key loses its bytes.
+     * concurrent same-key disk put has written; a live disk mapping owns whatever the store holds
+     * for the key, so only an unmapped, memory-mapped, or already-freed key loses its bytes.
      */
     private void removeStoreBytesIfUnowned(final K key) {
         entries.compute(key, (k, current) -> {
-            if (current == null || current.isMemory()) {
+            if (current == null || current.isMemory() || current.freed) {
                 // Unlike free(), a store failure propagates so the caller can re-record this key.
                 // The compute leaves the mapping unchanged either way.
                 offHeapStore.remove(k);
@@ -2485,6 +2618,7 @@ abstract class AbstractOffHeapCache<K, V> extends AbstractCache<K, V> {
         Throwable firstFailure = null;
         int failedCount = 0;
         int index = 0;
+        boolean aborted = false;
 
         try {
             while (index < keys.size()) {
@@ -2495,6 +2629,7 @@ abstract class AbstractOffHeapCache<K, V> extends AbstractCache<K, V> {
                     try {
                         recordOrphanedStoreKey(key);
                     } catch (final Throwable recordFailure) {
+                        aborted = true;
                         // The bookkeeping failure aborts the retry (the finally re-inserts this key and
                         // the unprocessed ones). So that it does not reach the caller alone, it carries
                         // this key's removal failure and the first earlier Error and other failure
@@ -2521,6 +2656,9 @@ abstract class AbstractOffHeapCache<K, V> extends AbstractCache<K, V> {
                 }
                 index++;
             }
+        } catch (final Throwable e) {
+            aborted = true;
+            throw e;
         } finally {
             synchronized (orphanedStoreKeysLock) {
                 orphanedStoreKeysInRetry -= keys.size();
@@ -2534,11 +2672,16 @@ abstract class AbstractOffHeapCache<K, V> extends AbstractCache<K, V> {
                     }
                 }
 
-                if (orphanedStoreKeysInRetry == 0 && orphanedStoreKeys.isEmpty() && orphanedStoreKeysWarnAt > ORPHANED_STORE_KEYS_WARN_THRESHOLD) {
+                if (!aborted && orphanedStoreKeysInRetry == 0 && orphanedStoreKeys.isEmpty() && orphanedStoreKeysWarnAt > ORPHANED_STORE_KEYS_WARN_THRESHOLD) {
                     // IdentityHashMap.clear() retains its table. Release a large table only after
-                    // recovery so repeated failed retries can still reuse it.
-                    orphanedStoreKeys = Collections.newSetFromMap(new IdentityHashMap<>(1));
-                    orphanedStoreKeysWarnAt = ORPHANED_STORE_KEYS_WARN_THRESHOLD;
+                    // full recovery so repeated failed retries can reuse it, and never let an OOM
+                    // here mask the retry outcome.
+                    try {
+                        orphanedStoreKeys = Collections.newSetFromMap(new IdentityHashMap<>(1));
+                        orphanedStoreKeysWarnAt = ORPHANED_STORE_KEYS_WARN_THRESHOLD;
+                    } catch (final OutOfMemoryError ignored) {
+                        // Keep the existing empty set; a subsequent clear() can shrink it later.
+                    }
                 }
             }
         }
@@ -2573,13 +2716,15 @@ abstract class AbstractOffHeapCache<K, V> extends AbstractCache<K, V> {
         }
 
         for (final K key : keys) {
-            failure = runCleanupStep(failure, () -> {
+            try {
                 try {
                     offHeapStore.remove(key);
                 } catch (final Exception e) {
                     logger.warn("Failed to remove orphaned backing bytes of an off-heap cache key from the OffHeapStore", e);
                 }
-            });
+            } catch (final Throwable e) {
+                failure = mergeFailure(failure, e);
+            }
         }
 
         if (failure != null) {
@@ -2621,7 +2766,7 @@ abstract class AbstractOffHeapCache<K, V> extends AbstractCache<K, V> {
             @Override
             public void accept(final K key, final Entry<V> entry) {
                 if (entry.isMemory()) {
-                    entry.freed = true;
+                    entry.markFreedOnClose();
                 } else {
                     try {
                         free(key, entry, FreeCause.REMOVED, true);
@@ -2651,6 +2796,10 @@ abstract class AbstractOffHeapCache<K, V> extends AbstractCache<K, V> {
      * @return the number of expired entries this sweep found freed (by it or a concurrent removal)
      */
     private int sweepExpiredEntries(final boolean memoryOnly) {
+        if (!hasExpiringEntries) {
+            return 0;
+        }
+
         // ConcurrentHashMap.forEach traverses its nodes directly. An entrySet iterator creates
         // a Map.Entry for every key on every pass, even when nothing has expired.
         final class Sweep implements BiConsumer<K, Entry<V>> {
@@ -2660,7 +2809,7 @@ abstract class AbstractOffHeapCache<K, V> extends AbstractCache<K, V> {
 
             @Override
             public void accept(final K key, final Entry<V> entry) {
-                if (entry.freed || (memoryOnly && !entry.isMemory()) || !entry.activityPrint.isExpired()) {
+                if (entry.freed || (memoryOnly && !entry.isMemory()) || !entry.isExpired()) {
                     return;
                 }
 
@@ -2743,7 +2892,7 @@ abstract class AbstractOffHeapCache<K, V> extends AbstractCache<K, V> {
                     vacating.set(false);
                 }
             });
-        } catch (final RuntimeException | Error e) {
+        } catch (final Throwable e) {
             // The task could not be submitted; release the gate so a later put can retry.
             vacating.set(false);
             throw e;
@@ -2831,11 +2980,16 @@ abstract class AbstractOffHeapCache<K, V> extends AbstractCache<K, V> {
      * A victim whose removal fails (a throwing key method) is skipped, so the other victims are still
      * evicted; such failures are reported by one summary warning.
      */
+    /** Returns the current memory-resident entry count; package-private so eviction tests can pause at sampling. */
+    long memoryEntryCount() {
+        return sizeInMemory.get();
+    }
+
     @SuppressWarnings("unchecked")
     private void evictLeastRecentlyAccessed(final int alreadyFreed) {
-        // The two gauges can be sampled on opposite sides of a large disk cleanup. Cap the
-        // initial allocation at the number of slots the native region can physically hold.
-        final long remaining = Math.clamp(entryCount.sum() - sizeOnDisk.sum(), 0L, capacityInBytes / MIN_BLOCK_SIZE);
+        // Read the dedicated in-memory entry gauge directly so concurrent disk-tier puts or
+        // cleanups never skew the remaining estimate. Cap at the physical slot limit.
+        final long remaining = Math.clamp(memoryEntryCount(), 0L, capacityInBytes / MIN_BLOCK_SIZE);
         if (alreadyFreed > 0 && alreadyFreed >= evictTargetCountOf((int) Math.min(Integer.MAX_VALUE, remaining + alreadyFreed))) {
             return; // Expiry already relieved the pressure. Avoid a second scan and four snapshot arrays.
         }
@@ -2939,7 +3093,8 @@ abstract class AbstractOffHeapCache<K, V> extends AbstractCache<K, V> {
             int lt = left;
             int gt = right;
             int i = left;
-            // 3-way Dutch National Flag partition handles coarse millisecond timestamp ties in O(N).
+            // 3-way Dutch National Flag partition keeps equal keys grouped cleanly if selectSmallest is
+            // ever invoked with duplicate values (packed eviction keys are distinct via their low index bits).
             while (i <= gt) {
                 final long value = values[i];
                 if (value < pivot) {
@@ -3310,26 +3465,27 @@ abstract class AbstractOffHeapCache<K, V> extends AbstractCache<K, V> {
         final boolean wasFull = segment.used == segment.slotCount;
         segment.slotBits.clear(slotIndex);
 
-        // A full segment is unlinked from its vacancy list; link it back exactly once, when its
-        // first slot is freed. This also covers single-slot segments and partial-allocation rollback.
-        if (wasFull) {
-            linkVacancyFirst(classIndex, segment);
-        }
-
         if (slotIndex < segment.nextFreeSlotHint) {
             segment.nextFreeSlotHint = slotIndex;
         }
 
-        if (--segment.used == 0) {
+        final int remainingUsed = --segment.used;
+        if (remainingUsed == 0) {
             emptyDedicatedSegmentCount++;
             classesWithEmptySegments.set(classIndex);
 
-            // Even a segment in the middle can become empty. Keep all empty segments at the
-            // tail so allocations fill partial segments first and reclamation can stop at one.
-            if (segment.next != null) {
+            // Keep all empty segments at the tail so allocations fill partial segments first and
+            // reclamation can stop at the first non-empty segment from the tail.
+            if (wasFull) {
+                linkVacancyLast(classIndex, segment);
+            } else if (segment.next != null) {
                 unlinkVacancy(classIndex, segment);
                 linkVacancyLast(classIndex, segment);
             }
+        } else if (wasFull) {
+            // A full segment is unlinked from its vacancy list; link it back at the head once its
+            // first slot is freed while other slots remain occupied.
+            linkVacancyFirst(classIndex, segment);
         }
     }
 
@@ -3401,12 +3557,8 @@ abstract class AbstractOffHeapCache<K, V> extends AbstractCache<K, V> {
             grouped.computeIfAbsent(slotSizes[i], _ -> new LinkedHashMap<>()).put(segmentIndices[i], usedCounts[i]);
         }
 
-        final Map<Integer, Map<Integer, Integer>> unmodifiable = LinkedHashMap.newLinkedHashMap(grouped.size());
-        for (final Map.Entry<Integer, Map<Integer, Integer>> entry : grouped.entrySet()) {
-            unmodifiable.put(entry.getKey(), Collections.unmodifiableMap(entry.getValue()));
-        }
-
-        return OffHeapCacheStats.wrapTrustedOccupiedSlots(Collections.unmodifiableMap(unmodifiable));
+        grouped.replaceAll((_, segmentSlots) -> Collections.unmodifiableMap(segmentSlots));
+        return OffHeapCacheStats.wrapTrustedOccupiedSlots(Collections.unmodifiableMap(grouped));
     }
 
     // ------------------------------------------------------------------------- copy and helpers
@@ -3436,7 +3588,7 @@ abstract class AbstractOffHeapCache<K, V> extends AbstractCache<K, V> {
         final int slotsPerSegment = SEGMENT_SIZE / maxBlockSize;
         final long segmentsNeeded = (maxClassSlots + slotsPerSegment - 1) / slotsPerSegment + (finalChunkUsesMaxClass ? 0 : 1);
 
-        return segmentsNeeded <= segments.length;
+        return segmentsNeeded <= segmentCount;
     }
 
     /** The number of slots a value of the given serialized size occupies. */
@@ -3455,7 +3607,7 @@ abstract class AbstractOffHeapCache<K, V> extends AbstractCache<K, V> {
     private static long occupiedMemoryOf(final int size) {
         // Full chunks are already aligned, so rounding the whole payload once is equivalent
         // to rounding its last slot. Use long because the result can reach 2^31 bytes.
-        return (Math.max(1L, size) + MIN_BLOCK_SIZE - 1) & -MIN_BLOCK_SIZE;
+        return (Math.max(1L, size) + MIN_BLOCK_SIZE - 1) & -((long) MIN_BLOCK_SIZE);
     }
 
     private static int roundUpToMinBlock(final int size) {
@@ -3489,8 +3641,45 @@ abstract class AbstractOffHeapCache<K, V> extends AbstractCache<K, V> {
         return bytes;
     }
 
-    /** Stages a direct or read-only buffer one slot at a time, bounding temporary heap use for large values. */
+    /**
+     * Whether {@link #copyBufferToMemory(long, ByteBuffer, int, int)} copies directly from a
+     * {@link ByteBuffer} without staging through a temporary heap array.
+     */
+    boolean supportsDirectBufferCopy() {
+        return false;
+    }
+
+    /**
+     * Copies {@code len} bytes from {@code src} starting at index {@code srcOffset} into native memory
+     * at {@code startPtr} without altering {@code src}'s position, limit, or mark.
+     */
+    void copyBufferToMemory(final long startPtr, final ByteBuffer src, final int srcOffset, final int len) {
+        if (len == 0) {
+            copyToMemory(startPtr, N.EMPTY_BYTE_ARRAY, 0, 0);
+            return;
+        }
+
+        final byte[] scratch = Objectory.createByteArrayBuffer(len);
+        try {
+            src.get(srcOffset, scratch, 0, len);
+            copyToMemory(startPtr, scratch, 0, len);
+        } finally {
+            Objectory.recycle(scratch);
+        }
+    }
+
+    /** Stages a direct or read-only buffer one slot at a time, or copies directly when supported. */
     private void copyBufferToAllocatedSlots(final int size, final long[] slots, final ByteBuffer buffer) {
+        if (supportsDirectBufferCopy()) {
+            int copied = 0;
+            for (final long slot : slots) {
+                final int length = Math.min(maxBlockSize, size - copied);
+                copyBufferToMemory(addressOf(slot, slotSizeOfSingle(length)), buffer, copied, length);
+                copied += length;
+            }
+            return;
+        }
+
         final byte[] scratch = Objectory.createByteArrayBuffer(maxBlockSize);
         try {
             int copied = 0;
@@ -3536,7 +3725,11 @@ abstract class AbstractOffHeapCache<K, V> extends AbstractCache<K, V> {
             // clocks. The resulting ActivityPrint is created before map installation begins,
             // matching the disk path, whose clock starts only after its store write completes.
             if (extraSlots == null) {
-                copyToMemory(addressOf(firstSlot, slotSizeOfSingle(size)), buffer == null ? bytes : bufferBytes(buffer, size), bytesOffset, size);
+                if (buffer != null) {
+                    copyBufferToMemory(addressOf(firstSlot, slotSizeOfSingle(size)), buffer, 0, size);
+                } else {
+                    copyToMemory(addressOf(firstSlot, slotSizeOfSingle(size)), bytes, bytesOffset, size);
+                }
             } else if (buffer != null) {
                 copyBufferToAllocatedSlots(size, extraSlots, buffer);
             } else {
@@ -3553,7 +3746,7 @@ abstract class AbstractOffHeapCache<K, V> extends AbstractCache<K, V> {
     }
 
     /**
-     * Reassembles an entry's serialized bytes from its slots. Caller holds the entry monitor.
+     * Reassembles an entry's serialized bytes from its slots. Caller holds the entry's shared read hold.
      *
      * @throws RuntimeException if a native-memory copy hook throws an unchecked exception
      */
@@ -3627,23 +3820,40 @@ abstract class AbstractOffHeapCache<K, V> extends AbstractCache<K, V> {
     // -------------------------------------------------------------------------- nested types
 
     /**
-     * A cache entry: immutable identity (type, size, storage) plus a mutable, monitor-guarded
-     * lifecycle. Memory-backed entries hold packed slot handles; disk-backed entries hold
-     * {@code null} slots and their bytes live in the {@link OffHeapStore} under the cache key.
+     * A cache entry: immutable identity (type, size, storage) plus a mutable lifecycle guarded by
+     * an inline reentrant reader-writer lock. Memory-backed entries hold packed slot handles;
+     * disk-backed entries hold {@link #NO_SLOT} in {@link #firstSlot} ({@link #extraSlots} is
+     * {@code null}) and their bytes live in the {@link OffHeapStore} under the cache key.
      *
-     * <p>Lifecycle protocol: {@code freed} is set once, under {@code synchronized(this)}, by
-     * {@link AbstractOffHeapCache#free}; readers copy native memory / fetch store bytes under the
-     * same monitor after checking the flag, so a read can never observe released memory or bytes
-     * belonging to a newer same-key entry. (The one write outside the monitor is close() marking
-     * memory entries freed while it holds the lifecycle write lock, which already excludes every
-     * reader.) A reader that finds the flag set follows the key's mapping to the entry that
-     * replaced this one, if any.
+     * <p>Lifecycle protocol: concurrent readers acquire a shared read hold via
+     * {@link #tryBeginRead()} / {@link #endRead()} so hot-key native copies and store fetches run
+     * in parallel. Writers (same-key mutations, promotions, and retirements) acquire
+     * {@code synchronized (this)} followed by {@link #lockWrite()} (waiting for active readers to
+     * drain) before mutating or retiring the entry, and latch {@link #FREED_MASK} in
+     * {@link #unlockWrite()} once {@link #freed} is set. (The one write outside the monitor is
+     * {@code close()} calling {@link #markFreedOnClose()} under the exclusive lifecycle write lock.)
      */
     static final class Entry<T> {
         static final long NO_SLOT = -1L;
 
-        @SuppressWarnings("rawtypes")
-        private static final AtomicIntegerFieldUpdater<Entry> PROMOTING_UPDATER = AtomicIntegerFieldUpdater.newUpdater(Entry.class, "promoting");
+        private static final int WRITER_MASK = 1 << 31;
+        private static final int FREED_MASK = 1 << 30;
+        private static final int READER_MASK = (1 << 30) - 1;
+        private static final int PROMOTING_BIT = 1;
+        private static final int TOUCH_LOCK_BIT = 1 << 1;
+
+        private static final VarHandle RW_STATE;
+        private static final VarHandle FLAGS;
+
+        static {
+            try {
+                final MethodHandles.Lookup lookup = MethodHandles.lookup();
+                RW_STATE = lookup.findVarHandle(Entry.class, "rwState", int.class);
+                FLAGS = lookup.findVarHandle(Entry.class, "flags", int.class);
+            } catch (final ReflectiveOperationException e) {
+                throw new ExceptionInInitializerError(e);
+            }
+        }
 
         final Type<T> type;
         final int size;
@@ -3651,9 +3861,9 @@ abstract class AbstractOffHeapCache<K, V> extends AbstractCache<K, V> {
         final long firstSlot;
         /** Full slot array for multi-chunk memory entries; {@code null} for single-slot and disk-backed entries. */
         final long[] extraSlots;
-        /** Creation time, TTL/idle limits, last-access time, and access count. Mutated under the entry monitor. */
+        /** Creation time, TTL/idle limits, last-access time, and access count (internally atomic/volatile). */
         final ActivityPrint activityPrint;
-        /** One-way flag; written under the entry monitor (or by close()), read either under it or as a racy hint. */
+        /** One-way flag; written under the exclusive write hold (or by close()), read as a fast hint. */
         volatile boolean freed;
         /**
          * Whether the {@code storeSelector} routed this disk-backed value disk-only ({@code 2}) when
@@ -3662,9 +3872,13 @@ abstract class AbstractOffHeapCache<K, V> extends AbstractCache<K, V> {
          * values that reached the disk tier through default routing.
          */
         final boolean diskOnly;
-        /** Single-flight flag preventing duplicate concurrent disk-to-memory promotions for this entry. */
+        /** Private bit flags: {@link #PROMOTING_BIT} (single-flight promotion) and {@link #TOUCH_LOCK_BIT} (monotonic touch guard). */
         @SuppressWarnings("unused")
-        volatile int promoting;
+        private volatile int flags;
+        /** Inline reader-writer state: {@link #WRITER_MASK}, {@link #FREED_MASK}, and active reader count. */
+        private volatile int rwState;
+        /** Reentrancy depth of the thread currently holding the exclusive write hold under {@code synchronized (this)}. */
+        private int writeDepth;
 
         /**
          * Creates an entry with fresh expiration metadata.
@@ -3706,6 +3920,113 @@ abstract class AbstractOffHeapCache<K, V> extends AbstractCache<K, V> {
         }
 
         /**
+         * Fast expiration check that avoids calling {@link System#currentTimeMillis()} when neither
+         * TTL nor idle timeout is configured.
+         */
+        boolean isExpired() {
+            return (activityPrint.getMaxLiveTime() != Long.MAX_VALUE || activityPrint.getMaxIdleTime() != Long.MAX_VALUE) && activityPrint.isExpired();
+        }
+
+        /**
+         * Acquires a shared read hold on this entry's backing bytes. Returns {@code false} if the
+         * entry is already retired or retires while waiting for an exclusive writer.
+         */
+        boolean tryBeginRead() {
+            boolean interrupted = false;
+            try {
+                while (true) {
+                    final int state = rwState;
+                    if ((state & FREED_MASK) != 0 || freed) {
+                        return false;
+                    }
+                    if ((state & WRITER_MASK) != 0) {
+                        synchronized (this) {
+                            if ((rwState & WRITER_MASK) != 0) {
+                                try {
+                                    wait();
+                                } catch (final InterruptedException e) {
+                                    interrupted = true;
+                                }
+                            }
+                        }
+                        continue;
+                    }
+                    if ((state & READER_MASK) == READER_MASK) {
+                        Thread.onSpinWait();
+                        continue;
+                    }
+                    if (RW_STATE.compareAndSet(this, state, state + 1)) {
+                        if (freed) {
+                            endRead();
+                            return false;
+                        }
+                        return true;
+                    }
+                }
+            } finally {
+                if (interrupted) {
+                    Thread.currentThread().interrupt();
+                }
+            }
+        }
+
+        /** Releases a shared read hold previously acquired by {@link #tryBeginRead()}. */
+        void endRead() {
+            final int prev = (int) RW_STATE.getAndAdd(this, -1);
+            if ((prev & WRITER_MASK) != 0 && (prev & READER_MASK) == 1) {
+                synchronized (this) {
+                    notifyAll();
+                }
+            }
+        }
+
+        /**
+         * Acquires the exclusive write hold, waiting for all in-flight readers to finish. Reentrant
+         * for the same writer thread. Caller must hold {@code synchronized (this)}.
+         */
+        void lockWrite() {
+            if (writeDepth++ > 0) {
+                return;
+            }
+
+            int state;
+            do {
+                state = rwState;
+            } while (!RW_STATE.compareAndSet(this, state, state | WRITER_MASK));
+
+            boolean interrupted = false;
+            while ((rwState & READER_MASK) != 0) {
+                try {
+                    wait();
+                } catch (final InterruptedException e) {
+                    interrupted = true;
+                }
+            }
+
+            if (interrupted) {
+                Thread.currentThread().interrupt();
+            }
+        }
+
+        /**
+         * Releases one level of the exclusive write hold. When the outermost write hold ends,
+         * latches {@link #FREED_MASK} if retired or clears {@link #WRITER_MASK} otherwise, waking
+         * any readers waiting on the entry monitor. Caller must hold {@code synchronized (this)}.
+         */
+        void unlockWrite() {
+            if (--writeDepth == 0) {
+                rwState = freed ? FREED_MASK : 0;
+                notifyAll();
+            }
+        }
+
+        /** Marks a memory entry freed during exclusive {@code close()} shutdown. */
+        void markFreedOnClose() {
+            freed = true;
+            rwState = FREED_MASK;
+        }
+
+        /**
          * Test/diagnostic helper (no production caller): every slot handle of a memory entry as a
          * fresh array, or {@code null} for a disk-backed entry. Allocates, so hot paths read
          * {@link #firstSlot}/{@link #extraSlots} directly.
@@ -3719,16 +4040,37 @@ abstract class AbstractOffHeapCache<K, V> extends AbstractCache<K, V> {
         }
 
         boolean tryStartPromotion() {
-            return PROMOTING_UPDATER.compareAndSet(this, 0, 1);
+            return ((int) FLAGS.getAndBitwiseOr(this, PROMOTING_BIT) & PROMOTING_BIT) == 0;
         }
 
         void finishPromotion() {
-            PROMOTING_UPDATER.set(this, 0);
+            FLAGS.getAndBitwiseAnd(this, ~PROMOTING_BIT);
         }
 
-        /** Records an access. Caller holds the entry monitor. */
+        /**
+         * Records an access while keeping {@code lastAccessTime} monotonic under concurrent shared
+         * read holds. Skips locking when another reader already recorded the current millisecond,
+         * and uses the private {@link #TOUCH_LOCK_BIT} spin guard rather than locking on the
+         * exposed {@link #activityPrint} (which caller promotion predicates can synchronize on).
+         */
         void touch() {
-            activityPrint.updateLastAccessTime();
+            if (System.currentTimeMillis() > activityPrint.getLastAccessTime()) {
+                int spins = 0;
+                while (((int) FLAGS.getAndBitwiseOr(this, TOUCH_LOCK_BIT) & TOUCH_LOCK_BIT) != 0) {
+                    if (++spins < 64) {
+                        Thread.onSpinWait();
+                    } else {
+                        Thread.yield();
+                    }
+                }
+                try {
+                    if (System.currentTimeMillis() > activityPrint.getLastAccessTime()) {
+                        activityPrint.updateLastAccessTime();
+                    }
+                } finally {
+                    FLAGS.getAndBitwiseAnd(this, ~TOUCH_LOCK_BIT);
+                }
+            }
             activityPrint.updateAccessCount();
         }
     }

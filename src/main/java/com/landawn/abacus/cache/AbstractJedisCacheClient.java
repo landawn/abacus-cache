@@ -16,13 +16,14 @@ package com.landawn.abacus.cache;
 
 import java.net.InetSocketAddress;
 import java.time.Duration;
-import java.util.Arrays;
+import java.util.ArrayList;
 import java.util.Collection;
 import java.util.HashMap;
 import java.util.Iterator;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
+import java.util.concurrent.atomic.AtomicLong;
 import java.util.function.Function;
 import java.util.function.LongSupplier;
 import java.util.function.Supplier;
@@ -144,20 +145,18 @@ abstract class AbstractJedisCacheClient<T> extends AbstractDistributedCacheClien
     }
 
     /**
-     * Creates the default connection-pool configuration shared by {@link JRedis} and {@link JRedisCluster}.
+     * Creates a default connection-pool configuration with JMX disabled and a bounded pool wait.
      *
-     * @return a fresh {@link ConnectionPoolConfig} with JMX disabled and a {@link #DEFAULT_TIMEOUT}
-     *         millisecond wait when all connections are in use
+     * @param timeout the maximum pool wait time in milliseconds, from 1 to {@link Integer#MAX_VALUE}
+     * @return a fresh {@link ConnectionPoolConfig}
+     * @throws IllegalArgumentException if {@code timeout} is not positive or exceeds {@link Integer#MAX_VALUE}
      */
-    protected static ConnectionPoolConfig buildPoolConfig() {
-        return buildPoolConfig(DEFAULT_TIMEOUT);
-    }
-
-    static ConnectionPoolConfig buildPoolConfig(final long timeout) {
+    static ConnectionPoolConfig buildPoolConfig(final long timeout) throws IllegalArgumentException {
+        final int timeoutMillis = CacheFactory.checkRedisTimeout(timeout);
         final ConnectionPoolConfig poolConfig = new ConnectionPoolConfig();
         // Socket timeouts only apply after borrowing a connection. Without a separate limit
         // here an exhausted pool can block even a cache read indefinitely.
-        poolConfig.setMaxWait(Duration.ofMillis(timeout));
+        poolConfig.setMaxWait(Duration.ofMillis(timeoutMillis));
         // Disable commons-pool2 JMX registration so pools that are not explicitly closed or are
         // stranded by a partway cluster topology-discovery failure are not pinned until JVM exit;
         // commons-pool2's EvictionTimer holds only a WeakReference to each pool's evictor.
@@ -174,38 +173,89 @@ abstract class AbstractJedisCacheClient<T> extends AbstractDistributedCacheClien
      * @throws IllegalArgumentException if {@code timeout} is not positive or exceeds
      *         {@link Integer#MAX_VALUE} (the underlying Jedis API accepts an {@code int} timeout)
      */
-    protected static JedisClientConfig buildClientConfig(final long timeout) throws IllegalArgumentException {
+    static JedisClientConfig buildClientConfig(final long timeout) throws IllegalArgumentException {
         final int timeoutMillis = CacheFactory.checkRedisTimeout(timeout);
 
         return DefaultJedisClientConfig.builder().connectionTimeoutMillis(timeoutMillis).socketTimeoutMillis(timeoutMillis).build();
     }
 
     /**
-     * Parses a constructor server URL into socket addresses, shared by both concrete constructors
-     * so their validation stays identical.
+     * Parses a constructor server URL into unresolved socket addresses without performing blocking
+     * DNS lookups (Jedis resolves hostnames itself when opening sockets), preserving literal hosts
+     * such as {@code ::1} without canonical expansion and validating ports in {@code [1, 65535]}.
      *
-     * @param serverUrl one or more {@code host:port} addresses separated by commas, whitespace, or
-     *                  both; must not be {@code null} or empty
-     * @return the parsed addresses; never empty
-     * @throws IllegalArgumentException if {@code serverUrl} is {@code null}, empty, malformed, or yields
-     *         no addresses
+     * @param serverUrl one or more {@code host:port} (or {@code [ipv6]:port}) addresses separated by
+     *                  commas, whitespace, or both; must not be {@code null}, empty, or blank
+     * @return the parsed unresolved addresses; never empty
+     * @throws IllegalArgumentException if {@code serverUrl} is {@code null}, empty, blank, malformed,
+     *         yields no addresses, or contains a port outside {@code [1, 65535]}
      */
-    protected static List<InetSocketAddress> resolveServerAddresses(final String serverUrl) throws IllegalArgumentException {
-        final List<InetSocketAddress> addressList = AddrUtil.getAddressList(serverUrl);
+    static List<InetSocketAddress> resolveServerAddresses(final String serverUrl) throws IllegalArgumentException {
+        N.checkArgNotBlank(serverUrl, cs.serverUrl);
 
-        // Currently unreachable (getAddressList throws rather than returning an empty list); kept
-        // deliberately as a guard against that contract changing in a future abacus-common release.
-        if (N.isEmpty(addressList)) {
+        final List<String> tokens = AddrUtil.getServerList(serverUrl);
+        if (N.isEmpty(tokens)) {
             throw new IllegalArgumentException("No valid server addresses found in: " + serverUrl);
         }
 
-        for (final InetSocketAddress address : addressList) {
-            if (address.getPort() <= 0) {
-                throw new IllegalArgumentException("Invalid port in serverUrl: " + serverUrl);
-            }
+        final List<InetSocketAddress> addressList = new ArrayList<>(tokens.size());
+        for (final String token : tokens) {
+            addressList.add(parseHostPort(token, serverUrl));
         }
 
         return addressList;
+    }
+
+    private static InetSocketAddress parseHostPort(final String token, final String serverUrl) throws IllegalArgumentException {
+        final String host;
+        final String portText;
+
+        if (token.startsWith("[")) {
+            final int closeBracket = token.indexOf(']');
+            if (closeBracket <= 1 || closeBracket + 2 >= token.length() || token.charAt(closeBracket + 1) != ':') {
+                throw new IllegalArgumentException("Invalid host:port address '" + token + "' in serverUrl: " + serverUrl);
+            }
+            host = token.substring(1, closeBracket);
+            if (!CacheFactory.isBracketedIpv6Host(host)) {
+                throw new IllegalArgumentException("Invalid IPv6 host '" + token + "' in serverUrl: " + serverUrl);
+            }
+            portText = token.substring(closeBracket + 2);
+        } else {
+            final int colon = token.lastIndexOf(':');
+            if (colon <= 0 || colon == token.length() - 1) {
+                throw new IllegalArgumentException("Invalid host:port address '" + token + "' in serverUrl: " + serverUrl);
+            }
+            host = token.substring(0, colon);
+            // Reject unbracketed IPv6 literals, URI schemes (e.g. redis://host:6379), and extra colons.
+            if (host.indexOf(':') >= 0 || host.indexOf('[') >= 0 || host.indexOf(']') >= 0) {
+                throw new IllegalArgumentException("Invalid host '" + token + "' in serverUrl: " + serverUrl);
+            }
+            portText = token.substring(colon + 1);
+        }
+
+        final int port = parsePort(portText, serverUrl);
+        return InetSocketAddress.createUnresolved(host, port);
+    }
+
+    private static int parsePort(final String portText, final String serverUrl) throws IllegalArgumentException {
+        if (portText.isEmpty() || portText.length() > 5 || portText.charAt(0) == '0') {
+            throw new IllegalArgumentException("Invalid port '" + portText + "' in serverUrl: " + serverUrl);
+        }
+
+        int port = 0;
+        for (int i = 0; i < portText.length(); i++) {
+            final char ch = portText.charAt(i);
+            if (ch < '0' || ch > '9') {
+                throw new IllegalArgumentException("Invalid port '" + portText + "' in serverUrl: " + serverUrl);
+            }
+            port = port * 10 + (ch - '0');
+        }
+
+        if (port <= 0 || port > 65535) {
+            throw new IllegalArgumentException("Invalid port '" + portText + "' in serverUrl: " + serverUrl);
+        }
+
+        return port;
     }
 
     /**
@@ -268,9 +318,29 @@ abstract class AbstractJedisCacheClient<T> extends AbstractDistributedCacheClien
         return read(keyBytes);
     }
 
-    private T read(final byte[] keyBytes) {
+    final T read(final byte[] keyBytes) {
         final UnifiedJedis client = route(keyBytes);
         return decode(dispatch(() -> client.get(keyBytes)));
+    }
+
+    /**
+     * Checks whether Redis currently holds an entry for {@code key} using the Redis {@code EXISTS}
+     * command without transferring or deserializing the stored payload. A stored {@code null}, a
+     * native counter, and an empty byte array all count as present.
+     *
+     * @param key the cache key to test; must not be {@code null}
+     * @return {@code true} if the key exists in Redis, {@code false} otherwise
+     * @throws IllegalStateException if this client has been disconnected or is being disconnected
+     * @throws IllegalArgumentException if {@code key} is {@code null} or contains an unpaired UTF-16 surrogate
+     * @throws JedisException if acquiring a Redis connection or executing {@code EXISTS} fails
+     * @see #get(String)
+     */
+    public boolean containsKey(final String key) throws IllegalStateException, IllegalArgumentException, JedisException {
+        assertNotShutdown();
+
+        final byte[] keyBytes = snapshotKey(key);
+        final UnifiedJedis client = route(keyBytes);
+        return Boolean.TRUE.equals(dispatch(() -> client.exists(keyBytes)));
     }
 
     final UnifiedJedis route(final byte[] keyBytes) {
@@ -283,6 +353,9 @@ abstract class AbstractJedisCacheClient<T> extends AbstractDistributedCacheClien
         assertNotShutdown();
         final UnifiedJedis client = runCommand(() -> clientFor(keyBytes));
         assertNotShutdown();
+        if (client == null) {
+            throw new IllegalStateException("clientFor(byte[]) must not return null");
+        }
         return client;
     }
 
@@ -292,7 +365,8 @@ abstract class AbstractJedisCacheClient<T> extends AbstractDistributedCacheClien
      *
      * <p>All keys are validated before the first request. Each distinct key is requested once.
      * Standalone clients batch up to 1,000 keys per shard using {@code MGET}, which reports a
-     * non-string value as a miss. Cluster clients issue one {@code GET} per distinct key, which
+     * non-string value as a miss. Cluster clients batch multiple keys that map to the same hash slot
+     * (such as hash-tagged keys) with {@code MGET} and issue {@code GET} for single-key slots, which
      * fails with {@code WRONGTYPE} for a non-string value. Separate requests can observe different
      * points in time.
      *
@@ -314,7 +388,7 @@ abstract class AbstractJedisCacheClient<T> extends AbstractDistributedCacheClien
      * @throws IllegalArgumentException if {@code keys} is {@code null}, contains a {@code null} element,
      *         or contains a key with an unpaired UTF-16 surrogate
      * @throws RuntimeException if acquiring a Redis connection or executing the read command fails, Redis rejects the
-     *         command, a standalone shard returns the wrong number of results for a batch, or the
+     *         command, a Redis node returns the wrong number of results for an {@code MGET} batch, or the
      *         returned bytes cannot be decoded by the configured Kryo serializers
      * @see #get(String)
      * @see DistributedCacheClient#getBulk(Collection)
@@ -329,7 +403,7 @@ abstract class AbstractJedisCacheClient<T> extends AbstractDistributedCacheClien
             return new HashMap<>();
         }
 
-        return fetchBulk(snapshotBulkKeys(Arrays.asList(keys)));
+        return fetchBulk(snapshotBulkKeys(keys));
     }
 
     /**
@@ -355,7 +429,7 @@ abstract class AbstractJedisCacheClient<T> extends AbstractDistributedCacheClien
      * @throws IllegalArgumentException if {@code keys} is {@code null}, contains a {@code null} element,
      *         or contains a key with an unpaired UTF-16 surrogate
      * @throws RuntimeException if acquiring a Redis connection or executing the read command fails, Redis rejects the
-     *         command, a standalone shard returns the wrong number of results for a batch, or the
+     *         command, a Redis node returns the wrong number of results for an {@code MGET} batch, or the
      *         returned bytes cannot be decoded by the configured Kryo serializers
      * @see #get(String)
      * @see DistributedCacheClient#getBulk(String...)
@@ -377,11 +451,29 @@ abstract class AbstractJedisCacheClient<T> extends AbstractDistributedCacheClien
      * @throws IllegalArgumentException if {@code keys} is {@code null}, contains a {@code null} element,
      *         or contains a key with an unpaired UTF-16 surrogate
      */
+    private Map<String, byte[]> snapshotBulkKeys(final String[] keys) throws IllegalArgumentException {
+        final Map<String, byte[]> keyBytesSnapshot = LinkedHashMap.newLinkedHashMap(Math.min(keys.length, 1024));
+        final Function<String, byte[]> encoder = usesBuiltInEncoding() ? AbstractJedisCacheClient::validateBulkKey : this::snapshotKey;
+
+        for (int i = 0; i < keys.length; i++) {
+            final String key = keys[i];
+            if (key == null) {
+                throw new IllegalArgumentException("'keys' cannot contain a null element at index: " + i);
+            }
+
+            keyBytesSnapshot.computeIfAbsent(key, encoder);
+        }
+
+        return keyBytesSnapshot;
+    }
+
     private Map<String, byte[]> snapshotBulkKeys(final Collection<String> keys) throws IllegalArgumentException {
         N.checkArgNotNull(keys, cs.keys);
 
         final Iterator<String> it = keys.iterator();
         if (!it.hasNext()) {
+            // A custom Collection.iterator()/hasNext() may have called disconnect().
+            assertNotShutdown();
             return Map.of();
         }
 
@@ -393,6 +485,7 @@ abstract class AbstractJedisCacheClient<T> extends AbstractDistributedCacheClien
 
         while (it.hasNext()) {
             final String key = it.next();
+            assertNotShutdown();
             if (key == null) {
                 throw new IllegalArgumentException("'keys' cannot contain a null element at index: " + index);
             }
@@ -433,16 +526,19 @@ abstract class AbstractJedisCacheClient<T> extends AbstractDistributedCacheClien
         assertNotShutdown();
         final byte[] bytes = getKeyBytes(key);
         assertNotShutdown();
+        if (bytes == null) {
+            throw new IllegalStateException("getKeyBytes(String) must not return null");
+        }
         // Even single-key commands can re-enter the client during serialization or routing
         // and overwrite a subclass's scratch buffer.
         return bytes.clone();
     }
 
     /**
-     * Fetches each distinct key from an already validated snapshot, one {@code GET} per
-     * key (the Redis Cluster client keeps this: its keys rarely share a hash slot, and Jedis splits a
-     * multi-slot {@code MGET} into one command per run of consecutive same-slot keys anyway).
-     * Package-private: only {@link JRedis} overrides it.
+     * Fetches each distinct key from an already validated snapshot, one {@code GET} per key.
+     * Package-private: {@link JRedis} overrides this to batch per shard via {@code MGET}, and
+     * {@link JRedisCluster} overrides this to batch same-slot keys via {@code MGET} while using
+     * {@code GET} for single-key slots.
      *
      * @param keyBytesByKey the private, validated snapshot mapping keys to encoded bytes or the deferred marker
      * @return the found non-null values, indexed by key
@@ -522,7 +618,7 @@ abstract class AbstractJedisCacheClient<T> extends AbstractDistributedCacheClien
         // A routing override can re-enter put(). Finish routing before borrowing a subclass
         // encoder's scratch buffer so a nested write cannot replace the outer value.
         final UnifiedJedis client = route(keyBytes);
-        final byte[] valueBytes = encode(value);
+        final byte[] valueBytes = encodedBytesOf(value);
 
         if (liveTime <= 0) {
             return "OK".equals(dispatch(() -> client.set(keyBytes, valueBytes)));
@@ -531,6 +627,78 @@ abstract class AbstractJedisCacheClient<T> extends AbstractDistributedCacheClien
         // SET ... PX atomically sets the value and a millisecond-precision expiration, honoring the
         // requested liveTime exactly (SET ... EX would round a sub-second TTL up to a whole second).
         return "OK".equals(dispatch(() -> client.set(keyBytes, valueBytes, SetParams.setParams().px(liveTime))));
+    }
+
+    /**
+     * Atomically stores a key-value pair only if the key does not already exist ({@code SET ... NX [PX]}).
+     *
+     * @param key the cache key; must not be {@code null}
+     * @param value the value to cache; may be {@code null} (stored as an empty byte array)
+     * @param liveTime the time-to-live in milliseconds; positive values set a millisecond expiration
+     *        ({@code PX}), while {@code 0} or negative means no expiration
+     * @return {@code true} if the key was absent and stored ({@code OK}), {@code false} if Redis
+     *         returned {@code nil} (normally because the key already existed).
+     *         <b>Redis Cluster retry caveat:</b> {@link JRedisCluster} delegates to Jedis's
+     *         automatic cluster retry mechanism; because {@code SET ... NX} is not idempotent, if
+     *         Redis commits the first attempt and the reply is lost in transit, a retry sees the
+     *         newly created key and returns {@code false} even though this call inserted it.
+     *         Callers requiring strict once-only ownership detection on a cluster should store a
+     *         unique token and verify the stored value on {@code false}
+     * @throws IllegalStateException if this client has been disconnected or is being disconnected
+     * @throws IllegalArgumentException if {@code key} is {@code null} or contains an unpaired UTF-16 surrogate
+     * @throws RuntimeException if serialization fails, a network error or timeout occurs, or Redis rejects the command
+     * @throws StackOverflowError if {@code value} contains a cycle made only of collections, maps, or arrays
+     * @see #put(String, Object, long)
+     * @see #replace(String, Object, long)
+     */
+    public boolean add(final String key, final T value, final long liveTime)
+            throws IllegalStateException, IllegalArgumentException, RuntimeException, StackOverflowError {
+        return conditionalPut(key, value, liveTime, true);
+    }
+
+    /**
+     * Atomically replaces the value of an existing key only if the key already exists ({@code SET ... XX [PX]}).
+     *
+     * @param key the cache key; must not be {@code null}
+     * @param value the replacement value; may be {@code null} (stored as an empty byte array)
+     * @param liveTime the time-to-live in milliseconds; positive values set a millisecond expiration
+     *        ({@code PX}), while {@code 0} or negative removes any existing expiration
+     * @return {@code true} if the key existed and was updated ({@code OK}), {@code false} if the key did not exist
+     *         (under {@link JRedisCluster}, a retry after a lost reply can also observe {@code false} if the key
+     *         expired or was deleted between attempts)
+     * @throws IllegalStateException if this client has been disconnected or is being disconnected
+     * @throws IllegalArgumentException if {@code key} is {@code null} or contains an unpaired UTF-16 surrogate
+     * @throws RuntimeException if serialization fails, a network error or timeout occurs, or Redis rejects the command
+     * @throws StackOverflowError if {@code value} contains a cycle made only of collections, maps, or arrays
+     * @see #put(String, Object, long)
+     * @see #add(String, Object, long)
+     */
+    public boolean replace(final String key, final T value, final long liveTime)
+            throws IllegalStateException, IllegalArgumentException, RuntimeException, StackOverflowError {
+        return conditionalPut(key, value, liveTime, false);
+    }
+
+    private boolean conditionalPut(final String key, final T value, final long liveTime, final boolean onlyIfAbsent) {
+        assertNotShutdown();
+
+        final byte[] keyBytes = snapshotKey(key);
+        final UnifiedJedis client = route(keyBytes);
+        final byte[] valueBytes = encodedBytesOf(value);
+
+        final SetParams params = onlyIfAbsent ? SetParams.setParams().nx() : SetParams.setParams().xx();
+        if (liveTime > 0) {
+            params.px(liveTime);
+        }
+
+        return "OK".equals(dispatch(() -> client.set(keyBytes, valueBytes, params)));
+    }
+
+    private byte[] encodedBytesOf(final T value) {
+        final byte[] valueBytes = encode(value);
+        if (valueBytes == null) {
+            throw new IllegalStateException("encode(Object) must not return null");
+        }
+        return valueBytes;
     }
 
     /**
@@ -628,7 +796,7 @@ abstract class AbstractJedisCacheClient<T> extends AbstractDistributedCacheClien
      * <pre>{@code
      * long score = cache.incr("player:score:123", 10);            // returns 10 the first time
      *
-     * // Edge: a delta of 0 returns the current value unchanged
+     * // Edge: a delta of 0 returns the current value (and initializes a missing key to 0 with no expiration)
      * long current = cache.incr("player:score:123", 0);
      *
      * // Negative: a negative delta is rejected by this wrapper (for cross-backend portability)
@@ -654,9 +822,7 @@ abstract class AbstractJedisCacheClient<T> extends AbstractDistributedCacheClien
     public long incr(final String key, final long delta) throws IllegalStateException, IllegalArgumentException, JedisException {
         assertNotShutdown();
 
-        final byte[] keyBytes = snapshotKey(key);
-        N.checkArgNotNegative(delta, cs.delta);
-
+        final byte[] keyBytes = snapshotCounterKey(key, delta);
         final UnifiedJedis client = route(keyBytes);
         return dispatchLong(() -> client.incrBy(keyBytes, delta));
     }
@@ -712,7 +878,7 @@ abstract class AbstractJedisCacheClient<T> extends AbstractDistributedCacheClien
      * <pre>{@code
      * long inventory = cache.decr("product:stock:456", 5);        // value after subtracting 5
      *
-     * // Edge: a delta of 0 returns the current value unchanged
+     * // Edge: a delta of 0 returns the current value (and initializes a missing key to 0 with no expiration)
      * long current = cache.decr("quota:abc", 0);
      *
      * // Negative: a negative delta is rejected by this wrapper
@@ -739,11 +905,22 @@ abstract class AbstractJedisCacheClient<T> extends AbstractDistributedCacheClien
     public long decr(final String key, final long delta) throws IllegalStateException, IllegalArgumentException, JedisException {
         assertNotShutdown();
 
-        final byte[] keyBytes = snapshotKey(key);
-        N.checkArgNotNegative(delta, cs.delta);
-
+        final byte[] keyBytes = snapshotCounterKey(key, delta);
         final UnifiedJedis client = route(keyBytes);
         return dispatchLong(() -> client.decrBy(keyBytes, delta));
+    }
+
+    /** Validates key before delta, avoiding UTF-8 byte[] allocation on built-in clients when delta is invalid. */
+    private byte[] snapshotCounterKey(final String key, final long delta) {
+        if (usesBuiltInEncoding()) {
+            checkUtf8Key(key);
+            N.checkArgNotNegative(delta, cs.delta);
+            return key.getBytes(Charsets.UTF_8);
+        }
+
+        final byte[] keyBytes = snapshotKey(key);
+        N.checkArgNotNegative(delta, cs.delta);
+        return keyBytes;
     }
 
     /**
@@ -794,39 +971,58 @@ abstract class AbstractJedisCacheClient<T> extends AbstractDistributedCacheClien
      */
     @Override
     public final void disconnect() throws Error {
-        synchronized (commands) {
-            if (commands.shutdown) {
-                return;
-            }
-            commands.shutdown = true;
-            if (commands.running != 0) {
-                return;
-            }
+        if (commands.beginDisconnect()) {
+            closePools();
         }
-        closePools();
     }
 
     /**
-     * Jedis Cluster can rediscover its seed nodes and recreate closed pools during a redirect.
-     * Admit each command and publish shutdown under the same short lock. Never hold that lock
-     * during I/O or wait for a callback that may itself call disconnect().
+     * Lock-free admission gate coordinating command dispatch with {@link #disconnect()}.
+     * Jedis Cluster can rediscover its seed nodes and recreate closed pools during a redirect,
+     * so closing pools must wait until every admitted command completes.
      *
-     * <p>Each successful enter is paired with one leave, without allocating a per-call handle.
+     * <p>State encoding in {@link #state}: bit 63 ({@link #SHUTDOWN_BIT} = {@link Long#MIN_VALUE})
+     * marks shutdown, and bits 0..62 hold the count of running commands. Each successful
+     * {@link #enter()} is paired with one {@link #leave(Throwable)}; whichever of
+     * {@link #beginDisconnect()} or {@link #leave(Throwable)} observes the final transition to
+     * {@code SHUTDOWN_BIT} (zero active commands) closes the pools exactly once.
      */
     private final class ActiveCommands {
-        private volatile boolean shutdown;
-        private int running;
+        private static final long SHUTDOWN_BIT = Long.MIN_VALUE;
 
-        synchronized void enter() {
-            assertNotShutdown();
-            running++;
+        private final AtomicLong state = new AtomicLong();
+
+        boolean isShutdown() {
+            return state.get() < 0L;
+        }
+
+        boolean beginDisconnect() {
+            while (true) {
+                final long current = state.get();
+                if (current < 0L) {
+                    return false;
+                }
+                if (state.compareAndSet(current, current | SHUTDOWN_BIT)) {
+                    return current == 0L;
+                }
+            }
+        }
+
+        void enter() {
+            while (true) {
+                final long current = state.get();
+                if (current < 0L) {
+                    throw new IllegalStateException("This Redis cache client has been disconnected");
+                }
+                if (state.compareAndSet(current, current + 1L)) {
+                    return;
+                }
+            }
         }
 
         void leave(final Throwable commandFailure) {
-            synchronized (this) {
-                if (--running != 0 || !shutdown) {
-                    return;
-                }
+            if (state.decrementAndGet() != SHUTDOWN_BIT) {
+                return;
             }
 
             try {
@@ -894,7 +1090,7 @@ abstract class AbstractJedisCacheClient<T> extends AbstractDistributedCacheClien
     protected abstract void closeClients() throws Error;
 
     final boolean isDisconnected() {
-        return commands.shutdown;
+        return commands.isShutdown();
     }
 
     /**
@@ -918,7 +1114,7 @@ abstract class AbstractJedisCacheClient<T> extends AbstractDistributedCacheClien
      * @return the command's result
      * @throws RuntimeException whatever the command throws, unchanged
      */
-    protected static <R> R runCommand(final Supplier<R> command) throws RuntimeException {
+    static <R> R runCommand(final Supplier<R> command) throws RuntimeException {
         // A cluster fallback can consume a pre-existing interrupt on one node and succeed on
         // another. In that case no exception reaches us, so inspecting failures alone is insufficient.
         final boolean interrupted = Thread.currentThread().isInterrupted();
@@ -937,12 +1133,8 @@ abstract class AbstractJedisCacheClient<T> extends AbstractDistributedCacheClien
     /**
      * Primitive {@code long} counterpart of {@link #runCommand(Supplier)} that avoids boxing
      * {@code del}/{@code incr}/{@code decr} results.
-     *
-     * @param command the command to run on the calling thread
-     * @return the command's primitive {@code long} result
-     * @throws RuntimeException whatever the command throws, unchanged
      */
-    protected static long runLongCommand(final LongSupplier command) throws RuntimeException {
+    private static long runLongCommand(final LongSupplier command) throws RuntimeException {
         final boolean interrupted = Thread.currentThread().isInterrupted();
         try {
             return command.getAsLong();

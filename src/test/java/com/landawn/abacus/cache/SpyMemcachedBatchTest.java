@@ -1114,4 +1114,281 @@ class SpyMemcachedBatchTest {
         operation.writeComplete();
         operation.readFromBuffer(ByteBuffer.wrap((line + "\r\n").getBytes(StandardCharsets.UTF_8)));
     }
+
+    @ParameterizedTest
+    @ValueSource(booleans = { false, true })
+    void redistributedMultiKeyBulkReadPreservesClientErrorAndTimeoutEvenWhenSiblingCloneRepliesEnd(final boolean timeout) throws Exception {
+        final NodeLocator locator = connection.getLocator();
+        when(locator.getPrimary("a1")).thenReturn(a);
+        when(locator.getPrimary("a2")).thenReturn(a);
+
+        doAnswer(call -> {
+            final Map<MemcachedNode, Operation> nodes = call.getArgument(0);
+            final Operation original = nodes.get(a);
+            final List<Operation> clones = new java.util.ArrayList<>(operationFactory.clone((KeyedOperation) original));
+            assertEquals(2, clones.size());
+            final Operation firstClone = clones.get(0);
+            final Operation secondClone = clones.get(1);
+            original.addClone(firstClone);
+            original.addClone(secondClone);
+            if (timeout) {
+                expireInQueue(firstClone);
+            } else {
+                // spymemcached notifies the callback and then throws OperationException from readFromBuffer.
+                assertThrows(OperationException.class, () -> reply(firstClone, "CLIENT_ERROR bad command"));
+            }
+            // Second clone replies END last — must not overwrite clone 1's failure.
+            reply(secondClone, "END");
+            return null;
+        }).when(connection).addOperations(any());
+
+        final Future<?> read = client.asyncGetBulk("a1", "a2");
+        final Throwable cause = assertThrows(ExecutionException.class, read::get).getCause();
+        if (timeout) {
+            assertInstanceOf(TimeoutException.class, cause);
+        } else {
+            final OperationException opEx = assertInstanceOf(OperationException.class, cause);
+            assertEquals(net.spy.memcached.ops.OperationErrorType.CLIENT, opEx.getType());
+        }
+    }
+
+    @Test
+    void redistributedMultiKeyBulkReadFailsFastCancelsSiblingCloneAndHandlesDoubleRedistribution() throws Exception {
+        final NodeLocator locator = connection.getLocator();
+        when(locator.getPrimary("a1")).thenReturn(a);
+        when(locator.getPrimary("a2")).thenReturn(a);
+        final AtomicReference<Operation> secondCloneRef = new AtomicReference<>();
+
+        doAnswer(call -> {
+            final Map<MemcachedNode, Operation> nodes = call.getArgument(0);
+            final Operation original = nodes.get(a);
+            final List<Operation> clones = new java.util.ArrayList<>(operationFactory.clone((KeyedOperation) original));
+            assertEquals(2, clones.size());
+            final Operation firstClone = clones.get(0);
+            final Operation secondClone = clones.get(1);
+            secondCloneRef.set(secondClone);
+            original.addClone(firstClone);
+            original.addClone(secondClone);
+
+            // Re-clone firstClone a second time (double redistribution) and fail the re-cloned op.
+            final Operation reCloned = operationFactory.clone((KeyedOperation) firstClone).iterator().next();
+            firstClone.addClone(reCloned);
+            assertThrows(OperationException.class, () -> reply(reCloned, "SERVER_ERROR overloaded"));
+            return null;
+        }).when(connection).addOperations(any());
+
+        final Future<?> read = client.asyncGetBulk("a1", "a2");
+        final Throwable cause = assertThrows(ExecutionException.class, () -> read.get(1, TimeUnit.SECONDS)).getCause();
+        final OperationException opEx = assertInstanceOf(OperationException.class, cause);
+        assertEquals(net.spy.memcached.ops.OperationErrorType.SERVER, opEx.getType());
+        assertTrue(secondCloneRef.get().isCancelled(), "unresponsive sibling clone must be cancelled on fail-fast");
+    }
+
+    @Test
+    void firstReplySuppressesCasDataCallbacksAfterCompletion() {
+        final StoreOperation.Callback storeDelegate = mock(StoreOperation.Callback.class);
+        final StoreOperation storeOp = operationFactory.store(StoreType.set, "a", 0, 60, new byte[] { 1 }, storeDelegate);
+        final StoreOperation.Callback wrappedStore = (StoreOperation.Callback) storeOp.getCallback();
+        wrappedStore.receivedStatus(new net.spy.memcached.ops.OperationStatus(true, "STORED", StatusCode.SUCCESS));
+        wrappedStore.complete();
+        wrappedStore.gotData("a", 42L);
+        verify(storeDelegate, times(0)).gotData("a", 42L);
+
+        final DeleteOperation.Callback deleteDelegate = mock(DeleteOperation.Callback.class);
+        final DeleteOperation deleteOp = operationFactory.delete("a", deleteDelegate);
+        final DeleteOperation.Callback wrappedDelete = (DeleteOperation.Callback) deleteOp.getCallback();
+        wrappedDelete.receivedStatus(new net.spy.memcached.ops.OperationStatus(true, "DELETED", StatusCode.SUCCESS));
+        wrappedDelete.complete();
+        wrappedDelete.gotData(42L);
+        verify(deleteDelegate, times(0)).gotData(42L);
+    }
+
+    @Test
+    void sizedStoreOperationReleasesWriteBufferOnCancelAndTimeout() {
+        // Non-zero flags + large expiration + payload crosses spymemcached's 32-byte header budget, producing SizedStoreOperation.
+        final StoreOperation op1 = operationFactory.store(StoreType.replace, "a", 123_456, 2_000_000_000, new byte[1_000_000],
+                mock(StoreOperation.Callback.class));
+        assertTrue(op1.getClass().getSimpleName().equals("SizedStoreOperation"), op1.getClass().getName());
+        op1.initialize();
+        assertTrue(op1.getBuffer() != null);
+        op1.cancel();
+        assertNull(op1.getBuffer(), "cancelled WRITE_QUEUED store must release its byte buffer");
+
+        final StoreOperation op2 = operationFactory.store(StoreType.replace, "a", 123_456, 2_000_000_000, new byte[1_000_000],
+                mock(StoreOperation.Callback.class));
+        assertTrue(op2.getClass().getSimpleName().equals("SizedStoreOperation"), op2.getClass().getName());
+        op2.initialize();
+        assertTrue(op2.getBuffer() != null);
+        assertTrue(op2.isTimedOut(-1L));
+        assertNull(op2.getBuffer(), "timed-out WRITE_QUEUED store must release its byte buffer");
+    }
+
+    @Test
+    void mutatorDistinguishesTrueUnsignedOverflowFromNumericErrorResponses() throws Exception {
+        doAnswer(call -> {
+            reply(call.getArgument(1), "9223372036854775808"); // Long.MAX_VALUE + 1 -> signed long overflow
+            return null;
+        }).when(connection).enqueueOperation(any(), any());
+        assertThrows(ArithmeticException.class, () -> client.incr("a", 1L));
+
+        // Exceeds unsigned 64-bit max (2^64) -> invalid reply, not a valid 64-bit unsigned counter overflow.
+        doAnswer(call -> {
+            reply(call.getArgument(1), "18446744073709551616");
+            return null;
+        }).when(connection).enqueueOperation(any(), any());
+        assertThrows(IllegalStateException.class, () -> client.incr("a", 1L));
+
+        // Signed prefix "+42" is rejected by ASCII-digit check rather than accepted by Long.parseLong.
+        doAnswer(call -> {
+            reply(call.getArgument(1), "+42");
+            return null;
+        }).when(connection).enqueueOperation(any(), any());
+        assertThrows(IllegalStateException.class, () -> client.incr("a", 1L));
+    }
+
+    @Test
+    void successfulRedistributedAndDoubleRedistributedBulkReadCompletesPromptlyWithoutDeadlock() throws Exception {
+        client.disconnect();
+        // Use a large timeout (30s) so any expectedNodes accounting bug fails immediately by timing out the test wait.
+        createTwoNodeClient(30_000L);
+        final NodeLocator locator = connection.getLocator();
+        when(locator.getPrimary("a1")).thenReturn(a);
+        when(locator.getPrimary("a2")).thenReturn(a);
+        when(locator.getPrimary("b")).thenReturn(b);
+
+        doAnswer(call -> {
+            final Map<MemcachedNode, Operation> nodes = call.getArgument(0);
+            final Operation originalA = nodes.get(a);
+            final Operation nodeB = nodes.get(b);
+            final List<Operation> clones = new java.util.ArrayList<>(operationFactory.clone((KeyedOperation) originalA));
+            assertEquals(2, clones.size());
+            final Operation firstClone = clones.get(0);
+            final Operation secondClone = clones.get(1);
+            originalA.addClone(firstClone);
+            originalA.addClone(secondClone);
+
+            // Double-redistribute firstClone, complete reCloned with END, then cancel the superseded firstClone.
+            // Because cloneGet reuses FirstReply, cancelling firstClone must NOT inject CANCELLED or double-count.
+            final Operation reCloned = operationFactory.clone((KeyedOperation) firstClone).iterator().next();
+            firstClone.addClone(reCloned);
+            reply(reCloned, "END");
+            firstClone.cancel();
+
+            // Complete sibling clone and node B normally.
+            reply(secondClone, "END");
+            reply(nodeB, "END");
+            return null;
+        }).when(connection).addOperations(any());
+
+        final Future<Map<String, Object>> async = client.asyncGetBulk("a1", "a2", "b");
+        assertEquals(Map.of(), async.get(2, TimeUnit.SECONDS));
+        assertEquals(Map.of(), client.getBulk("a1", "a2", "b"));
+    }
+
+    @Test
+    void redistributedSingleKeyGetSuppressesLaterCancelOnOriginalOperation() throws Exception {
+        doAnswer(call -> {
+            final Operation original = call.getArgument(1);
+            final Operation clone = operationFactory.clone((KeyedOperation) original).iterator().next();
+            original.addClone(clone);
+            // Clone reports temporary server failure, then original is cancelled during reconnect.
+            // Reusing FirstReply ensures the earlier ERR_TEMP_FAIL status is not overwritten by CANCELLED.
+            reply(clone, "LOCK_ERROR");
+            original.cancel();
+            return null;
+        }).when(connection).enqueueOperation(any(), any());
+
+        final Future<Object> read = client.asyncGet("a");
+        assertFalse(read.isCancelled());
+        assertEquals(Future.State.FAILED, read.state());
+        assertInstanceOf(OperationException.class, assertThrows(ExecutionException.class, () -> read.get(2, TimeUnit.SECONDS)).getCause());
+    }
+
+    /**
+     * Regression: a bulk read initially mapped to a single node ({@code expectedNodes == 1}) can
+     * redistribute into multiple clones. If the caller is already waiting inside {@code get()} when
+     * one clone fails while a sibling clone stalls, the caller must wake and fail fast instead of
+     * blocking until timeout inside the driver's latch.
+     */
+    @Test
+    void singleNodeRedistributedBulkReadFailsFastWhenCloneFailsWhileCallerAlreadyWaiting() throws Exception {
+        client.disconnect();
+        createTwoNodeClient(30_000L);
+        final NodeLocator locator = connection.getLocator();
+        when(locator.getPrimary("a1")).thenReturn(a);
+        when(locator.getPrimary("a2")).thenReturn(a);
+
+        final AtomicReference<Operation> firstCloneRef = new AtomicReference<>();
+        final AtomicReference<Operation> secondCloneRef = new AtomicReference<>();
+        doAnswer(call -> {
+            final Map<MemcachedNode, Operation> nodes = call.getArgument(0);
+            assertEquals(1, nodes.size(), "all keys map to a single original node");
+            final Operation original = nodes.get(a);
+            final List<Operation> clones = new java.util.ArrayList<>(operationFactory.clone((KeyedOperation) original));
+            assertEquals(2, clones.size());
+            firstCloneRef.set(clones.get(0));
+            secondCloneRef.set(clones.get(1));
+            original.addClone(clones.get(0));
+            original.addClone(clones.get(1));
+            return null;
+        }).when(connection).addOperations(any());
+
+        final Future<Map<String, Object>> read = client.asyncGetBulk("a1", "a2");
+        final AtomicReference<Throwable> observed = new AtomicReference<>();
+        final Thread waiter = new Thread(() -> {
+            try {
+                read.get(30, TimeUnit.SECONDS);
+            } catch (final Throwable t) {
+                observed.set(t);
+            }
+        });
+        waiter.start();
+        awaitCondition("waiter blocked in Batch.awaitNodes",
+                () -> waiter.getState() == Thread.State.TIMED_WAITING || waiter.getState() == Thread.State.WAITING);
+
+        // Fail clone 1 while clone 2 never replies.
+        assertThrows(OperationException.class, () -> reply(firstCloneRef.get(), "SERVER_ERROR overloaded"));
+
+        waiter.join(2_000L);
+        assertFalse(waiter.isAlive(), "caller must fail fast without waiting for stalled sibling clone");
+        final ExecutionException ee = assertInstanceOf(ExecutionException.class, observed.get());
+        assertInstanceOf(OperationException.class, ee.getCause());
+        assertTrue(secondCloneRef.get().isCancelled(), "stalled sibling clone must be cancelled");
+    }
+
+    /** Regression: redistributing thousands of keys appends clones in O(1) without CopyOnWriteArrayList quadratic copies. */
+    @Test
+    void largeMultiKeyRedistributionCompletesPromptly() throws Exception {
+        // Verify Batch.operations uses ConcurrentLinkedQueue (O(1) append) rather than CopyOnWriteArrayList (O(N^2)).
+        final Class<?> batchClass = Class.forName(SpyMemcached.class.getName() + "$Batch");
+        final var ctor = batchClass.getDeclaredConstructor();
+        ctor.setAccessible(true);
+        final var opsField = batchClass.getDeclaredField("operations");
+        opsField.setAccessible(true);
+        assertInstanceOf(java.util.concurrent.ConcurrentLinkedQueue.class, opsField.get(ctor.newInstance()));
+
+        final NodeLocator locator = connection.getLocator();
+        when(locator.getPrimary(org.mockito.ArgumentMatchers.anyString())).thenReturn(a);
+        final int count = 10_000;
+        final List<String> keys = new java.util.ArrayList<>(count);
+        for (int i = 0; i < count; i++) {
+            keys.add("k-" + i);
+        }
+
+        doAnswer(call -> {
+            final Map<MemcachedNode, Operation> nodes = call.getArgument(0);
+            final Operation original = nodes.get(a);
+            for (final Operation clone : operationFactory.clone((KeyedOperation) original)) {
+                original.addClone(clone);
+                reply(clone, "END");
+            }
+            return null;
+        }).when(connection).addOperations(any());
+
+        // Time the entire asyncGetBulk (including clone creation and registration) + get() together.
+        final long startNanos = System.nanoTime();
+        assertEquals(Map.of(), client.asyncGetBulk(keys).get(5, TimeUnit.SECONDS));
+        final long elapsedMillis = TimeUnit.NANOSECONDS.toMillis(System.nanoTime() - startNanos);
+        assertTrue(elapsedMillis < 3_000L, "10,000-key redistribution took too long (" + elapsedMillis + " ms)");
+    }
 }

@@ -886,6 +886,59 @@ class KryoTranscoderTest {
             assertSame(missing, thrown.getCause());
         }
 
+        @Test
+        void decodeWrapsCorruptBigIntegerAndCollectionIllegalArgumentExceptions() {
+            final KryoTranscoder<Object> tx = new KryoTranscoder<>();
+            final byte[] bigIntEncoded = tx.encode(java.math.BigInteger.ZERO).getData();
+            final CachedData badBigInt = new CachedData(0, new byte[] { bigIntEncoded[0], 1 }, CachedData.MAX_SIZE);
+            assertThrows(KryoException.class, () -> tx.decode(badBigInt));
+
+            final byte[] listEncoded = tx.encode(new java.util.ArrayList<>()).getData();
+            final byte[] badListBytes;
+            try (Output out = new Output(listEncoded.length + 8)) {
+                out.write(listEncoded, 0, listEncoded.length - 1);
+                out.writeVarIntFlag(false, Integer.MIN_VALUE + 1, true);
+                badListBytes = out.toBytes();
+            }
+            final CachedData badList = new CachedData(0, badListBytes, CachedData.MAX_SIZE);
+            assertThrows(KryoException.class, () -> tx.decode(badList));
+        }
+
+        @Test
+        void singleByteWritesAtChunkBoundaryGrowNormallyInsteadOfAllocatingOneByteChunk() throws Exception {
+            final Class<?> streamClass = Class.forName(KryoTranscoder.class.getName() + "$SizeLimitedOutputStream");
+            final var ctor = streamClass.getDeclaredConstructor(int.class);
+            ctor.setAccessible(true);
+            final java.io.OutputStream out = (java.io.OutputStream) ctor.newInstance(32_768);
+            for (int i = 0; i < 8_193; i++) {
+                out.write(i & 0xFF);
+            }
+            final var activeChunkField = streamClass.getDeclaredField("activeChunk");
+            activeChunkField.setAccessible(true);
+            final byte[] activeChunk = (byte[]) activeChunkField.get(out);
+            assertEquals(16_384, activeChunk.length);
+        }
+
+        @Test
+        void emptyByteArrayFastPathCachesIsolatesAndEnforcesMaxSize() {
+            final KryoTranscoder<Object> tx = new KryoTranscoder<>();
+            final CachedData first = tx.encode(new byte[0]);
+            final byte[] expected = first.getData().clone();
+            // Mutate caller's returned array to verify the cached template is defensively cloned.
+            if (first.getData().length > 0) {
+                first.getData()[0] ^= (byte) 0xFF;
+            }
+
+            final CachedData second = tx.encode(new byte[0]);
+            assertArrayEquals(expected, second.getData());
+            final Object decoded = tx.decode(second);
+            assertInstanceOf(byte[].class, decoded);
+            assertEquals(0, ((byte[]) decoded).length);
+
+            // A transcoder whose maxSize is smaller than the encoded empty byte[] must still reject it.
+            assertThrows(IllegalArgumentException.class, () -> new KryoTranscoder<>(1).encode(new byte[0]));
+        }
+
     }
 
     private static KryoParser chunkedParser(final AtomicInteger chunksWritten) {

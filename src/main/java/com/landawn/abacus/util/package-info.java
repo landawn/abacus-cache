@@ -41,14 +41,17 @@
  * tokens and atomic conditional release where overlap could corrupt data.
  *
  * <p>Lock keys share the underlying Memcached keyspace with ordinary cache entries and
- * native counters. The default key mapping adds no namespace. Override {@code MemcachedLock.toKey(Object)}
- * with a deterministic lock-specific prefix when other cache data uses the same servers.
+ * native counters. The default key mapping adds no namespace. Pass a dedicated key prefix to
+ * {@link com.landawn.abacus.util.MemcachedLock#MemcachedLock(String, String)} (or override
+ * {@code MemcachedLock.toKey(Object)}) when other cache data uses the same servers.
  * Serialized metadata can coincidentally look like decimal digits, allowing a counter command
  * to overwrite it. Conversely, releasing a lease deletes any entry under the lease key. All
  * participants coordinating the same target must use the same mapping and server order. Checking
  * whether a lease exists does not require decoding its metadata. A lease without metadata
  * uses an empty byte array as its marker. {@link com.landawn.abacus.util.MemcachedLock#get(Object)}
- * returns {@code null} for both this marker and a missing lease.
+ * returns {@code null} for both this marker and a missing lease when participants share the same
+ * transcoder family (mixing Kryo and Java serialization can cause {@code get(Object)} to fail even
+ * on a value-less lease).
  *
  * <p>{@code abacus-common} and spymemcached ({@code net.spy:spymemcached}) are {@code provided}-scope
  * dependencies of this library, so both must be on your runtime classpath. Kryo

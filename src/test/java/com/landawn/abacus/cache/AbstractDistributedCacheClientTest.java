@@ -419,6 +419,21 @@ class AbstractDistributedCacheClientTest {
         }
     }
 
+    @Test
+    void containsFailureHandlesNullDirectMatchLeafAndCyclesAndCheckBulkKeyReportsIndex() {
+        assertFalse(AbstractDistributedCacheClient.containsFailure(null, t -> true, null));
+        assertTrue(AbstractDistributedCacheClient.containsFailure(new InterruptedException(), InterruptedException.class::isInstance, null));
+        assertFalse(AbstractDistributedCacheClient.containsFailure(new IllegalStateException("leaf"), InterruptedException.class::isInstance, null));
+
+        final IllegalStateException cycleA = new IllegalStateException("a");
+        final IllegalStateException cycleB = new IllegalStateException("b", cycleA);
+        cycleA.addSuppressed(cycleB);
+        assertFalse(AbstractDistributedCacheClient.containsFailure(cycleA, InterruptedException.class::isInstance, null));
+
+        final IllegalArgumentException ex = assertThrows(IllegalArgumentException.class, () -> AbstractDistributedCacheClient.checkBulkKeys("ok", "bad\uDC00"));
+        assertTrue(ex.getMessage().contains("index 1") && ex.getMessage().contains("index: 3"), ex::getMessage);
+    }
+
     @SuppressWarnings("unchecked")
     private static <T> DistributedCacheClient<T> newProxy(final InvocationHandler handler) {
         return (DistributedCacheClient<T>) Proxy.newProxyInstance(DistributedCacheClient.class.getClassLoader(),

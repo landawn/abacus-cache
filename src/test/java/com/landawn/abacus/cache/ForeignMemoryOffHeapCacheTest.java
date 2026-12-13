@@ -15,6 +15,7 @@ import static org.junit.jupiter.api.Assertions.assertTrue;
 
 import java.lang.foreign.Arena;
 import java.lang.reflect.Field;
+import java.nio.ByteBuffer;
 import java.nio.charset.StandardCharsets;
 import java.util.Map;
 import java.util.concurrent.atomic.AtomicBoolean;
@@ -152,20 +153,33 @@ class ForeignMemoryOffHeapCacheTest {
      * Exercises the failure branch of {@code allocate()} directly: {@code Arena.allocate} rejects
      * an overflowing size with {@link OutOfMemoryError} and a negative size with
      * {@link IllegalArgumentException}. The failure must propagate unchanged (the fresh arena is
-     * closed, not self-suppressed) and must not disturb the live arena/segment already backing the
-     * cache.
+    /**
+     * Direct {@link ForeignMemoryOffHeapCache#allocate(long)} failures on an uninitialized instance
+     * must close the temporary arena without self-suppression and propagate the allocation error.
      */
     @Test
-    void allocateDirectFailureRethrowsAndLeavesLiveSegmentUsable() {
+    void allocateDirectFailureRethrowsWithoutLeakingArena() {
+        final ForeignMemoryOffHeapCache<?, ?> uninitialized = Mockito.mock(ForeignMemoryOffHeapCache.class, Mockito.CALLS_REAL_METHODS);
+
+        final OutOfMemoryError oom = assertThrows(OutOfMemoryError.class, () -> uninitialized.allocate(Long.MAX_VALUE));
+        assertEquals(0, oom.getSuppressed().length);
+        assertThrows(IllegalArgumentException.class, () -> uninitialized.allocate(-1L));
+    }
+
+    /**
+     * Re-invoking {@link ForeignMemoryOffHeapCache#allocate(long)} on an already-allocated cache
+     * must fail fast with {@link IllegalStateException} rather than leaking the live {@link Arena}.
+     */
+    @Test
+    void allocateOnAlreadyAllocatedCacheThrowsIllegalStateExceptionAndPreservesLiveSegment() {
         final ForeignMemoryOffHeapCache<String, byte[]> cache = ForeignMemoryOffHeapCache.<String, byte[]> builder().capacityInMB(1).build();
 
         try {
             final byte[] value = { 1, 2, 3 };
             assertTrue(cache.put("k", value));
 
-            final OutOfMemoryError oom = assertThrows(OutOfMemoryError.class, () -> cache.allocate(Long.MAX_VALUE));
-            assertEquals(0, oom.getSuppressed().length);
-            assertThrows(IllegalArgumentException.class, () -> cache.allocate(-1L));
+            assertThrows(IllegalStateException.class, () -> cache.allocate(64L));
+            assertThrows(IllegalStateException.class, () -> cache.allocate(Long.MAX_VALUE));
 
             assertArrayEquals(value, cache.getOrNull("k"));
             assertTrue(cache.put("k2", new byte[] { 4, 5 }));
@@ -180,7 +194,7 @@ class ForeignMemoryOffHeapCacheTest {
      * must fail with {@link OutOfMemoryError} rather than return a half-built cache. (It fails while
      * sizing the base-class segment table, before {@code allocate()} is reached; the arena-cleanup
      * branch of {@code allocate()} itself is covered by
-     * {@link #allocateDirectFailureRethrowsAndLeavesLiveSegmentUsable()} and
+     * {@link #allocateDirectFailureRethrowsWithoutLeakingArena()} and
      * {@link #allocationFailureRetainsItsIdentityWhenArenaCleanupAlsoFails(boolean)}.)
      */
     @Test
@@ -191,25 +205,21 @@ class ForeignMemoryOffHeapCacheTest {
     @ParameterizedTest
     @ValueSource(booleans = { false, true })
     void allocationFailureRetainsItsIdentityWhenArenaCleanupAlsoFails(final boolean reusedFailure) {
-        final ForeignMemoryOffHeapCache<String, byte[]> cache = ForeignMemoryOffHeapCache.<String, byte[]> builder().capacityInMB(1).build();
+        final ForeignMemoryOffHeapCache<?, ?> uninitialized = Mockito.mock(ForeignMemoryOffHeapCache.class, Mockito.CALLS_REAL_METHODS);
         final IllegalStateException allocationFailure = new IllegalStateException("allocation failed");
         final IllegalStateException cleanupFailure = reusedFailure ? allocationFailure : new IllegalStateException("arena close failed");
         try (Arena actual = Arena.ofShared()) {
             final Arena failing = Mockito.spy(actual);
-            Mockito.doThrow(allocationFailure).when(failing).allocate(64L);
+            Mockito.doThrow(allocationFailure).when(failing).allocate(64L, AbstractOffHeapCache.MIN_BLOCK_SIZE);
             Mockito.doThrow(cleanupFailure).when(failing).close();
             try (MockedStatic<Arena> arenas = Mockito.mockStatic(Arena.class)) {
                 arenas.when(Arena::ofShared).thenReturn(failing);
-                assertSame(allocationFailure, assertThrows(IllegalStateException.class, () -> cache.allocate(64)));
+                assertSame(allocationFailure, assertThrows(IllegalStateException.class, () -> uninitialized.allocate(64)));
             }
             assertEquals(reusedFailure ? 0 : 1, allocationFailure.getSuppressed().length);
             if (!reusedFailure) {
                 assertSame(cleanupFailure, allocationFailure.getSuppressed()[0]);
             }
-            assertTrue(cache.put("key", new byte[] { 1, 2 }));
-            assertArrayEquals(new byte[] { 1, 2 }, cache.getOrNull("key"));
-        } finally {
-            cache.close();
         }
     }
 
@@ -404,6 +414,67 @@ class ForeignMemoryOffHeapCacheTest {
         }
 
         return bytes;
+    }
+
+    /** Direct, read-only, single-slot, multi-slot, and empty ByteBuffers copy directly into FFM memory. */
+    @Test
+    void directAndReadOnlyByteBuffersRoundTripWithoutMutatingBufferState() {
+        final ForeignMemoryOffHeapCache<String, ByteBuffer> cache = ForeignMemoryOffHeapCache.<String, ByteBuffer> builder()
+                .capacityInMB(4)
+                .maxBlockSizeInBytes(1024)
+                .evictDelay(0)
+                .build();
+        try {
+            final byte[] smallBytes = new byte[120];
+            for (int i = 0; i < smallBytes.length; i++) {
+                smallBytes[i] = (byte) (i * 7 + 3);
+            }
+            final ByteBuffer directSmall = ByteBuffer.allocateDirect(200);
+            directSmall.put(smallBytes);
+            directSmall.limit(180);
+
+            final byte[] multiBytes = new byte[2500];
+            for (int i = 0; i < multiBytes.length; i++) {
+                multiBytes[i] = (byte) (i * 13 + 1);
+            }
+            final ByteBuffer readOnlyDirectMulti = ByteBuffer.allocateDirect(multiBytes.length).put(multiBytes).asReadOnlyBuffer();
+            final ByteBuffer readOnlyHeap = ByteBuffer.wrap(smallBytes).position(smallBytes.length).asReadOnlyBuffer();
+            final ByteBuffer emptyDirect = ByteBuffer.allocateDirect(16);
+
+            assertTrue(cache.put("direct-small", directSmall));
+            assertTrue(cache.put("ro-direct-multi", readOnlyDirectMulti));
+            assertTrue(cache.put("ro-heap", readOnlyHeap));
+            assertTrue(cache.put("empty-direct", emptyDirect));
+
+            // Source buffer position/limit must be completely untouched.
+            assertEquals(smallBytes.length, directSmall.position());
+            assertEquals(180, directSmall.limit());
+            assertEquals(multiBytes.length, readOnlyDirectMulti.position());
+
+            final ByteBuffer gotSmall = cache.getOrNull("direct-small");
+            gotSmall.flip();
+            final byte[] actualSmall = new byte[gotSmall.remaining()];
+            gotSmall.get(actualSmall);
+            assertArrayEquals(smallBytes, actualSmall);
+
+            final ByteBuffer gotMulti = cache.getOrNull("ro-direct-multi");
+            gotMulti.flip();
+            final byte[] actualMulti = new byte[gotMulti.remaining()];
+            gotMulti.get(actualMulti);
+            assertArrayEquals(multiBytes, actualMulti);
+
+            final ByteBuffer gotRoHeap = cache.getOrNull("ro-heap");
+            gotRoHeap.flip();
+            final byte[] actualRoHeap = new byte[gotRoHeap.remaining()];
+            gotRoHeap.get(actualRoHeap);
+            assertArrayEquals(smallBytes, actualRoHeap);
+
+            final ByteBuffer gotEmpty = cache.getOrNull("empty-direct");
+            assertEquals(0, gotEmpty.position());
+            assertEquals(0, gotEmpty.limit());
+        } finally {
+            cache.close();
+        }
     }
 
 }

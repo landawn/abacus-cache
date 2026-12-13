@@ -16,10 +16,13 @@ package com.landawn.abacus.cache;
 
 import java.util.Collections;
 import java.util.ConcurrentModificationException;
+import java.util.Hashtable;
 import java.util.LinkedHashMap;
 import java.util.Map;
 import java.util.Objects;
 import java.util.concurrent.ArrayBlockingQueue;
+import java.util.concurrent.ConcurrentHashMap;
+import java.util.concurrent.ConcurrentSkipListMap;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
 import java.util.concurrent.RejectedExecutionException;
@@ -65,7 +68,8 @@ import com.landawn.abacus.util.u.Optional;
  *
  * <p>Subclasses should coordinate shutdown with concurrent access, document resource
  * ownership, and keep {@link #close()} idempotent. The property map is independent of the
- * stored entries and remains available after closure.
+ * stored entries; property reads remain available after closure, while {@link #setProperty(String, Object)}
+ * and {@link #removeProperty(String)} reject mutations once closed.
  *
  * @param <K> the key type
  * @param <V> the value type
@@ -202,33 +206,51 @@ public abstract class AbstractCache<K, V> implements Cache<K, V> {
 
         @Override
         public boolean remove(final Object key, final Object value) {
-            return updateIfEqual(key, value, () -> values.remove(key));
+            return updateIfEqual(key, value, false, null);
         }
 
         @Override
         public boolean replace(final K key, final V oldValue, final V newValue) {
-            return updateIfEqual(key, oldValue, () -> values.put(key, newValue));
+            return updateIfEqual(key, oldValue, true, newValue);
         }
 
-        private boolean updateIfEqual(final Object key, final Object expected, final Runnable update) {
+        @SuppressWarnings("unchecked")
+        private boolean updateIfEqual(final Object key, final Object expected, final boolean isReplace, final V newValue) {
+            // Fast path for null expected value: a non-null stored value can never legally equal null,
+            // so comparing under the lock avoids invoking a stored value's equals(null) and saves a lock round-trip.
+            if (expected == null) {
+                synchronized (values) {
+                    if (values.get(key) != null || !values.containsKey(key)) {
+                        return false;
+                    }
+                    if (isReplace) {
+                        values.put((K) key, newValue);
+                    } else {
+                        values.remove(key);
+                    }
+                    return true;
+                }
+            }
+
             // The synchronized map's conditional methods call equals under its lock. A value
             // can itself be another cache's property bag, so comparing it there risks deadlock.
             for (;;) {
                 final V observed = values.get(key);
-                if (!Objects.equals(observed, expected)) {
+                if (observed == null || !Objects.equals(observed, expected)) {
                     return false;
                 }
 
                 synchronized (values) {
                     // Another writer may have changed the mapping during the comparison.
-                    // Retry on a different reference and distinguish absence from a stored null.
+                    // Retry on a different reference before committing.
                     if (values.get(key) != observed) {
                         continue;
                     }
-                    if (observed == null && !values.containsKey(key)) {
-                        return false;
+                    if (isReplace) {
+                        values.put((K) key, newValue);
+                    } else {
+                        values.remove(key);
                     }
-                    update.run();
                     return true;
                 }
             }
@@ -333,11 +355,18 @@ public abstract class AbstractCache<K, V> implements Cache<K, V> {
                 return;
             }
 
+            final int size = m.size();
+            if (size == 0) {
+                return;
+            }
+
             // A synchronized source can be hidden behind an unmodifiable view. Call its
             // forEach outside our monitor so it can lock its own traversal without nesting locks.
-            final Map<K, V> snapshot = LinkedHashMap.newLinkedHashMap(m.size());
+            final Map<K, V> snapshot = LinkedHashMap.newLinkedHashMap(size);
             m.forEach(snapshot::put);
-            values.putAll(snapshot);
+            if (!snapshot.isEmpty()) {
+                values.putAll(snapshot);
+            }
         }
 
         @Override
@@ -392,14 +421,18 @@ public abstract class AbstractCache<K, V> implements Cache<K, V> {
 
         @Override
         public String toString() {
-            final int size = values.size();
-            if (size == 0) {
-                return "{}";
-            }
+            final Map<K, Object> snapshot;
+            synchronized (values) {
+                final int size = values.size();
+                if (size == 0) {
+                    return "{}";
+                }
 
-            // Preserve Map.toString's direct self-reference marker on the detached map.
-            final Map<K, Object> snapshot = LinkedHashMap.newLinkedHashMap(size);
-            values.forEach((key, value) -> snapshot.put(key, value == this ? snapshot : value));
+                // Preserve Map.toString's direct self-reference marker on the detached map,
+                // sized and copied atomically under one lock so value.toString() runs outside it.
+                snapshot = LinkedHashMap.newLinkedHashMap(size);
+                values.forEach((key, value) -> snapshot.put(key, value == this ? snapshot : value));
+            }
             return snapshot.toString();
         }
     }
@@ -501,6 +534,7 @@ public abstract class AbstractCache<K, V> implements Cache<K, V> {
      *
      * @throws IllegalStateException {@inheritDoc}
      * @throws IllegalArgumentException {@inheritDoc}
+     * @throws UnsupportedOperationException {@inheritDoc}
      * @throws RejectedExecutionException {@inheritDoc}
      * @throws RuntimeException if the delegated cache operation propagates a backend write, serialization, or cache callback failure
      * @throws StackOverflowError if Kryo serialization in the delegated put (a Kryo-backed distributed client,
@@ -508,7 +542,8 @@ public abstract class AbstractCache<K, V> implements Cache<K, V> {
      *         arrays in {@code value}
      */
     @Override
-    public boolean put(final K key, final V value) throws IllegalStateException, IllegalArgumentException, RuntimeException, StackOverflowError {
+    public boolean put(final K key, final V value) throws IllegalStateException, IllegalArgumentException, UnsupportedOperationException,
+            RejectedExecutionException, RuntimeException, StackOverflowError {
         return put(key, value, defaultLiveTime, defaultMaxIdleTime);
     }
 
@@ -814,6 +849,38 @@ public abstract class AbstractCache<K, V> implements Cache<K, V> {
         assertNotClosedForPropertyMutation();
 
         return (T) properties.remove(propName);
+    }
+
+    private static final Class<?> IMMUTABLE_MAP_0_CLASS = Map.of().getClass();
+    private static final Class<?> IMMUTABLE_MAP_1_CLASS = Map.of("k", "v").getClass();
+    private static final Class<?> IMMUTABLE_MAP_N_CLASS = Map.of("k1", "v1", "k2", "v2").getClass();
+
+    /**
+     * Validates that no key or value in {@code entries} is {@code null}, skipping traversal for
+     * map types whose contract already forbids {@code null} keys and values.
+     * Kept on {@code AbstractCache} so optional backends (e.g., {@link CaffeineCache} and
+     * {@link Ehcache}) share the check without triggering classloading of each other's dependencies.
+     */
+    static void validateNonNullEntries(final Map<?, ?> entries) {
+        if (entries.isEmpty() || isNullKeyAndValueForbiddingMap(entries)) {
+            return;
+        }
+
+        entries.forEach((key, value) -> {
+            if (key == null) {
+                throw new IllegalArgumentException("null key is found in entries");
+            }
+
+            if (value == null) {
+                throw new IllegalArgumentException("null value is found in entries");
+            }
+        });
+    }
+
+    private static boolean isNullKeyAndValueForbiddingMap(final Map<?, ?> map) {
+        final Class<?> cls = map.getClass();
+        return cls == ConcurrentHashMap.class || cls == ConcurrentSkipListMap.class || cls == Hashtable.class || cls == IMMUTABLE_MAP_N_CLASS
+                || cls == IMMUTABLE_MAP_1_CLASS || cls == IMMUTABLE_MAP_0_CLASS;
     }
 
     /**

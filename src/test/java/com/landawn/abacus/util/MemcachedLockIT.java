@@ -111,25 +111,4 @@ class MemcachedLockIT {
     void isLockedFalseWhenNotHeld() {
         assertFalse(lock.isLocked("never-locked"));
     }
-
-    // Compatibility
-
-    /**
-     * The deprecated {@code lock}/{@code unlock}/{@code tryUnlockQuietly} aliases must keep delegating
-     * to their renamed counterparts ({@code tryLock}/{@code tryUnlock}/{@code unlockQuietly}) so
-     * existing callers keep working until the aliases are removed.
-     */
-    @Test
-    @SuppressWarnings("removal") // the aliases are deprecated for removal; "deprecation" does not cover that warning
-    void deprecatedAliasesDelegateToNewNames() {
-        assertTrue(lock.lock("dep", 10_000), "deprecated lock() should still acquire");
-        assertTrue(lock.isLocked("dep"));
-        assertTrue(lock.unlock("dep"), "deprecated unlock() should still release");
-        assertFalse(lock.isLocked("dep"));
-
-        assertTrue(lock.lock("dep", "holder", 10_000L), "deprecated value lock() should still acquire");
-        assertEquals("holder", lock.get("dep"));
-        assertTrue(lock.tryUnlockQuietly("dep"), "deprecated tryUnlockQuietly() should still release");
-        assertFalse(lock.isLocked("dep"));
-    }
 }

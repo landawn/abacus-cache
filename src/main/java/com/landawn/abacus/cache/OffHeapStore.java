@@ -52,18 +52,19 @@ import com.landawn.abacus.annotation.MayReturnNull;
  *     to the implementation.</li>
  * <li>No callbacks into the cache - the owning cache calls these methods while holding its own
  *     internal locks. While open it holds a lifecycle read lock around all store calls, the key's
- *     map-bin lock around writes and removals, and the entry monitor while reading, replacing or
- *     removing a live disk entry's bytes. It holds the exclusive lifecycle write lock during
+ *     map-bin lock around writes and removals, a shared entry read hold while reading a live disk
+ *     entry's bytes (allowing concurrent reads of the same key), and an exclusive entry write hold
+ *     while replacing or removing them. It holds the exclusive lifecycle write lock during
  *     shutdown. An implementation must not call back into that cache (in
  *     particular, calling {@code cache.close()} synchronously fails with
  *     {@link IllegalStateException}, except from the calls the cache's own {@code close()} makes,
  *     where it returns at once). A slow {@code put} or {@code remove} also delays concurrent
  *     writes to the same key and to other keys that share its internal map bin. It delays reads of
  *     the same key only when it overwrites or removes the bytes of an existing disk-backed entry
- *     (the read waits for that entry's monitor); while a {@code put} spills a value for a key that
- *     has no disk-backed entry yet, reads still see the previous in-memory value, or the key's absence.
- *     A slow {@code get} delays concurrent writes and removals of the same key (and, while they
- *     wait, other keys sharing their map bin), and every store call delays {@code close()}.</li>
+ *     (the read waits for that entry's exclusive write hold); while a {@code put} spills a value for
+ *     a key that has no disk-backed entry yet, reads still see the previous in-memory value, or the
+ *     key's absence. A slow {@code get} delays concurrent writes and removals of the same key (and,
+ *     while they wait, other keys sharing their map bin), and every store call delays {@code close()}.</li>
  * </ul>
  *
  * <p>The example keeps its file index in memory. Reuse the same instance for writes, reads
@@ -109,12 +110,14 @@ import com.landawn.abacus.annotation.MayReturnNull;
  *     public boolean put(K key, byte[] value) {
  *         synchronized (stripeFor(key)) {
  *             Path file = null;
+ *             boolean published = false;
  *             try {
  *                 // Let the file system allocate a unique path; deriving one from key.hashCode()
  *                 // would let distinct keys with the same hash overwrite each other's data.
  *                 file = Files.createTempFile(storageDir, "offheap-", ".cache");
  *                 Files.write(file, value);
  *                 Path previous = keyToFile.put(key, file);
+ *                 published = true;
  *                 if (previous != null) {
  *                     try {
  *                         Files.deleteIfExists(previous); // best-effort cleanup of superseded bytes
@@ -125,14 +128,15 @@ import com.landawn.abacus.annotation.MayReturnNull;
  *                 return true;
  *             } catch (IOException e) {
  *                 // The unique path was never published, so the previous mapping is unchanged.
- *                 if (file != null) {
+ *                 return false;
+ *             } finally {
+ *                 if (!published && file != null) {
  *                     try {
- *                         Files.deleteIfExists(file); // best-effort cleanup of a partial write
+ *                         Files.deleteIfExists(file); // best-effort cleanup on IOException, RuntimeException, or Error
  *                     } catch (IOException ignored) {
  *                         // No mapping points at this unique path.
  *                     }
  *                 }
- *                 return false;
  *             }
  *         }
  *     }
@@ -300,10 +304,15 @@ public interface OffHeapStore<K> extends AutoCloseable {
      * invalid argument) leaves the store open
      * and owned by the caller.
      *
+     * <p>The method is expected to be idempotent (safe to call more than once). Once closed,
+     * implementations that reject subsequent {@code get}/{@code put}/{@code remove} calls should
+     * throw an unchecked exception (typically {@link IllegalStateException}) rather than silently
+     * returning {@code null} or {@code false}.
+     *
      * @throws RuntimeException if an overriding implementation fails while releasing its backing resources
      */
     @Override
-    default void close() {
+    default void close() throws RuntimeException {
         // No-op by default; stores holding OS resources should override.
     }
 

@@ -105,6 +105,22 @@ public final class CacheFactory {
     }
 
     /**
+     * Uses the supplied pool for all storage, capacity, and maintenance decisions, with the
+     * framework default TTL ({@link Cache#DEFAULT_LIVE_TIME}) and idle time ({@link Cache#DEFAULT_MAX_IDLE_TIME}).
+     * Closing the returned cache closes this pool. Give it a dedicated pool.
+     *
+     * @param <K> the type of keys maintained by the cache
+     * @param <V> the type of cached values
+     * @param pool the pre-configured KeyedObjectPool to use for managing cache entries (must not be null)
+     * @return a new LocalCache instance configured with the specified pool
+     * @throws IllegalArgumentException if pool is null
+     * @see #createLocalCache(KeyedObjectPool, long, long)
+     */
+    public static <K, V> LocalCache<K, V> createLocalCache(final KeyedObjectPool<K, PoolableAdapter<V>> pool) throws IllegalArgumentException {
+        return new LocalCache<>(pool);
+    }
+
+    /**
      * Uses the supplied pool for all storage, capacity and maintenance decisions.
      * Closing the returned cache closes this pool. Give it a dedicated pool.
      *
@@ -117,10 +133,11 @@ public final class CacheFactory {
      * @throws IllegalArgumentException if pool is null
      * @see #createLocalCache(int, long)
      * @see #createLocalCache(int, long, long, long)
+     * @see #createLocalCache(KeyedObjectPool)
      */
     public static <K, V> LocalCache<K, V> createLocalCache(final KeyedObjectPool<K, PoolableAdapter<V>> pool, final long defaultLiveTime,
             final long defaultMaxIdleTime) throws IllegalArgumentException {
-        return new LocalCache<>(defaultLiveTime, defaultMaxIdleTime, pool);
+        return new LocalCache<>(pool, defaultLiveTime, defaultMaxIdleTime);
     }
 
     /**
@@ -215,6 +232,9 @@ public final class CacheFactory {
      * @throws OutOfMemoryError if allocation of the arena or its metadata fails
      * @throws RejectedExecutionException if the maintenance scheduler rejects the task
      * @throws IllegalStateException if JVM shutdown prevents shutdown hook registration
+     * @see #createForeignMemoryOffHeapCache(int, long)
+     * @see #createForeignMemoryOffHeapCache(int, long, long, long)
+     * @see ForeignMemoryOffHeapCache#builder()
      */
     public static <K, V> ForeignMemoryOffHeapCache<K, V> createForeignMemoryOffHeapCache(final int capacityInMB)
             throws IllegalArgumentException, OutOfMemoryError, RejectedExecutionException, IllegalStateException {
@@ -234,6 +254,8 @@ public final class CacheFactory {
      * @throws OutOfMemoryError if allocation of the arena or its metadata fails
      * @throws RejectedExecutionException if enabled maintenance cannot be scheduled
      * @throws IllegalStateException if JVM shutdown prevents shutdown hook registration
+     * @see #createForeignMemoryOffHeapCache(int)
+     * @see #createForeignMemoryOffHeapCache(int, long, long, long)
      */
     public static <K, V> ForeignMemoryOffHeapCache<K, V> createForeignMemoryOffHeapCache(final int capacityInMB, final long evictDelay)
             throws IllegalArgumentException, OutOfMemoryError, RejectedExecutionException, IllegalStateException {
@@ -255,6 +277,8 @@ public final class CacheFactory {
      * @throws OutOfMemoryError if allocation of the arena or its metadata fails
      * @throws RejectedExecutionException if enabled maintenance cannot be scheduled
      * @throws IllegalStateException if JVM shutdown prevents shutdown hook registration
+     * @see #createForeignMemoryOffHeapCache(int)
+     * @see #createForeignMemoryOffHeapCache(int, long)
      */
     public static <K, V> ForeignMemoryOffHeapCache<K, V> createForeignMemoryOffHeapCache(final int capacityInMB, final long evictDelay,
             final long defaultLiveTime, final long defaultMaxIdleTime)
@@ -267,8 +291,10 @@ public final class CacheFactory {
      * Configure size limits, expiration, and {@code recordStats()} on the Caffeine instance before
      * passing it in: the wrapper ignores the per-entry {@code liveTime}/{@code maxIdleTime} arguments.
      *
-     * <p><b>&#9888;&#65039; Shared-instance impact:</b> Closing the returned {@link CaffeineCache}
-     * invalidates every entry in {@code caffeineCache}.
+     * <p><b>Shared-instance impact:</b> Closing the returned {@link CaffeineCache} detaches the
+     * wrapper and leaves {@code caffeineCache} and its entries intact (matching {@link #createEhcache}).
+     * Use {@link CaffeineCache#CaffeineCache(com.github.benmanes.caffeine.cache.Cache, boolean)} with
+     * {@code invalidateOnClose = true} to invalidate delegate entries on close.
      *
      * <p><b>Usage Examples:</b>
      * <pre>{@code
@@ -294,8 +320,8 @@ public final class CacheFactory {
      * {@code CacheManager}) before passing it in: the wrapper ignores the per-entry
      * {@code liveTime}/{@code maxIdleTime} arguments.
      *
-     * <p><b>Shared-instance impact:</b> unlike {@link #createCaffeineCache}, closing the returned
-     * wrapper neither clears nor closes {@code ehcache}; its lifecycle stays with its {@code CacheManager}.
+     * <p><b>Shared-instance impact:</b> closing the returned wrapper neither clears nor closes
+     * {@code ehcache}; its lifecycle stays with its {@code CacheManager} (matching {@link #createCaffeineCache}).
      *
      * <p><b>Usage Examples:</b>
      * <pre>{@code
@@ -370,8 +396,8 @@ public final class CacheFactory {
      * @param <V> the type of cached values
      * @param client the distributed cache client to wrap (must not be null)
      * @param keyPrefix the key prefix to prepend to all keys (can be empty string or null for no prefix)
-     * @param maxFailuresBeforeCircuitOpen the maximum number of consecutive failures before the circuit breaker opens
-     *                             (must be non-negative); {@code 0} opens it after the first recorded backend failure
+     * @param maxFailuresBeforeCircuitOpen number of consecutive read failures that opens the circuit
+     *                             (must be non-negative); {@code 0} and {@code 1} both open it on the first failure
      * @param retryDelay milliseconds before retrying from the most recent failure, or zero to try every read
      * @return a new DistributedCache instance with custom circuit breaker configuration
      * @throws IllegalArgumentException if {@code client} is {@code null}, {@code keyPrefix} contains a
@@ -379,11 +405,37 @@ public final class CacheFactory {
      *         is negative, or {@code retryDelay} is negative
      * @see #createDistributedCache(DistributedCacheClient)
      * @see #createDistributedCache(DistributedCacheClient, String)
+     * @see #createDistributedCache(DistributedCacheClient, String, int, long, long)
      * @see #createCache(String)
      */
     public static <K, V> DistributedCache<K, V> createDistributedCache(final DistributedCacheClient<V> client, final String keyPrefix,
             final int maxFailuresBeforeCircuitOpen, final long retryDelay) throws IllegalArgumentException {
         return new DistributedCache<>(client, keyPrefix, maxFailuresBeforeCircuitOpen, retryDelay);
+    }
+
+    /**
+     * Wraps a client with a configurable read circuit breaker and default entry time-to-live.
+     *
+     * <p>Only successful construction transfers ownership. Closing the cache disconnects the client.
+     *
+     * @param <K> the type of keys maintained by the cache
+     * @param <V> the type of cached values
+     * @param client the distributed cache client to wrap (must not be null)
+     * @param keyPrefix the key prefix to prepend to all keys (can be empty string or null for no prefix)
+     * @param maxFailuresBeforeCircuitOpen number of consecutive read failures that opens the circuit
+     *                             (must be non-negative); {@code 0} and {@code 1} both open it on the first failure
+     * @param retryDelay milliseconds before retrying from the most recent failure, or zero to try every read
+     * @param defaultLiveTime default time-to-live in milliseconds for entries added via {@link Cache#put(Object, Object)}
+     *                        ({@code 0} or negative for no expiration)
+     * @return a new DistributedCache instance with custom circuit breaker and default TTL configuration
+     * @throws IllegalArgumentException if {@code client} is {@code null}, {@code keyPrefix} contains a
+     *         non-printable-ASCII character, a space, or a control character, {@code maxFailuresBeforeCircuitOpen}
+     *         is negative, or {@code retryDelay} is negative
+     * @see #createDistributedCache(DistributedCacheClient, String, int, long)
+     */
+    public static <K, V> DistributedCache<K, V> createDistributedCache(final DistributedCacheClient<V> client, final String keyPrefix,
+            final int maxFailuresBeforeCircuitOpen, final long retryDelay, final long defaultLiveTime) throws IllegalArgumentException {
+        return new DistributedCache<>(client, keyPrefix, maxFailuresBeforeCircuitOpen, retryDelay, defaultLiveTime);
     }
 
     /**
@@ -411,13 +463,13 @@ public final class CacheFactory {
      * Redis applies the timeout separately to waiting for a connection, connecting and socket reads.
      *
      * <p>Redis Cluster also accepts consecutive comma-separated seed endpoints. The first
-     * non-endpoint ends the seed list. Additional seeds must have a valid port and a hostname,
-     * a dotted-quad IPv4 address without zero padding, or a bracketed IPv6 literal. An additional
-     * host consisting only of digits and dots must be a full IPv4 address without a trailing dot.
-     * Other numeric forms, such as {@code 127.1:7000} or {@code 10.1.2.3.:7000}, are
-     * interpreted as prefixes. Group servers in the first
-     * argument to pass their addresses directly to the client. A final
-     * numeric option immediately after an additional seed is ambiguous. For example, in
+     * non-endpoint ends the seed list. Additional seeds must have a valid canonical port (without
+     * leading zeros) and a hostname, a dotted-quad IPv4 address without zero padding, or a
+     * bracketed IPv6 literal. An additional host consisting only of digits and dots must be a full
+     * IPv4 address without a trailing dot. Other numeric forms, such as {@code 127.1:7000},
+     * {@code 10.1.2.3.:7000}, or {@code tenant:001}, are interpreted as prefixes. Group servers in
+     * the first argument to pass their addresses directly to the client. A final numeric option
+     * immediately after an additional seed is ambiguous. For example, in
      * {@code RedisCluster(host:7000,tenant:1,1000)} the middle argument could be a seed or a
      * prefix. Group all seeds in the first argument, or use a prefix such as {@code tenant:1:}.
      *
@@ -451,7 +503,8 @@ public final class CacheFactory {
      * @see #createDistributedCache(DistributedCacheClient, String)
      * @see #createLocalCache(int, long)
      */
-    public static <K, V> Cache<K, V> createCache(final String provider) throws IllegalArgumentException, UncheckedIOException, RuntimeException {
+    public static <K, V> Cache<K, V> createCache(final String provider)
+            throws IllegalArgumentException, IllegalStateException, UncheckedIOException, RuntimeException {
         if (Strings.isBlank(provider)) {
             throw new IllegalArgumentException("Provider specification cannot be null, empty, or blank");
         }
@@ -650,26 +703,24 @@ public final class CacheFactory {
         try {
             return new DistributedCache<>(client, keyPrefix);
         } catch (final RuntimeException | Error e) {
-            if (client != null) {
-                // A pending interrupt must survive this cleanup. Disconnecting a Jedis client closes its
-                // connection pools; closing the JVM's last commons-pool2 pool cancels the shared evictor,
-                // whose EvictionTimer.cancel swallows the InterruptedException of its termination wait
-                // and so clears the caller's interrupt status.
-                final boolean interrupted = Thread.currentThread().isInterrupted();
+            // A pending interrupt must survive this cleanup. Disconnecting a Jedis client closes its
+            // connection pools; closing the JVM's last commons-pool2 pool cancels the shared evictor,
+            // whose EvictionTimer.cancel swallows the InterruptedException of its termination wait
+            // and so clears the caller's interrupt status.
+            final boolean interrupted = Thread.currentThread().isInterrupted();
 
-                try {
-                    client.disconnect();
-                } catch (final RuntimeException | Error disconnectFailure) {
-                    // Throwable.addSuppressed rejects self-suppression. A VM under severe resource
-                    // pressure may reuse an Error instance, so cleanup must never replace the
-                    // construction failure with IllegalArgumentException.
-                    if (disconnectFailure != e) {
-                        e.addSuppressed(disconnectFailure);
-                    }
-                } finally {
-                    if (interrupted) {
-                        Thread.currentThread().interrupt();
-                    }
+            try {
+                client.disconnect();
+            } catch (final RuntimeException | Error disconnectFailure) {
+                // Throwable.addSuppressed rejects self-suppression. A VM under severe resource
+                // pressure may reuse an Error instance, so cleanup must never replace the
+                // construction failure with IllegalArgumentException.
+                if (disconnectFailure != e) {
+                    e.addSuppressed(disconnectFailure);
+                }
+            } finally {
+                if (interrupted) {
+                    Thread.currentThread().interrupt();
                 }
             }
 
@@ -695,7 +746,16 @@ public final class CacheFactory {
             seeds++;
         }
 
-        final String url = seeds == 1 ? parameters[0] : Strings.join(parameters, 0, seeds, ",");
+        final String url;
+        if (seeds == 1) {
+            url = parameters[0];
+        } else {
+            final StringBuilder joined = new StringBuilder(parameters[0]);
+            for (int i = 1; i < seeds; i++) {
+                joined.append(',').append(stripAsciiWhitespace(parameters[i]));
+            }
+            url = joined.toString();
+        }
         return switch (parameters.length - seeds) {
             case 0 -> new ProviderParameters(url, null, DEFAULT_TIMEOUT);
             case 1 -> {
@@ -715,7 +775,7 @@ public final class CacheFactory {
             }
             case 2 -> new ProviderParameters(url, DistributedCache.checkKeyPrefix(parameters[seeds]), parseTimeoutParameter(parameters[seeds + 1]));
             default -> throw new IllegalArgumentException("Unsupported parameters for " + provider + ": " + Strings.join(parameters)
-                    + (cluster ? ". Expected (seedNodes...,keyPrefix,timeout). The first non-endpoint ends the seed list."
+                    + (cluster ? ". Expected " + provider + "(seedNodes...[,keyPrefix[,timeout]]). The first non-endpoint ends the seed list."
                             : ". Expected " + provider + "(serverUrl[,keyPrefix[,timeout]])"));
         };
     }
@@ -842,10 +902,18 @@ public final class CacheFactory {
             return false;
         }
 
-        final String endpoint = parameter.trim();
+        // Strip only ASCII whitespace (never control characters such as NUL) so malformed
+        // quoted tokens like "\u0000127.0.0.2:7000" are never accepted as seed nodes.
+        final String endpoint = stripAsciiWhitespace(parameter);
         final int portSeparatorIndex = endpoint.lastIndexOf(':');
 
         if (portSeparatorIndex <= 0 || portSeparatorIndex == endpoint.length() - 1) {
+            return false;
+        }
+
+        // Reject leading zeros on additional seed ports (e.g. "tenant:001" or "host:07000")
+        // so zero-padded tenant/shard key prefixes are not misclassified as seed nodes.
+        if (endpoint.charAt(portSeparatorIndex + 1) == '0') {
             return false;
         }
 
@@ -879,29 +947,34 @@ public final class CacheFactory {
 
             // Only a complete IPv6 literal makes a seed node. A merely colon-bearing token such as
             // [a:b:c] is a key prefix; classifying it as a seed would silently drop the namespace.
-            final String literal = host.substring(1, host.length() - 1);
-            final int zoneIndex = literal.indexOf('%');
-
-            if (zoneIndex >= 0) {
-                // Match AddrUtil's IPv6 scope delimiters. A slash in a prefix would otherwise
-                // make the factory pass an unusable extra seed to the client.
-                if (zoneIndex == literal.length() - 1) {
-                    return false;
-                }
-
-                for (int i = zoneIndex + 1; i < literal.length(); i++) {
-                    final char ch = literal.charAt(i);
-
-                    if (ch <= ' ' || ch >= 127 || ch == ',' || ch == '[' || ch == ']' || ch == ':' || ch == '%' || ch == '/') {
-                        return false;
-                    }
-                }
-            }
-
-            return isIpv6Address(zoneIndex >= 0 ? literal.substring(0, zoneIndex) : literal);
+            return isBracketedIpv6Host(host.substring(1, host.length() - 1));
         }
 
         return isSeedHost(host);
+    }
+
+    /**
+     * Validates the contents of a bracketed {@code [ipv6]} or {@code [ipv6%zone]} host literal
+     * without performing DNS resolution.
+     */
+    static boolean isBracketedIpv6Host(final String literal) {
+        final int zoneIndex = literal.indexOf('%');
+
+        if (zoneIndex >= 0) {
+            if (zoneIndex == literal.length() - 1) {
+                return false;
+            }
+
+            for (int i = zoneIndex + 1; i < literal.length(); i++) {
+                final char ch = literal.charAt(i);
+
+                if (ch <= ' ' || ch >= 127 || ch == ',' || ch == '[' || ch == ']' || ch == ':' || ch == '%' || ch == '/') {
+                    return false;
+                }
+            }
+        }
+
+        return isIpv6Address(zoneIndex >= 0 ? literal.substring(0, zoneIndex) : literal);
     }
 
     private static boolean isSeedHost(final String host) {
@@ -941,7 +1014,24 @@ public final class CacheFactory {
     }
 
     private static boolean looksLikeTimeoutParameter(final String parameter) {
-        return !Strings.isEmpty(parameter) && isSignedDecimalDigits(parameter.trim());
+        return !Strings.isEmpty(parameter) && isSignedDecimalDigits(stripAsciiWhitespace(parameter));
+    }
+
+    /** Strips only standard ASCII whitespace characters, preserving control characters such as NUL so they fail validation. */
+    private static String stripAsciiWhitespace(final String value) {
+        int start = 0;
+        int end = value.length();
+        while (start < end && isAsciiWhitespace(value.charAt(start))) {
+            start++;
+        }
+        while (end > start && isAsciiWhitespace(value.charAt(end - 1))) {
+            end--;
+        }
+        return start == 0 && end == value.length() ? value : value.substring(start, end);
+    }
+
+    private static boolean isAsciiWhitespace(final char ch) {
+        return ch == ' ' || ch == '\t' || ch == '\n' || ch == '\r' || ch == '\f' || ch == '\u000B';
     }
 
     private static boolean isSignedDecimalDigits(final String value) {
@@ -1001,7 +1091,7 @@ public final class CacheFactory {
         // Numbers.toLong alone would also accept hexadecimal forms and a trailing 'L'
         // ("0x1F4", "5000L"), which the predicate deliberately does not treat as timeouts; letting
         // those through here would make a token's meaning depend on which code path examined it.
-        final String trimmed = timeoutValue == null ? "" : timeoutValue.trim();
+        final String trimmed = timeoutValue == null ? "" : stripAsciiWhitespace(timeoutValue);
 
         if (!isSignedDecimalDigits(trimmed)) {
             throw new IllegalArgumentException("Invalid timeout parameter: " + timeoutValue + " (expected an optional sign followed by decimal digits)");

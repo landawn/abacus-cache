@@ -1602,4 +1602,39 @@ class CacheFactoryTest {
             return null;
         }
     }
+
+    @Test
+    void dslRejectsControlCharactersInTimeoutsAndLeadingZeroClusterPorts() throws Exception {
+        assertThrows(IllegalArgumentException.class, () -> CacheFactory.createCache("Memcached(127.0.0.1:11211,\"\u00005000\")"));
+        assertThrows(IllegalArgumentException.class, () -> CacheFactory.createCache("Redis(127.0.0.1:6379,prefix:,\"\u00075000\u001b\")"));
+        assertThrows(IllegalArgumentException.class, () -> CacheFactory.createCache("RedisCluster(127.0.0.1:7000,\"\u0000127.0.0.2:7000\")"));
+
+        final var isSeedMethod = CacheFactory.class.getDeclaredMethod("isRedisClusterSeedNodeParameter", String.class);
+        isSeedMethod.setAccessible(true);
+        assertEquals(Boolean.FALSE, isSeedMethod.invoke(null, "tenant:001"));
+        assertEquals(Boolean.FALSE, isSeedMethod.invoke(null, "host:07000"));
+        assertEquals(Boolean.FALSE, isSeedMethod.invoke(null, "\u0000127.0.0.2:7000"));
+        assertEquals(Boolean.TRUE, isSeedMethod.invoke(null, " 127.0.0.2:7000 "));
+
+        final com.landawn.abacus.pool.KeyedObjectPool<String, com.landawn.abacus.pool.PoolableAdapter<String>> pool = com.landawn.abacus.pool.PoolFactory
+                .createKeyedObjectPool(16, 0);
+        final LocalCache<String, String> local = CacheFactory.createLocalCache(pool);
+        try {
+            assertEquals(Cache.DEFAULT_LIVE_TIME, local.defaultLiveTime);
+            assertEquals(Cache.DEFAULT_MAX_IDLE_TIME, local.defaultMaxIdleTime);
+        } finally {
+            local.close();
+        }
+
+        @SuppressWarnings("unchecked")
+        final DistributedCacheClient<String> client = org.mockito.Mockito.mock(DistributedCacheClient.class);
+        final DistributedCache<String, String> dc = CacheFactory.createDistributedCache(client, "tenant:001", 5, 250L, 60_000L);
+        try {
+            dc.put("k", "v");
+            org.mockito.Mockito.verify(client)
+                    .put(org.mockito.ArgumentMatchers.startsWith("tenant:001"), org.mockito.ArgumentMatchers.eq("v"), org.mockito.ArgumentMatchers.eq(60_000L));
+        } finally {
+            dc.close();
+        }
+    }
 }

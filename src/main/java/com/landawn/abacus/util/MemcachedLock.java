@@ -47,10 +47,14 @@ import net.spy.memcached.FailureMode;
  * marker and for an absent lease. Use {@link #isLocked(Object)} for a snapshot of key presence
  * and {@link #tryLock(Object, long)} to compete for the lease.
  *
- * <p>Reserve a distinct namespace for leases, for example by adding a prefix in
- * {@link #toKey(Object)}. Any cache entry or native counter under the same key can block
+ * <p>Reserve a distinct namespace for leases, either by passing a prefix to
+ * {@link #MemcachedLock(String, String)} / {@link #MemcachedLock(String, String, long)} or by
+ * overriding {@link #toKey(Object)}. Any cache entry or native counter under the same key can block
  * acquisition and be deleted on release. Some serialized metadata can also be interpreted and
- * modified as a decimal counter. Readers of lease metadata must use compatible transcoders.
+ * modified as a decimal counter. Readers of lease metadata must use compatible transcoders; in
+ * particular, a value-less lock written with one transcoder (Kryo vs. Java serialization) may fail
+ * to decode or fail to normalize to {@code null} when read via {@link #get(Object)} by a client
+ * using a different transcoder.
  *
  * <p><b>&#9888;&#65039; Lease safety limitation:</b> this is a best-effort, expiring lease rather than a
  * correctness-grade distributed lock. The classic memcached text protocol used by the underlying
@@ -102,19 +106,26 @@ import net.spy.memcached.FailureMode;
  * }
  * }</pre>
  *
+ * <p><b>Lifecycle &amp; resource management:</b> Each {@code MemcachedLock} owns an underlying
+ * {@link SpyMemcached} client with a dedicated non-daemon network I/O thread and open TCP sockets.
+ * Instances are intended to be long-lived and shared across threads rather than created per lock
+ * acquisition. Because the underlying I/O thread is non-daemon, an application that relies on the JVM
+ * exiting when its own threads finish must call {@link #close()} or {@link #close(long)} first.
+ *
  * <p><b>Thread Safety:</b> The base implementation is thread-safe and multiple threads can safely
  * call methods on the same instance. A subclass must keep any {@link #toKey(Object)} override
  * thread-safe and deterministic for that guarantee to hold. The lock itself is not reentrant.
- * {@link #close()} publishes the closed state before shutting down the client, so ordinary
- * operations begun after close starts fail with {@link IllegalStateException}
- * ({@link #unlockQuietly(Object)} instead reports {@code false}); an already in-flight operation
- * may still surface the underlying client's shutdown exception. Ordinary operations check this
- * terminal state before validating arguments or deriving a key, then check again before contacting
- * the client in case {@link #toKey(Object)} overlapped with shutdown. The quiet-release
- * method deliberately validates its target and derived key first, then maps a closed state to
- * {@code false}; deterministic programming errors are not swallowed as transient release failures.
- * All derived keys must contain well-formed UTF-16. Unpaired surrogates are rejected because
- * replacing them during UTF-8 encoding could acquire or release another target's lease.
+ * {@link #close()} and {@link #close(long)} publish the closed state before shutting down the
+ * client, so ordinary operations begun after close starts fail with {@link IllegalStateException}
+ * ({@link #unlockQuietly(Object)} instead logs at {@code WARN} and reports {@code false}); an
+ * already in-flight operation may still surface the underlying client's shutdown exception.
+ * Ordinary operations check this terminal state before validating arguments or deriving a key,
+ * then check again before contacting the client in case {@link #toKey(Object)} overlapped with
+ * shutdown. The quiet-release method deliberately validates its target and derived key first, then
+ * maps a closed state to {@code false}; deterministic programming errors are not swallowed as
+ * transient release failures. All derived keys must contain well-formed UTF-16. Unpaired
+ * surrogates are rejected because replacing them during UTF-8 encoding could acquire or release
+ * another target's lease.
  *
  * @param <K> the type of lock identifiers used as keys (typically String)
  * @param <V> the type of optional metadata values associated with locks
@@ -126,11 +137,16 @@ public class MemcachedLock<K, V> implements AutoCloseable {
 
     private final SpyMemcached<V> mc;
 
+    private final String keyPrefix;
+
+    private final Object closeLock = new Object();
+
     /** Published before client shutdown so operations begun during close fail deterministically. */
     private volatile boolean isClosed;
 
     /**
-     * Creates a new MemcachedLock instance backed by the specified Memcached server(s).
+     * Creates a new MemcachedLock instance backed by the specified Memcached server(s) with the
+     * default operation timeout ({@link SpyMemcached#DEFAULT_TIMEOUT}) and no key prefix.
      * Multiple {@code host:port} addresses may be separated by commas, whitespace, or both. Each
      * lock key lives on one of them. If that server is unavailable, the client queues the request
      * for it until reconnection or timeout. It never redirects a lease to another server.
@@ -153,13 +169,112 @@ public class MemcachedLock<K, V> implements AutoCloseable {
      * @throws UncheckedIOException if creating the local client selector or sockets fails. Because connections
      *         are established asynchronously by the underlying SpyMemcached IO thread, a resolvable but unreachable or down server
      *         does <b>not</b> fail construction; operations against it fail later with timeouts.
+     * @see #MemcachedLock(String, long)
+     * @see #MemcachedLock(String, String)
+     * @see #MemcachedLock(String, String, long)
      */
     public MemcachedLock(final String serverUrl) throws IllegalArgumentException, UncheckedIOException {
+        this(serverUrl, null, SpyMemcached.DEFAULT_TIMEOUT, false);
+    }
+
+    /**
+     * Creates a new MemcachedLock instance backed by the specified Memcached server(s) with a
+     * custom per-operation timeout and no key prefix.
+     *
+     * <p><b>Usage Examples:</b>
+     * <pre>{@code
+     * try (MemcachedLock<String, String> lock = new MemcachedLock<>("localhost:11211", 3000L)) {
+     *     if (lock.tryLock("resource1", 30000L)) {
+     *         lock.unlockQuietly("resource1");
+     *     }
+     * }
+     * }</pre>
+     *
+     * @param serverUrl one or more {@code host:port} addresses separated by commas, whitespace,
+     *                  or both; must not be {@code null}, empty, or blank
+     * @param timeout the per-operation timeout in milliseconds for underlying Memcached commands;
+     *                must be positive
+     * @throws IllegalArgumentException if {@code serverUrl} is invalid as described by
+     *         {@link #MemcachedLock(String)}, or if {@code timeout} is not positive
+     * @throws UncheckedIOException if creating the local client selector or sockets fails
+     * @see #MemcachedLock(String, String, long)
+     */
+    public MemcachedLock(final String serverUrl, final long timeout) throws IllegalArgumentException, UncheckedIOException {
+        this(serverUrl, null, timeout, false);
+    }
+
+    /**
+     * Creates a new MemcachedLock instance backed by the specified Memcached server(s) that
+     * prepends {@code keyPrefix} to every key generated by the default {@link #toKey(Object)}
+     * implementation, using the default operation timeout ({@link SpyMemcached#DEFAULT_TIMEOUT}).
+     *
+     * <p>Use this constructor to isolate lock keys from ordinary cache entries and other lock
+     * groups without subclassing {@link #toKey(Object)}.
+     *
+     * <p><b>Usage Examples:</b>
+     * <pre>{@code
+     * try (MemcachedLock<String, String> lock = new MemcachedLock<>("localhost:11211", "lock:orders:")) {
+     *     if (lock.tryLock("order-42", 30000L)) { // stored under Memcached key "lock:orders:order-42"
+     *         lock.unlockQuietly("order-42");
+     *     }
+     * }
+     * }</pre>
+     *
+     * @param serverUrl one or more {@code host:port} addresses separated by commas, whitespace,
+     *                  or both; must not be {@code null}, empty, or blank
+     * @param keyPrefix non-empty namespace prefix prepended by {@link #toKey(Object)}; must be a
+     *                  valid Memcached key fragment accepted by {@link SpyMemcached#checkKey(String)}
+     * @throws IllegalArgumentException if {@code serverUrl} is invalid as described by
+     *         {@link #MemcachedLock(String)}, or if {@code keyPrefix} is {@code null}, empty,
+     *         contains an unpaired UTF-16 surrogate, exceeds 250 UTF-8 bytes, or contains a space,
+     *         CR, LF, or NUL byte
+     * @throws UncheckedIOException if creating the local client selector or sockets fails
+     * @see #MemcachedLock(String, String, long)
+     */
+    public MemcachedLock(final String serverUrl, final String keyPrefix) throws IllegalArgumentException, UncheckedIOException {
+        this(serverUrl, keyPrefix, SpyMemcached.DEFAULT_TIMEOUT, true);
+    }
+
+    /**
+     * Creates a new MemcachedLock instance backed by the specified Memcached server(s) with both a
+     * namespace {@code keyPrefix} and a custom per-operation {@code timeout}.
+     *
+     * <p><b>Usage Examples:</b>
+     * <pre>{@code
+     * try (MemcachedLock<String, String> lock = new MemcachedLock<>("localhost:11211", "lock:orders:", 3000L)) {
+     *     if (lock.tryLock("order-42", 30000L)) {
+     *         lock.unlockQuietly("order-42");
+     *     }
+     * }
+     * }</pre>
+     *
+     * @param serverUrl one or more {@code host:port} addresses separated by commas, whitespace,
+     *                  or both; must not be {@code null}, empty, or blank
+     * @param keyPrefix non-empty namespace prefix prepended by {@link #toKey(Object)}; must be a
+     *                  valid Memcached key fragment accepted by {@link SpyMemcached#checkKey(String)}
+     * @param timeout the per-operation timeout in milliseconds for underlying Memcached commands;
+     *                must be positive
+     * @throws IllegalArgumentException if {@code serverUrl} is invalid as described by
+     *         {@link #MemcachedLock(String)}, if {@code keyPrefix} is invalid as described by
+     *         {@link #MemcachedLock(String, String)}, or if {@code timeout} is not positive
+     * @throws UncheckedIOException if creating the local client selector or sockets fails
+     */
+    public MemcachedLock(final String serverUrl, final String keyPrefix, final long timeout) throws IllegalArgumentException, UncheckedIOException {
+        this(serverUrl, keyPrefix, timeout, true);
+    }
+
+    private MemcachedLock(final String serverUrl, final String keyPrefix, final long timeout, final boolean requireKeyPrefix) {
         N.checkArgNotBlank(serverUrl, cs.serverUrl);
+        if (requireKeyPrefix) {
+            N.checkArgNotNull(keyPrefix, cs.keyPrefix);
+            SpyMemcached.checkKey(keyPrefix);
+        }
+        N.checkArgPositive(timeout, cs.timeout);
 
         // The default Redistribute policy could send an add to another server where this
         // lease is absent, even while the primary is just finishing its initial connection.
-        mc = new SpyMemcached<>(serverUrl, SpyMemcached.DEFAULT_TIMEOUT, FailureMode.Retry);
+        mc = new SpyMemcached<>(serverUrl, timeout, FailureMode.Retry);
+        this.keyPrefix = keyPrefix;
     }
 
     /**
@@ -170,8 +285,8 @@ public class MemcachedLock<K, V> implements AutoCloseable {
      *
      * <p>This method submits one atomic add and never polls for the lease. It blocks the
      * calling thread for the Memcached round-trip, which may include reconnecting to the primary.
-     * The response wait is bounded by the client's operation timeout (one second for the client this
-     * class creates), and enqueueing the command can additionally block, for up to spymemcached's
+     * The response wait is bounded by the client's operation timeout (one second by default),
+     * and enqueueing the command can additionally block, for up to spymemcached's
      * 10-second default queue block time, while the client's operation queue is full. If the lock
      * is already held by another client, this method returns {@code false} without retrying. The requested
      * {@code liveTime} is converted to Memcached's second-granularity TTL before being forwarded
@@ -190,7 +305,8 @@ public class MemcachedLock<K, V> implements AutoCloseable {
      * <li><b>Memcached TTL upper bound:</b> Memcached treats any TTL greater than 30 days
      *     (2,592,000 seconds = 2,592,000,000 ms) as an <em>absolute Unix timestamp</em>.
      *     The underlying {@link SpyMemcached} adapter converts longer relative {@code liveTime}
-     *     values to absolute expiration timestamps before sending them to Memcached.</li>
+     *     values to absolute expiration timestamps before sending them to Memcached; clock skew
+     *     between the client and server then directly shifts the effective expiration time.</li>
      * </ul>
      *
      * <p><b>Usage Examples:</b>
@@ -245,7 +361,7 @@ public class MemcachedLock<K, V> implements AutoCloseable {
      * identity of the lock holder or lock metadata. The lock will be automatically
      * released after the specified live time expires. The requested live time is converted to
      * whole seconds (rounded up if needed) before being sent to Memcached. The implementation uses
-     * Memcached's atomic add operation (via mc.add) which only succeeds if the key
+     * Memcached's atomic {@code add} operation, which only succeeds if the key
      * doesn't already exist, providing mutual exclusion while the lease key remains present.
      *
      * <p>Use {@link #get(Object)} to inspect the stored metadata while the lease exists.
@@ -263,7 +379,8 @@ public class MemcachedLock<K, V> implements AutoCloseable {
      * <p><b>Memcached TTL upper bound:</b> Memcached treats any TTL greater than 30 days
      * (2,592,000 seconds = 2,592,000,000 ms) as an <em>absolute Unix timestamp</em>.
      * The underlying {@link SpyMemcached} adapter converts longer relative {@code liveTime}
-     * values to absolute expiration timestamps before sending them to Memcached.
+     * values to absolute expiration timestamps before sending them to Memcached; clock skew
+     * between the client and server then directly shifts the effective expiration time.
      *
      * <p><b>Usage Examples:</b>
      * <pre>{@code
@@ -334,8 +451,11 @@ public class MemcachedLock<K, V> implements AutoCloseable {
     @SuppressWarnings("unchecked")
     public boolean tryLock(final K target, final V value, final long liveTime)
             throws IllegalStateException, IllegalArgumentException, RuntimeException, StackOverflowError {
-        final String key = keyWhileOpen(target);
+        assertOpen();
+        N.checkArgNotNull(target, cs.target);
         N.checkArgPositive(liveTime, cs.liveTime);
+        final String key = validatedKey(target);
+        assertOpen();
 
         final V lockValue = value == null ? (V) N.EMPTY_BYTE_ARRAY : value;
 
@@ -355,14 +475,20 @@ public class MemcachedLock<K, V> implements AutoCloseable {
                 Thread.currentThread().interrupt();
             }
 
-            // Propagate IllegalStateException unwrapped when close() raced with this in-flight operation.
-            if (isClosed && e instanceof final IllegalStateException ise) {
-                throw ise;
+            // Propagate shutdown IllegalStateException unwrapped when close() raced with this call,
+            // without misclassifying operational IllegalStateExceptions (e.g., queue full or unexpected reply).
+            if (isShutdownFailure(e)) {
+                throw (IllegalStateException) e;
             }
 
             if (logger.isWarnEnabled()) {
-                logger.warn("Memcached lock acquisition failed for key: " + key + " (liveTime=" + liveTime
-                        + " ms); if dispatched to Memcached, acquisition state may be indeterminate", e);
+                if (isPreDispatchFailure(e)) {
+                    logger.warn("Memcached lock acquisition failed for key: " + key + " (liveTime=" + liveTime + " ms); command was rejected before dispatch",
+                            e);
+                } else {
+                    logger.warn("Memcached lock acquisition failed for key: " + key + " (liveTime=" + liveTime
+                            + " ms); if dispatched to Memcached, acquisition state may be indeterminate", e);
+                }
             }
 
             throw new RuntimeException("Failed to acquire lock for key: " + key, e);
@@ -516,7 +642,7 @@ public class MemcachedLock<K, V> implements AutoCloseable {
 
     /**
      * Releases the lock on the specified target.
-     * This method immediately removes the lock by deleting the key from Memcached (via mc.remove),
+     * This method immediately removes the lock by deleting the key from Memcached,
      * making the target available for other clients to acquire. It's important to always unlock
      * in a finally block to ensure locks are released even if exceptions occur.
      *
@@ -655,10 +781,15 @@ public class MemcachedLock<K, V> implements AutoCloseable {
     }
 
     private boolean release(final String key, final boolean quiet) {
-        try {
-            if (quiet) {
-                assertOpen();
+        if (quiet && isClosed) {
+            if (logger.isWarnEnabled()) {
+                logger.warn("Quiet Memcached lock release failed for key: " + key
+                        + "; this MemcachedLock has been closed and the lock may remain held until its lease expires");
             }
+            return false;
+        }
+
+        try {
             final boolean released = removeEvenIfInterrupted(key);
 
             if (logger.isDebugEnabled()) {
@@ -684,9 +815,10 @@ public class MemcachedLock<K, V> implements AutoCloseable {
                 return false;
             }
 
-            // Propagate IllegalStateException unwrapped when close() raced with this in-flight operation.
-            if (isClosed && e instanceof final IllegalStateException ise) {
-                throw ise;
+            // Propagate shutdown IllegalStateException unwrapped when close() raced with this call,
+            // without misclassifying operational IllegalStateExceptions (e.g., queue full or unexpected reply).
+            if (isShutdownFailure(e)) {
+                throw (IllegalStateException) e;
             }
 
             if (logger.isWarnEnabled()) {
@@ -697,87 +829,26 @@ public class MemcachedLock<K, V> implements AutoCloseable {
         }
     }
 
-    /**
-     * Attempts to acquire a value-less lock on the specified target for the given duration.
-     *
-     * @param target the target resource on which to acquire the lock (must not be null)
-     * @param liveTime the time-to-live in milliseconds before the lock automatically expires; must be positive
-     * @return {@code true} if the lock was successfully acquired, {@code false} if it is already held
-     * @throws IllegalStateException if this lock client has been closed or is being closed
-     * @throws IllegalArgumentException if {@code target} is {@code null}, if the key derived from {@code target}
-     *         (via {@code toKey}) is invalid as described by {@link #tryLock(Object, long)}, or if {@code liveTime}
-     *         is not positive or cannot be represented by Memcached's expiration field
-     * @throws RuntimeException if key conversion fails, or if the Memcached operation fails; after dispatch the lock state may be indeterminate,
-     *         as described by {@link #tryLock(Object, long)}
-     * @deprecated renamed to {@link #tryLock(Object, long)} to reflect its single-attempt semantics:
-     *             it performs one server round-trip but does not poll, retry, or wait for the current
-     *             holder to release. This alias delegates to it and will be removed in a future release.
-     */
-    @Deprecated(since = "2.8.5", forRemoval = true)
-    public boolean lock(final K target, final long liveTime) throws IllegalStateException, IllegalArgumentException, RuntimeException {
-        return tryLock(target, liveTime);
+    private boolean isShutdownFailure(final Exception e) {
+        if (!isClosed || !(e instanceof IllegalStateException) || isPreDispatchFailure(e)) {
+            return false;
+        }
+        final String message = e.getMessage();
+        if (message == null || message.startsWith("Unexpected Memcached ")) {
+            return false;
+        }
+        return message.contains("disconnected") || message.contains("Shutting down") || message.contains("shutting down");
     }
 
-    /**
-     * Attempts to acquire a lock on the specified target with an associated value.
-     *
-     * @param target the target resource on which to acquire the lock (must not be null)
-     * @param value the value to associate with the lock (may be {@code null})
-     * @param liveTime the time-to-live in milliseconds before the lock automatically expires; must be positive
-     * @return {@code true} if the lock was successfully acquired, {@code false} if it is already held
-     * @throws IllegalStateException if this lock client has been closed or is being closed
-     * @throws IllegalArgumentException if {@code target} is {@code null}, if the key derived from {@code target}
-     *         (via {@code toKey}) is invalid as described by {@link #tryLock(Object, Object, long)}, if {@code liveTime}
-     *         is not positive or cannot be represented by Memcached's expiration field, or if the client's
-     *         transcoder rejects {@code value}
-     * @throws RuntimeException if key conversion or serialization of {@code value} fails, or if the Memcached operation fails; after
-     *         dispatch the lock state may be indeterminate, as described by {@link #tryLock(Object, Object, long)}
-     * @throws StackOverflowError if the bundled Kryo transcoder attempts to serialize a cyclic collection, map, or object array in {@code value}
-     * @deprecated renamed to {@link #tryLock(Object, Object, long)} to reflect its single-attempt
-     *             semantics: it performs one server round-trip but does not poll, retry, or wait for
-     *             the current holder to release. This alias delegates to it and will be removed in a future release.
-     */
-    @Deprecated(since = "2.8.5", forRemoval = true)
-    public boolean lock(final K target, final V value, final long liveTime)
-            throws IllegalStateException, IllegalArgumentException, RuntimeException, StackOverflowError {
-        return tryLock(target, value, liveTime);
-    }
-
-    /**
-     * Releases the lock on the specified target.
-     *
-     * @param target the target resource whose lock is to be released (must not be null)
-     * @return {@code true} if an entry was deleted for this target; {@code false} if no entry existed
-     * @throws IllegalStateException if this lock client has been closed or is being closed
-     * @throws IllegalArgumentException if {@code target} is {@code null}, or if the key derived from {@code target}
-     *         (via {@code toKey}) is invalid as described by {@link #tryUnlock(Object)}
-     * @throws RuntimeException if key conversion fails, or if the Memcached deletion fails
-     * @deprecated renamed to {@link #tryUnlock(Object)} to pair with {@link #tryLock(Object, long)};
-     *             this alias delegates to it and will be removed in a future release.
-     */
-    @Deprecated(since = "2.8.5", forRemoval = true)
-    public boolean unlock(final K target) throws IllegalStateException, IllegalArgumentException, RuntimeException {
-        return tryUnlock(target);
-    }
-
-    /**
-     * Releases the lock on the specified target without throwing when the Memcached operation fails.
-     *
-     * @param target the target resource whose lock is to be released (must not be null)
-     * @return {@code true} if an entry was deleted for this target; {@code false} if no entry existed
-     *         or the release failed (which is logged at {@code WARN})
-     * @throws IllegalArgumentException if {@code target} is {@code null}, or if the key derived from {@code target}
-     *         (via {@code toKey}) is invalid as described by {@link #unlockQuietly(Object)}; thrown even when
-     *         this lock client has already been closed
-     * @throws RuntimeException if key conversion fails before the release attempt, as described by {@link #unlockQuietly(Object)}
-     * @deprecated renamed to {@link #unlockQuietly(Object)}. The {@code try} prefix wrongly implied a
-     *             non-blocking acquisition attempt, whereas this method's distinguishing behavior is
-     *             swallowing communication errors on release. This alias delegates to it and will be
-     *             removed in a future release.
-     */
-    @Deprecated(since = "2.8.5", forRemoval = true)
-    public boolean tryUnlockQuietly(final K target) throws IllegalArgumentException, RuntimeException {
-        return unlockQuietly(target);
+    private static boolean isPreDispatchFailure(final Exception e) {
+        if (!(e instanceof IllegalStateException)) {
+            return false;
+        }
+        if (e.getCause() instanceof InterruptedException) {
+            return true;
+        }
+        final String message = e.getMessage();
+        return message != null && (message.startsWith("Timed out waiting to add") || message.startsWith("Interrupted while waiting to add"));
     }
 
     /**
@@ -787,7 +858,9 @@ public class MemcachedLock<K, V> implements AutoCloseable {
      * hashing algorithms for key normalization.
      *
      * <p>The default implementation uses {@link N#stringOf(Object)} to convert
-     * the target to a string representation. Subclasses may override this to:
+     * the target to a string representation, prepending the configured {@code keyPrefix} when one was
+     * supplied to {@link #MemcachedLock(String, String)} or {@link #MemcachedLock(String, String, long)}.
+     * Subclasses may override this to:
      * <ul>
      * <li>Add namespace prefixes to avoid key collisions</li>
      * <li>Apply hashing to long or complex keys</li>
@@ -808,7 +881,7 @@ public class MemcachedLock<K, V> implements AutoCloseable {
      *
      *     @Override
      *     protected String toKey(String target) {
-     *         return "lock:" + namespace + ":" + target;
+     *         return "lock:" + namespace + ":" + super.toKey(target);
      *     }
      * }
      *
@@ -846,15 +919,20 @@ public class MemcachedLock<K, V> implements AutoCloseable {
      *
      * @param target the target object to be converted to a key string (must not be null)
      * @return the non-null string key to use in Memcached. The default implementation returns
-     *         {@code N.stringOf(target)} without truncation; overrides must return a non-null key
-     *         accepted by spymemcached (non-empty, at most 250 UTF-8 bytes, and containing no space,
-     *         CR, LF, or NUL byte). Keys must also contain no unpaired UTF-16 surrogates
-     * @throws IllegalArgumentException if {@code target} is {@code null}
+     *         {@code N.stringOf(target)} (prepended with {@code keyPrefix} if configured) without
+     *         truncation; overrides must return a non-null key accepted by spymemcached
+     *         (non-empty, at most 250 UTF-8 bytes, and containing no space, CR, LF, or NUL byte).
+     *         Keys must also contain no unpaired UTF-16 surrogates
+     * @throws IllegalArgumentException if {@code target} is {@code null} or its string representation is {@code null}
      * @throws RuntimeException if converting {@code target} with {@link N#stringOf(Object)} fails
      */
     protected String toKey(final K target) throws IllegalArgumentException, RuntimeException {
         N.checkArgNotNull(target, cs.target);
-        return N.stringOf(target);
+        // Reject a null string representation here so super.toKey(target) honors its non-null contract
+        // and neither built-in keyPrefix nor documented subclasses (e.g. "lock:" + super.toKey(target))
+        // can silently turn a null toString() into "<prefix>null".
+        final String targetKey = N.checkArgNotNull(N.stringOf(target), "The string representation of target must not be null");
+        return Strings.isEmpty(keyPrefix) ? targetKey : keyPrefix + targetKey;
     }
 
     private String keyWhileOpen(final K target) {
@@ -971,12 +1049,26 @@ public class MemcachedLock<K, V> implements AutoCloseable {
     }
 
     /**
-     * Closes the underlying Memcached client and releases all associated resources.
-     * This method calls mc.disconnect() to properly shut down the SpyMemcached client
-     * and close network connections. After calling this method, the MemcachedLock instance
-     * cannot be used anymore. This method is synchronized and idempotent: it marks the instance
-     * closed before invoking {@code disconnect()}, and later calls are no-ops even if that first
-     * disconnect attempt threw.
+     * Returns {@code true} if {@link #close()} or {@link #close(long)} has been invoked on this
+     * lock instance.
+     *
+     * <p>Note that calling {@link SpyMemcached#disconnect()} directly on {@link #client()} bypasses
+     * this wrapper's closed-state publication; inspect {@link SpyMemcached#isDisconnected()} if
+     * the underlying client may have been disconnected directly.
+     *
+     * @return {@code true} if this lock instance has been closed or is being closed, {@code false} otherwise
+     */
+    public boolean isClosed() {
+        return isClosed;
+    }
+
+    /**
+     * Closes the underlying Memcached client immediately and releases all associated resources.
+     * This method calls {@link SpyMemcached#disconnect()} to shut down the underlying client
+     * and close network connections. After calling this method, the {@code MemcachedLock} instance
+     * cannot be used anymore. This method is thread-safe (serialized on an internal private lock
+     * rather than {@code this}) and idempotent: it marks the instance closed before invoking
+     * {@code disconnect()}, and later calls are no-ops even if that first disconnect attempt threw.
      *
      * <p><b>&#9888;&#65039; Outstanding leases survive close:</b>
      * <ul>
@@ -986,7 +1078,7 @@ public class MemcachedLock<K, V> implements AutoCloseable {
      * <li>Always unlock resources before closing the lock instance</li>
      * <li>The client shuts down immediately, without waiting for operations in flight on other threads:
      *     a release that has not completed when {@code close()} runs may never reach the server, leaving
-     *     that lease held until it expires</li>
+     *     that lease held until it expires; use {@link #close(long)} to wait for in-flight operations to drain</li>
      * <li>After close(), acquisition/status/value/release operations throw
      *     {@link IllegalStateException}; {@link #unlockQuietly(Object)} returns {@code false}</li>
      * </ul>
@@ -1042,17 +1134,53 @@ public class MemcachedLock<K, V> implements AutoCloseable {
      * } // close() runs automatically here
      * }</pre>
      *
+     * @throws RuntimeException if shutting down the underlying client fails
+     * @see #close(long)
      */
     @Override
-    public synchronized void close() {
-        if (isClosed) {
-            return;
-        }
+    public void close() throws RuntimeException {
+        // Guard closeLock against null for test doubles instantiated without running constructors.
+        synchronized (closeLock != null ? closeLock : this) {
+            if (isClosed) {
+                return;
+            }
 
-        // Publish closure before shutting down the underlying client. This prevents a new lock
-        // operation from entering a client whose IO threads/pools are concurrently being torn down.
-        isClosed = true;
-        mc.disconnect();
+            // Publish closure before shutting down the underlying client. This prevents a new lock
+            // operation from entering a client whose IO threads/pools are concurrently being torn down.
+            isClosed = true;
+            mc.disconnect();
+        }
+    }
+
+    /**
+     * Closes the underlying Memcached client gracefully, waiting up to {@code timeout} milliseconds
+     * for in-flight Memcached operations (such as pending lock releases) to complete before tearing
+     * down connections.
+     *
+     * <p>Like {@link #close()}, this method publishes the closed state before invoking
+     * {@link SpyMemcached#disconnect(long)}, is serialized on an internal private lock, and is
+     * idempotent for non-negative timeouts. Argument validation runs unconditionally, so a negative
+     * {@code timeout} is rejected with {@link IllegalArgumentException} even if this lock has
+     * already been closed.
+     *
+     * @param timeout the maximum time in milliseconds to wait for queued operations to finish;
+     *                must be non-negative ({@code 0} disconnects immediately)
+     * @throws IllegalArgumentException if {@code timeout} is negative
+     * @throws RuntimeException if shutting down the underlying client fails
+     * @see #close()
+     * @see SpyMemcached#disconnect(long)
+     */
+    public void close(final long timeout) throws IllegalArgumentException, RuntimeException {
+        N.checkArgNotNegative(timeout, cs.timeout);
+
+        synchronized (closeLock != null ? closeLock : this) {
+            if (isClosed) {
+                return;
+            }
+
+            isClosed = true;
+            mc.disconnect(timeout);
+        }
     }
 
     /**

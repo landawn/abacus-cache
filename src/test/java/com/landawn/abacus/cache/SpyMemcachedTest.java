@@ -1585,4 +1585,54 @@ class SpyMemcachedTest {
                 .anyMatch(method -> method.isBridge() && method.getName().equals(name) && method.getReturnType() == Future.class
                         && Arrays.equals(method.getParameterTypes(), parameterTypes));
     }
+
+    @Test
+    void customTranscoderConstructorValidatesArgumentsAndReportsDisconnectedState() {
+        final Transcoder<Object> customTranscoder = new SerializingTranscoder();
+        assertThrows(IllegalArgumentException.class, () -> new SpyMemcached<>("127.0.0.1:11211", 1_000L, null, customTranscoder));
+        assertThrows(IllegalArgumentException.class, () -> new SpyMemcached<>("127.0.0.1:11211", 0L, FailureMode.Retry, customTranscoder));
+
+        construction.close();
+        final List<ConnectionFactory> capturedFactories = new ArrayList<>();
+        try (MockedConstruction<MemcachedClient> capture = Mockito.mockConstruction(MemcachedClient.class,
+                (mock, context) -> capturedFactories.add((ConnectionFactory) context.arguments().getFirst()))) {
+            // Passing null transcoder selects the default transcoder; passing a custom one wires it through.
+            final SpyMemcached<Object> withDefault = new SpyMemcached<>("127.0.0.1:11211", 1_500L, FailureMode.Retry, null);
+            assertFalse(withDefault.isDisconnected());
+            withDefault.disconnect();
+            assertTrue(withDefault.isDisconnected());
+
+            final SpyMemcached<Object> custom = new SpyMemcached<>("127.0.0.1:11211", 1_500L, FailureMode.Retry, customTranscoder);
+            assertFalse(custom.isDisconnected());
+            custom.disconnect();
+            assertTrue(custom.isDisconnected());
+
+            assertEquals(2, capturedFactories.size());
+            assertSame(customTranscoder, capturedFactories.get(1).getDefaultTranscoder(),
+                    "custom transcoder must be installed on the underlying ConnectionFactory");
+            assertEquals(FailureMode.Retry, capturedFactories.get(1).getFailureMode());
+            assertEquals(1_500L, capturedFactories.get(1).getOperationTimeout());
+        } finally {
+            construction = Mockito.mockConstruction(MemcachedClient.class);
+        }
+    }
+
+    @Test
+    @SuppressWarnings("unchecked")
+    void sendMutationRejectsNullResultAndDistinguishesSignedOverflowFromNumericBadValue() {
+        final SpyMemcached<Object> nullResultClient = new SpyMemcached<>("127.0.0.1:11211") {
+            @Override
+            protected <R> R resultOf(final Future<R> future) {
+                return null;
+            }
+        };
+        try {
+            final net.spy.memcached.internal.OperationFuture<Long> opFuture = mock(net.spy.memcached.internal.OperationFuture.class);
+            final MemcachedClient delegate = construction.constructed().getLast();
+            when(delegate.asyncIncr("k", 1L)).thenReturn(opFuture);
+            assertThrows(IllegalStateException.class, () -> nullResultClient.incr("k", 1L));
+        } finally {
+            nullResultClient.disconnect();
+        }
+    }
 }

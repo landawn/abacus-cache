@@ -41,6 +41,10 @@ public final class cs { // NOSONAR
     public static final String capacityInMB = "capacityInMB";
     /** Parameter name {@code "client"}. */
     public static final String client = "client";
+    /** Parameter name {@code "clientConfig"}. */
+    public static final String clientConfig = "clientConfig";
+    /** Parameter name {@code "clients"}. */
+    public static final String clients = "clients";
     /** Parameter name {@code "cluster"}. */
     public static final String cluster = "cluster";
     /** Parameter name {@code "connFactory"}. */
@@ -65,6 +69,8 @@ public final class cs { // NOSONAR
     public static final String key = "key";
     /** Parameter name {@code "keyBytes"}. */
     public static final String keyBytes = "keyBytes";
+    /** Parameter name {@code "keyPrefix"}. */
+    public static final String keyPrefix = "keyPrefix";
     /** Parameter name {@code "keys"}. */
     public static final String keys = "keys";
     /** Parameter name {@code "kryoParser"}. */
@@ -79,8 +85,14 @@ public final class cs { // NOSONAR
     public static final String maxFailuresBeforeCircuitOpen = "maxFailuresBeforeCircuitOpen";
     /** Parameter name {@code "maxSize"}. */
     public static final String maxSize = "maxSize";
+    /** Parameter name {@code "newValue"}. */
+    public static final String newValue = "newValue";
+    /** Parameter name {@code "oldValue"}. */
+    public static final String oldValue = "oldValue";
     /** Parameter name {@code "pool"}. */
     public static final String pool = "pool";
+    /** Parameter name {@code "poolConfig"}. */
+    public static final String poolConfig = "poolConfig";
     /** Parameter name {@code "remappingFunction"}. */
     public static final String remappingFunction = "remappingFunction";
     /** Parameter name {@code "retryDelay"}. */
@@ -99,6 +111,8 @@ public final class cs { // NOSONAR
     public static final String testerForLoadingItemFromDiskToMemory = "testerForLoadingItemFromDiskToMemory";
     /** Parameter name {@code "timeout"}. */
     public static final String timeout = "timeout";
+    /** Parameter name {@code "transcoder"}. */
+    public static final String transcoder = "transcoder";
     /** Parameter name {@code "value"}. */
     public static final String value = "value";
 

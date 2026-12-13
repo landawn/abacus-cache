@@ -2763,4 +2763,85 @@ class SpyMemcachedFutureTest {
         }
     }
 
+    @ParameterizedTest
+    @ValueSource(booleans = { false, true })
+    @SuppressWarnings("unchecked")
+    void cancellationContractFutureAwaitsInProgressCancelDecisionWhenDelegateThrowsRuntimeException(final boolean timed) throws Exception {
+        final CountDownLatch inDeciding = new CountDownLatch(1);
+        final CountDownLatch finishDeciding = new CountDownLatch(1);
+        final CountDownLatch getEntered = new CountDownLatch(1);
+        final Future<String> delegate = mock(Future.class);
+        // CancellationContractFuture holds decision == DECIDING while probing delegate.isDone().
+        when(delegate.isDone()).thenAnswer(inv -> {
+            inDeciding.countDown();
+            assertTrue(finishDeciding.await(5, TimeUnit.SECONDS));
+            return false;
+        });
+        when(delegate.cancel(true)).thenReturn(true);
+        when(delegate.get()).thenAnswer(inv -> {
+            getEntered.countDown();
+            assertTrue(inDeciding.await(5, TimeUnit.SECONDS));
+            throw new IllegalStateException("raced runtime exception");
+        });
+        when(delegate.get(1L, TimeUnit.SECONDS)).thenAnswer(inv -> {
+            getEntered.countDown();
+            assertTrue(inDeciding.await(5, TimeUnit.SECONDS));
+            throw new IllegalStateException("raced runtime exception");
+        });
+
+        final Class<?> contractType = Class.forName(SpyMemcached.class.getName() + "$CancellationContractFuture");
+        final Constructor<?> ctor = contractType.getDeclaredConstructor(Future.class);
+        ctor.setAccessible(true);
+        final Future<String> future = (Future<String>) ctor.newInstance(delegate);
+
+        final AtomicReference<Throwable> observed = new AtomicReference<>();
+        final Thread getter = new Thread(() -> {
+            try {
+                if (timed) {
+                    future.get(1L, TimeUnit.SECONDS);
+                } else {
+                    future.get();
+                }
+            } catch (final Throwable t) {
+                observed.set(t);
+            }
+        });
+        getter.start();
+        // Wait for getter to enter delegate.get() before cancel() enters DECIDING.
+        assertTrue(getEntered.await(5, TimeUnit.SECONDS));
+
+        final Thread canceller = new Thread(() -> future.cancel(true));
+        canceller.start();
+        assertTrue(inDeciding.await(5, TimeUnit.SECONDS));
+
+        // Wait until getter has thrown RuntimeException and blocked inside awaitDecision() on DECIDING.
+        com.landawn.abacus.TestSupport.awaitCondition("getter waiting for in-progress cancel decision",
+                () -> getter.getState() == Thread.State.WAITING || getter.getState() == Thread.State.TIMED_WAITING);
+        finishDeciding.countDown();
+        canceller.join(5_000);
+        getter.join(5_000);
+
+        assertTrue(observed.get() instanceof CancellationException, "expected CancellationException, got " + observed.get());
+    }
+
+    @Test
+    @SuppressWarnings("unchecked")
+    void defaultTimeoutFuturePreservesTimeoutCauseOnSubsequentCancellationExceptions() throws Exception {
+        final Class<?> adapterType = Class.forName(SpyMemcached.class.getName() + "$DefaultTimeoutFuture");
+        final Constructor<?> constructor = adapterType.getDeclaredConstructor(Future.class, long.class);
+        constructor.setAccessible(true);
+
+        final Future<String> delegate = mock(Future.class);
+        final TimeoutException timeout = new TimeoutException("timed out on server");
+        when(delegate.get(25L, TimeUnit.MILLISECONDS)).thenThrow(timeout);
+        when(delegate.cancel(true)).thenReturn(true);
+
+        final Future<String> bounded = (Future<String>) constructor.newInstance(delegate, 25L);
+        final ExecutionException first = assertThrows(ExecutionException.class, bounded::get);
+        assertSame(timeout, first.getCause());
+
+        final CancellationException second = assertThrows(CancellationException.class, bounded::get);
+        assertSame(timeout, second.getCause(), "subsequent get() after TIMED_OUT should retain the original TimeoutException cause");
+    }
+
 }

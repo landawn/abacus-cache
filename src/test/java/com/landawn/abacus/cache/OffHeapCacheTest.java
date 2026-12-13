@@ -1159,4 +1159,22 @@ class OffHeapCacheTest {
             }
         };
     }
+
+    @Test
+    void allocateRejectsNegativeAndOverflowingSizesConsistently() {
+        final OffHeapCache<?, ?> uninitialized = Mockito.mock(OffHeapCache.class, Mockito.CALLS_REAL_METHODS);
+
+        assertThrows(IllegalArgumentException.class, () -> uninitialized.allocate(-1L));
+        assertThrows(OutOfMemoryError.class, () -> uninitialized.allocate(Long.MAX_VALUE));
+        assertThrows(OutOfMemoryError.class, () -> uninitialized.allocate(Long.MAX_VALUE - 6L));
+    }
+
+    @Test
+    void deallocateBeforeAllocationIsHarmlessAndCopyRejectsUninitializedRegion() {
+        final OffHeapCache<?, ?> uninitialized = Mockito.mock(OffHeapCache.class, Mockito.CALLS_REAL_METHODS);
+
+        org.junit.jupiter.api.Assertions.assertDoesNotThrow(uninitialized::deallocate);
+        assertThrows(IllegalStateException.class, () -> uninitialized.copyToMemory(0L, new byte[0], 0, 0));
+        assertThrows(IllegalStateException.class, () -> uninitialized.copyFromMemory(0L, new byte[0], 0, 0));
+    }
 }

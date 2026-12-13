@@ -25,9 +25,9 @@ final class DistributedCacheBreakerAccess {
         @SuppressWarnings("unchecked")
         final AtomicReference<Object> stateRef = (AtomicReference<Object>) field.get(cache);
         final Class<?> stateType = Class.forName(DistributedCache.class.getName() + "$CircuitBreakerState");
-        final Constructor<?> constructor = stateType.getDeclaredConstructor(int.class, long.class, long.class);
+        final Constructor<?> constructor = stateType.getDeclaredConstructor(int.class, long.class, long.class, boolean.class);
         constructor.setAccessible(true);
-        stateRef.set(constructor.newInstance(failedCount, lastFailedTime, failureSequence));
+        stateRef.set(constructor.newInstance(failedCount, lastFailedTime, failureSequence, false));
     }
 
     /** Returns the currently published breaker state record. */
@@ -40,6 +40,14 @@ final class DistributedCacheBreakerAccess {
     /** Returns the current consecutive-failure count. */
     static int failedCounter(final DistributedCache<?, ?> cache) throws ReflectiveOperationException {
         return intField(breakerState(cache), "failedCount");
+    }
+
+    /** Returns whether a half-open probe read is currently recorded in flight. */
+    static boolean probeInFlight(final DistributedCache<?, ?> cache) throws ReflectiveOperationException {
+        final Object state = breakerState(cache);
+        final Field field = state.getClass().getDeclaredField("probeInFlight");
+        field.setAccessible(true);
+        return field.getBoolean(state);
     }
 
     static int intField(final Object target, final String name) throws ReflectiveOperationException {

@@ -16,10 +16,11 @@
 
 package com.landawn.abacus.cache;
 
+import java.lang.invoke.MethodHandles;
+import java.lang.invoke.VarHandle;
 import java.lang.reflect.Field;
 import java.util.Objects;
 import java.util.concurrent.RejectedExecutionException;
-import java.util.concurrent.atomic.AtomicIntegerFieldUpdater;
 import java.util.function.BiConsumer;
 import java.util.function.BiFunction;
 
@@ -106,6 +107,9 @@ import lombok.experimental.Accessors;
  *     are not preserved. Use {@code ByteBuffer} as the cache's buffer value type;
  *     {@code V = MappedByteBuffer} is unsupported because that subtype is not preserved</li>
  * <li>Uses {@code Unsafe} memory access, which can trigger a warning on JDK 24+ (see below)</li>
+ * <li><b>Native-memory accounting:</b> {@code Unsafe.allocateMemory} reserves native memory outside
+ *     both the Java heap and {@code -XX:MaxDirectMemorySize}, so size OS/container memory limits
+ *     to include the cache capacity</li>
  * <li>Memory is allocated during construction and normally retained for the application lifetime;
  *     a registered JVM shutdown hook releases it at process shutdown, and {@link #close()} is
  *     available for deliberate early decommissioning</li>
@@ -147,8 +151,7 @@ import lombok.experimental.Accessors;
  * byte[] cached = cache.getOrNull("key1");
  *
  * OffHeapCacheStats stats = cache.stats();
- * System.out.println("Memory utilization: " +
- *     (double) stats.occupiedMemory() / stats.allocatedMemory());
+ * System.out.println("Memory utilization: " + stats.memoryUtilization());
  * }</pre>
  *
  * <p><b>Capacity and eviction.</b> Each 1 MiB segment holds slots of one size. A put can run
@@ -192,10 +195,17 @@ public class OffHeapCache<K, V> extends AbstractOffHeapCache<K, V> {
     }
 
     @SuppressWarnings("removal")
-    private static final int BYTE_ARRAY_BASE = UNSAFE.arrayBaseOffset(byte[].class);
+    private static final long BYTE_ARRAY_BASE = UNSAFE.arrayBaseOffset(byte[].class);
 
-    @SuppressWarnings("rawtypes")
-    private static final AtomicIntegerFieldUpdater<OffHeapCache> DEALLOCATED_UPDATER = AtomicIntegerFieldUpdater.newUpdater(OffHeapCache.class, "deallocated");
+    private static final VarHandle DEALLOCATED;
+
+    static {
+        try {
+            DEALLOCATED = MethodHandles.lookup().findVarHandle(OffHeapCache.class, "deallocated", int.class);
+        } catch (final ReflectiveOperationException e) {
+            throw new ExceptionInInitializerError(e);
+        }
+    }
 
     // Must keep NO field initializer (not even "= 0"): deallocate() can run inside the super
     // constructor's failure cleanup before subclass instance field initializers execute.
@@ -234,7 +244,7 @@ public class OffHeapCache<K, V> extends AbstractOffHeapCache<K, V> {
      * @throws IllegalStateException if the JVM is already shutting down when the cache registers its shutdown hook
      */
     OffHeapCache(final int capacityInMB) throws IllegalArgumentException, OutOfMemoryError, RejectedExecutionException, IllegalStateException {
-        this(capacityInMB, 3000);
+        this(capacityInMB, DEFAULT_EVICT_DELAY);
     }
 
     /**
@@ -372,7 +382,8 @@ public class OffHeapCache<K, V> extends AbstractOffHeapCache<K, V> {
     OffHeapCache(final int capacityInMB, final int maxBlockSize, final long evictDelay, final long defaultLiveTime, final long defaultMaxIdleTime,
             final float vacatingFactor, final BiConsumer<? super V, ByteArrayOutputStream> serializer,
             final BiFunction<byte[], Type<V>, ? extends V> deserializer, final OffHeapStore<K> offHeapStore, final boolean statsTimeOnDisk,
-            final TriPredicate<ActivityPrint, Integer, Long> testerForLoadingItemFromDiskToMemory, final TriFunction<K, V, Integer, Integer> storeSelector)
+            final TriPredicate<ActivityPrint, Integer, Long> testerForLoadingItemFromDiskToMemory,
+            final TriFunction<? super K, ? super V, Integer, Integer> storeSelector)
             throws IllegalArgumentException, OutOfMemoryError, RejectedExecutionException, IllegalStateException {
         super(capacityInMB, maxBlockSize, evictDelay, defaultLiveTime, defaultMaxIdleTime, vacatingFactor, serializer, deserializer, offHeapStore,
                 statsTimeOnDisk, testerForLoadingItemFromDiskToMemory, storeSelector, logger);
@@ -389,7 +400,7 @@ public class OffHeapCache<K, V> extends AbstractOffHeapCache<K, V> {
      * The allocated memory is uninitialized and may contain arbitrary data.
      *
      * <p><b>Memory Management:</b>
-     * This method uses {@link sun.misc.Unsafe#allocateMemory(long)} which directly allocates native memory
+     * This method uses {@code sun.misc.Unsafe#allocateMemory(long)} which directly allocates native memory
      * from the operating system. The memory remains allocated until explicitly freed. Unlike heap memory,
      * this allocation does not trigger garbage collection or affect heap usage statistics.
      *
@@ -398,8 +409,7 @@ public class OffHeapCache<K, V> extends AbstractOffHeapCache<K, V> {
      *                        is sized as {@code capacityInMB * 1048576L}.
      * @return the base address (pointer) of the allocated memory block in native memory. This address is
      *         used for all subsequent memory access operations via copyToMemory and copyFromMemory.
-     * @throws IllegalArgumentException if {@code capacityInBytes} is negative
-     *         ({@link sun.misc.Unsafe#allocateMemory(long)} rejects a negative size). Unreachable
+     * @throws IllegalArgumentException if {@code capacityInBytes} is negative. Unreachable
      *         through normal construction because {@code capacityInMB} is validated to be positive first.
      * @throws OutOfMemoryError if the allocation fails due to insufficient native memory available on the system
      * @see #deallocate()
@@ -409,6 +419,17 @@ public class OffHeapCache<K, V> extends AbstractOffHeapCache<K, V> {
     @SuppressWarnings("removal")
     @Override
     protected long allocate(final long capacityInBytes) throws IllegalArgumentException, OutOfMemoryError {
+        if (capacityInBytes < 0L) {
+            throw new IllegalArgumentException("capacityInBytes must be non-negative: " + capacityInBytes);
+        }
+
+        // Unsafe.allocateMemory aligns the size up to a heap word (8 bytes), which wraps to a
+        // negative long for sizes > Long.MAX_VALUE - 7 and causes the JDK to throw
+        // IllegalArgumentException instead of OutOfMemoryError.
+        if (capacityInBytes > Long.MAX_VALUE - 7L) {
+            throw new OutOfMemoryError("Requested off-heap allocation exceeds addressable native memory: " + capacityInBytes);
+        }
+
         return UNSAFE.allocateMemory(capacityInBytes);
     }
 
@@ -423,12 +444,13 @@ public class OffHeapCache<K, V> extends AbstractOffHeapCache<K, V> {
      * sun.misc.Unsafe to free the native memory back to the operating system.
      *
      * <p><b>Memory Management:</b>
-     * This method uses {@link sun.misc.Unsafe#freeMemory(long)} to return the allocated native memory
+     * This method uses {@code sun.misc.Unsafe#freeMemory(long)} to return the allocated native memory
      * to the operating system. Once deallocated, any subsequent call to {@code deallocate()}, and any
      * subsequent in-bounds call to {@link #copyToMemory(long, byte[], int, int)} or
      * {@link #copyFromMemory(long, byte[], int, int)}, throws {@link IllegalStateException} rather than
      * risking a native double-free or use-after-free (an out-of-bounds copy still throws
-     * {@link IndexOutOfBoundsException} first, as in {@link ForeignMemoryOffHeapCache}).
+     * {@link IndexOutOfBoundsException} first, as in {@link ForeignMemoryOffHeapCache}). If the native
+     * region has never been allocated ({@code baseAddress == 0}), this method is a harmless no-op.
      *
      * @throws IllegalStateException if the native memory region has already been deallocated
      * @see #close()
@@ -437,7 +459,11 @@ public class OffHeapCache<K, V> extends AbstractOffHeapCache<K, V> {
     @SuppressWarnings("removal")
     @Override
     protected void deallocate() throws IllegalStateException {
-        if (!DEALLOCATED_UPDATER.compareAndSet(this, 0, 1)) {
+        if (baseAddress == 0L) {
+            return;
+        }
+
+        if (!DEALLOCATED.compareAndSet(this, 0, 1)) {
             throw new IllegalStateException("This off-heap memory region has already been deallocated");
         }
 
@@ -468,7 +494,7 @@ public class OffHeapCache<K, V> extends AbstractOffHeapCache<K, V> {
      * @throws IllegalArgumentException if {@code srcBytes} is {@code null} (including for a zero-length copy)
      * @throws IndexOutOfBoundsException if {@code srcOffset}, {@code len}, or the computed destination
      *         offset is negative or exceeds the array or allocated region bounds
-     * @throws IllegalStateException if the native memory region has already been deallocated
+     * @throws IllegalStateException if the native memory region has not been allocated or has already been deallocated
      * @see #allocate(long)
      * @see #copyFromMemory(long, byte[], int, int)
      */
@@ -488,8 +514,14 @@ public class OffHeapCache<K, V> extends AbstractOffHeapCache<K, V> {
         if (deallocated != 0) {
             throw new IllegalStateException("This off-heap memory region has been deallocated");
         }
+        if (baseAddress == 0L) {
+            throw new IllegalStateException("This off-heap memory region has not been allocated");
+        }
+        if (len == 0) {
+            return;
+        }
 
-        UNSAFE.copyMemory(srcBytes, BYTE_ARRAY_BASE + (long) srcOffset, null, startPtr, len);
+        UNSAFE.copyMemory(srcBytes, BYTE_ARRAY_BASE + srcOffset, null, startPtr, len);
     }
 
     /**
@@ -513,7 +545,7 @@ public class OffHeapCache<K, V> extends AbstractOffHeapCache<K, V> {
      * @throws IllegalArgumentException if {@code bytes} is {@code null} (including for a zero-length copy)
      * @throws IndexOutOfBoundsException if {@code destOffset}, {@code len}, or the computed source
      *         offset is negative or exceeds the array or allocated region bounds
-     * @throws IllegalStateException if the native memory region has already been deallocated
+     * @throws IllegalStateException if the native memory region has not been allocated or has already been deallocated
      * @see #allocate(long)
      * @see #copyToMemory(long, byte[], int, int)
      */
@@ -529,8 +561,14 @@ public class OffHeapCache<K, V> extends AbstractOffHeapCache<K, V> {
         if (deallocated != 0) {
             throw new IllegalStateException("This off-heap memory region has been deallocated");
         }
+        if (baseAddress == 0L) {
+            throw new IllegalStateException("This off-heap memory region has not been allocated");
+        }
+        if (len == 0) {
+            return;
+        }
 
-        UNSAFE.copyMemory(null, startPtr, bytes, BYTE_ARRAY_BASE + (long) destOffset, len);
+        UNSAFE.copyMemory(null, startPtr, bytes, BYTE_ARRAY_BASE + destOffset, len);
     }
 
     /**
@@ -581,10 +619,10 @@ public class OffHeapCache<K, V> extends AbstractOffHeapCache<K, V> {
      * return the builder instance for method chaining.
      *
      * <p>Callback setters reject null immediately. Numeric options are validated by {@link #build()}. Lombok's
-     * {@code @Data} and {@code @Accessors(fluent = true)} generate only the fluent getters (and
-     * {@code equals}/{@code hashCode}/{@code toString}). All fields have sensible defaults (except
-     * {@code capacityInMB}, which is required) and can be overridden as needed before calling
-     * {@link #build()}.
+     * {@code @Data} and {@code @Accessors(chain = true, fluent = true)} generate the fluent getters (and
+     * {@code equals}/{@code hashCode}/{@code toString}), while all fluent setters are declared explicitly.
+     * All fields have sensible defaults (except {@code capacityInMB}, which is required) and can be overridden
+     * as needed before calling {@link #build()}.
      * Custom serializers, deserializers, promotion predicates, storage selectors, and
      * stores may be invoked concurrently and therefore must be thread-safe.
      *
@@ -672,7 +710,6 @@ public class OffHeapCache<K, V> extends AbstractOffHeapCache<K, V> {
          *
          * OffHeapCache<String, Data> cache = builder.build(); // allocates native memory for an application-scoped cache
          * }</pre>
-         *
          */
         public Builder() {
             // Default constructor with default values
@@ -816,7 +853,7 @@ public class OffHeapCache<K, V> extends AbstractOffHeapCache<K, V> {
          *
          * <p>Default: {@code null} (default routing behavior)
          */
-        private TriFunction<K, V, Integer, Integer> storeSelector;
+        private TriFunction<? super K, ? super V, Integer, Integer> storeSelector;
 
         /**
          * Sets the total off-heap memory capacity in megabytes ({@code capacityInMB * 1048576L} bytes).
@@ -985,7 +1022,7 @@ public class OffHeapCache<K, V> extends AbstractOffHeapCache<K, V> {
          * @return this builder
          * @throws IllegalArgumentException if {@code storeSelector} is {@code null}
          */
-        public Builder<K, V> storeSelector(final TriFunction<K, V, Integer, Integer> storeSelector) throws IllegalArgumentException {
+        public Builder<K, V> storeSelector(final TriFunction<? super K, ? super V, Integer, Integer> storeSelector) throws IllegalArgumentException {
             N.checkArgNotNull(storeSelector, cs.storeSelector);
 
             this.storeSelector = storeSelector;

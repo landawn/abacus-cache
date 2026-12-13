@@ -71,7 +71,14 @@ public interface Cache<K, V> {
 
     /**
      * Default time-to-live of three hours, in milliseconds. This is the default of
-     * {@link AbstractCache}'s no-argument constructor and {@link LocalCache#LocalCache(int, long)}.
+     * {@link AbstractCache}'s no-argument constructor, {@link LocalCache#LocalCache(int)},
+     * {@link LocalCache#LocalCache(int, long)}, {@link LocalCache#LocalCache(com.landawn.abacus.pool.KeyedObjectPool)},
+     * {@link CacheFactory#createLocalCache(com.landawn.abacus.pool.KeyedObjectPool)},
+     * {@link DistributedCache} (unless a custom {@code defaultLiveTime} is supplied), and the one- and
+     * two-argument off-heap factory methods in {@link CacheFactory} ({@link CacheFactory#createOffHeapCache(int)},
+     * {@link CacheFactory#createOffHeapCache(int, long)},
+     * {@link CacheFactory#createForeignMemoryOffHeapCache(int)}, and
+     * {@link CacheFactory#createForeignMemoryOffHeapCache(int, long)}).
      * The off-heap builders default to no expiration. {@link CaffeineCache} and {@link Ehcache}
      * ignore the timing arguments to {@code put} and use their delegates' expiry policies.
      */
@@ -127,7 +134,7 @@ public interface Cache<K, V> {
      * @see #getOrNull(Object)
      * @see #asyncGet(Object)
      */
-    Optional<V> get(final K key) throws IllegalStateException, IllegalArgumentException, RuntimeException;
+    Optional<V> get(K key) throws IllegalStateException, IllegalArgumentException, RuntimeException;
 
     /**
      * Retrieves a value from the cache directly, returning {@code null} when no value is available.
@@ -171,7 +178,7 @@ public interface Cache<K, V> {
      * @see #asyncGetOrNull(Object)
      */
     @MayReturnNull
-    V getOrNull(final K key) throws IllegalStateException, IllegalArgumentException, RuntimeException;
+    V getOrNull(K key) throws IllegalStateException, IllegalArgumentException, RuntimeException;
 
     /**
      * Stores a key-value pair in the cache using the implementation's default expiration settings.
@@ -236,7 +243,8 @@ public interface Cache<K, V> {
      * @see #put(Object, Object, long, long)
      * @see #asyncPut(Object, Object)
      */
-    boolean put(final K key, final V value) throws IllegalStateException, IllegalArgumentException, RuntimeException, StackOverflowError;
+    boolean put(K key, V value) throws IllegalStateException, IllegalArgumentException, UnsupportedOperationException, RejectedExecutionException,
+            RuntimeException, StackOverflowError;
 
     /**
      * Stores a key-value pair in the cache with custom expiration settings.
@@ -292,8 +300,8 @@ public interface Cache<K, V> {
      * @see #put(Object, Object)
      * @see #asyncPut(Object, Object, long, long)
      */
-    boolean put(final K key, final V value, long liveTime, long maxIdleTime)
-            throws IllegalStateException, IllegalArgumentException, RuntimeException, StackOverflowError;
+    boolean put(K key, V value, long liveTime, long maxIdleTime) throws IllegalStateException, IllegalArgumentException, UnsupportedOperationException,
+            RejectedExecutionException, RuntimeException, StackOverflowError;
 
     /**
      * Removes an entry from the cache.
@@ -325,7 +333,7 @@ public interface Cache<K, V> {
      * @see #containsKey(Object)
      * @see #asyncRemove(Object)
      */
-    void remove(final K key) throws IllegalStateException, IllegalArgumentException, RuntimeException;
+    void remove(K key) throws IllegalStateException, IllegalArgumentException, UnsupportedOperationException, RuntimeException;
 
     /**
      * Returns whether the cache contains an entry for the specified key.
@@ -362,7 +370,7 @@ public interface Cache<K, V> {
      * @see #get(Object)
      * @see #asyncContainsKey(Object)
      */
-    boolean containsKey(final K key) throws IllegalStateException, IllegalArgumentException, RuntimeException;
+    boolean containsKey(K key) throws IllegalStateException, IllegalArgumentException, RuntimeException;
 
     /**
      * Asynchronously retrieves a value from the cache wrapped in an Optional.
@@ -390,7 +398,7 @@ public interface Cache<K, V> {
      * @see #get(Object)
      * @see #asyncGetOrNull(Object)
      */
-    ContinuableFuture<Optional<V>> asyncGet(final K key) throws IllegalStateException, RejectedExecutionException;
+    ContinuableFuture<Optional<V>> asyncGet(K key) throws IllegalStateException, RejectedExecutionException;
 
     /**
      * Asynchronously retrieves a value from the cache, returning {@code null} on a miss.
@@ -417,7 +425,7 @@ public interface Cache<K, V> {
      * @see #getOrNull(Object)
      * @see #asyncGet(Object)
      */
-    ContinuableFuture<V> asyncGetOrNull(final K key) throws IllegalStateException, RejectedExecutionException;
+    ContinuableFuture<V> asyncGetOrNull(K key) throws IllegalStateException, RejectedExecutionException;
 
     /**
      * Asynchronously stores a key-value pair using the implementation's default expiration settings.
@@ -445,7 +453,7 @@ public interface Cache<K, V> {
      * @see #put(Object, Object)
      * @see #asyncPut(Object, Object, long, long)
      */
-    ContinuableFuture<Boolean> asyncPut(final K key, final V value) throws IllegalStateException, RejectedExecutionException;
+    ContinuableFuture<Boolean> asyncPut(K key, V value) throws IllegalStateException, RejectedExecutionException;
 
     /**
      * Asynchronously stores a key-value pair with custom expiration settings.
@@ -478,7 +486,7 @@ public interface Cache<K, V> {
      * @see #put(Object, Object, long, long)
      * @see #asyncPut(Object, Object)
      */
-    ContinuableFuture<Boolean> asyncPut(final K key, final V value, long liveTime, long maxIdleTime) throws IllegalStateException, RejectedExecutionException;
+    ContinuableFuture<Boolean> asyncPut(K key, V value, long liveTime, long maxIdleTime) throws IllegalStateException, RejectedExecutionException;
 
     /**
      * Asynchronously removes an entry from the cache.
@@ -501,7 +509,7 @@ public interface Cache<K, V> {
      * @see #remove(Object)
      * @see #asyncPut(Object, Object)
      */
-    ContinuableFuture<Void> asyncRemove(final K key) throws IllegalStateException, RejectedExecutionException;
+    ContinuableFuture<Void> asyncRemove(K key) throws IllegalStateException, RejectedExecutionException;
 
     /**
      * Asynchronously checks if the cache contains a specific key.
@@ -523,7 +531,7 @@ public interface Cache<K, V> {
      * @see #containsKey(Object)
      * @see #asyncGet(Object)
      */
-    ContinuableFuture<Boolean> asyncContainsKey(final K key) throws IllegalStateException, RejectedExecutionException;
+    ContinuableFuture<Boolean> asyncContainsKey(K key) throws IllegalStateException, RejectedExecutionException;
 
     /**
      * Returns a set of the keys currently in the cache.
@@ -548,7 +556,7 @@ public interface Cache<K, V> {
      * @return a set of cache keys; whether expired entries are included is implementation-defined
      * @throws IllegalStateException if the cache has been closed
      * @throws UnsupportedOperationException if the operation is not supported by this implementation
-     *         (e.g., {@link DistributedCache}, {@link CaffeineCache}, and {@link Ehcache} always throw it)
+     *         (e.g., {@link DistributedCache} and {@link Ehcache} always throw it)
      * @see #size()
      * @see #containsKey(Object)
      */
@@ -631,8 +639,10 @@ public interface Cache<K, V> {
      * effect. Concurrent calls may return before the caller performing cleanup finishes.
      *
      * <p>Check ownership before sharing a backend. {@link LocalCache} closes its pool,
-     * including a caller-supplied pool. {@link CaffeineCache} invalidates all delegate entries,
-     * while {@link Ehcache} only detaches its delegate. {@link DistributedCache} disconnects
+     * including a caller-supplied pool. {@link CaffeineCache} detaches its delegate by default
+     * (and invalidates all delegate entries when constructed with {@code invalidateOnClose = true}),
+     * while {@link Ehcache} detaches its delegate by default (and closes a {@code UserManagedCache}
+     * when constructed with {@code closeOnClose = true}). {@link DistributedCache} disconnects
      * the client and leaves server entries in place. Off-heap caches release their native
      * storage and close any supplied {@link OffHeapStore}.
      *
