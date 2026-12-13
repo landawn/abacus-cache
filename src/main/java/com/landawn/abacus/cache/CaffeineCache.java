@@ -24,29 +24,17 @@ import com.landawn.abacus.annotation.UnsupportedOperation;
 import com.landawn.abacus.util.N;
 
 /**
- * A wrapper implementation that adapts a Caffeine cache to the Abacus
- * {@link com.landawn.abacus.cache.Cache Cache} interface.
- * Caffeine is a high-performance, near-optimal caching library for Java 11 and later.
- * This class bridges Caffeine's API and the standardized {@code Cache} interface,
- * allowing Caffeine to be used seamlessly within the Abacus caching framework.
+ * Adapts a preconfigured Caffeine cache to the Abacus {@link com.landawn.abacus.cache.Cache Cache}
+ * interface. Reads use {@code getIfPresent}, so a missing key never invokes a loader.
+ * Closing this wrapper invalidates all entries in the supplied cache, including entries
+ * written by other users of the same instance.
  *
- * <p>
- * <b>&#9888;&#65039; Per-entry expiration is ignored:</b> This wrapper does not use Caffeine's per-entry expiration API
- * ({@code Policy.expireVariably()}, available when the cache is built with
- * {@code expireAfter(Expiry)}). The {@code liveTime} and {@code maxIdleTime} parameters
- * in the {@link #put(Object, Object, long, long)} method are therefore ignored.
- * Configure expiration settings when building the Caffeine cache instance instead.
+ * <p>Configure expiration on the Caffeine builder. Its policy, including a custom
+ * {@code Expiry}, determines each entry's lifetime. The wrapper ignores the
+ * {@code liveTime} and {@code maxIdleTime} arguments to {@link #put(Object, Object, long, long)}.
  *
- * <p>
- * Caffeine features available through the wrapped instance (statistics are surfaced directly by
- * {@link #stats()} and {@link #caffeineStats()}; the remaining capabilities are configured on the
- * {@code Caffeine} builder that created the instance you pass in):
- * <ul>
- * <li>Automatic eviction based on size, weight, time, or references</li>
- * <li>Concurrent performance close to ConcurrentHashMap</li>
- * <li>Statistics collection when the instance is built with {@code recordStats()}</li>
- * <li>Window TinyLFU eviction policy for near-optimal hit rate</li>
- * </ul>
+ * <p>Enable {@code recordStats()} on the builder to populate the hit, miss and eviction
+ * counters in {@link #stats()} and {@link #caffeineStats()}.
  *
  * <p><b>Application-wide usage example:</b>
  * <pre>{@code
@@ -131,7 +119,9 @@ public class CaffeineCache<K, V> extends AbstractCache<K, V> {
      * Unlike {@link #containsKey(Object)}, this is a recorded read: a hit refreshes the entry's
      * access time (extending an {@code expireAfterAccess} deadline, or applying a variable
      * {@code expireAfterRead}) and informs size-based eviction, and with {@code recordStats()}
-     * every call counts as a hit or a miss.
+     * each completed lookup counts as a hit or a miss. On the {@code synchronous()} view of
+     * an asynchronous cache, an unfinished value counts as a miss and the lookup returns
+     * {@code null} immediately.
      *
      * <p><b>Thread Safety:</b> This method is thread-safe and can be called concurrently
      * from multiple threads.
@@ -152,7 +142,7 @@ public class CaffeineCache<K, V> extends AbstractCache<K, V> {
      * }</pre>
      *
      * @param key the cache key whose associated value is to be returned (must not be {@code null})
-     * @return the value associated with the specified key, or {@code null} if not found, expired, or evicted
+     * @return the available value, or {@code null} if absent, expired, evicted, or still loading
      * @throws IllegalStateException if the cache has been closed
      * @throws IllegalArgumentException if {@code key} is {@code null}
      * @throws RuntimeException if the configured ticker or variable-expiration callback fails while reading the entry
@@ -171,23 +161,20 @@ public class CaffeineCache<K, V> extends AbstractCache<K, V> {
      * Stores a key-value pair in the cache.
      * If the key already exists, its value will be replaced atomically.
      *
-     * <p><b>&#9888;&#65039; Per-entry expiration is ignored:</b> This wrapper does not use Caffeine's per-entry expiration API
-     * ({@code Policy.expireVariably()}), so the {@code liveTime} and {@code maxIdleTime}
-     * parameters are ignored by this implementation. All entries use the cache-wide
-     * expiration settings configured when building the Caffeine instance.
+     * <p>This wrapper ignores {@code liveTime} and {@code maxIdleTime}. The supplied cache's
+     * expiry policy, including any variable expiry callback, governs the new entry.
      *
-     * <p><b>Thread Safety:</b> This method is thread-safe and can be called concurrently
-     * from multiple threads. The underlying Caffeine cache handles synchronization. If this
-     * operation races with {@link #close()}, it removes its own late write when that mapping is
-     * still current and then throws {@link IllegalStateException}. If that cleanup itself fails (for
-     * example, a custom {@code Ticker} or delegate throws while probing or removing),
-     * the late write can remain visible through the caller-owned Caffeine cache, and the cleanup
-     * failure is attached to the {@code IllegalStateException} as suppressed. A newer mapping with a different
-     * value instance written directly through the caller-owned Caffeine cache is left completely
-     * untouched - the closed-state cleanup probes it quietly, without recording statistics or
-     * refreshing its expiration metadata. As with any value-based conditional removal, an ABA
-     * rewrite of the same instance (or an equals-equal instance written between the probe and the
-     * removal) is indistinguishable.
+     * <p>If this method observes a concurrent {@link #close()} after writing, it tries to remove
+     * the late write and throws {@link IllegalStateException}. A delegate that throws during
+     * the write may already have published the mapping. The wrapper also attempts cleanup in
+     * that case and rethrows the delegate's original failure. A failed cleanup may leave the
+     * entry visible in the supplied cache. The original failure carries any cleanup failure
+     * as a suppressed exception.
+     *
+     * <p>Cleanup checks the mapped value's identity without recording a read or extending its
+     * lifetime. It skips a different instance, even one that compares equal. A rewrite of the
+     * same instance or an equal replacement between the check and conditional removal cannot
+     * be distinguished from this write.
      *
      * <p><b>Usage Examples:</b>
      * <pre>{@code
@@ -216,13 +203,11 @@ public class CaffeineCache<K, V> extends AbstractCache<K, V> {
      * @return {@code true} whenever the call returns normally. This reports that Caffeine accepted the
      *         write, not that the entry is retained: a size- or weight-bounded cache may evict it at once
      *         (for example, with {@code maximumSize(0)} or an entry heavier than {@code maximumWeight})
-     * @throws IllegalStateException if the cache has been closed, including when {@link #close()} runs concurrently
-     *         with this put (a late write that is still current is removed before the exception is thrown;
-     *         if that removal fails, the write may remain and the failure is attached as suppressed)
+     * @throws IllegalStateException if the wrapper observes closure before the write or after
+     *         the delegate returns normally. A delegate failure takes precedence over concurrent closure
      * @throws IllegalArgumentException if {@code key} or {@code value} is {@code null}, or the configured weigher returns a negative weight
      * @throws RuntimeException if the configured ticker, weigher, or variable-expiration callback fails while storing the entry
      */
-    @SuppressWarnings("unused")
     @Override
     public boolean put(final K key, final V value, final long liveTime, final long maxIdleTime)
             throws IllegalStateException, IllegalArgumentException, RuntimeException {
@@ -231,46 +216,41 @@ public class CaffeineCache<K, V> extends AbstractCache<K, V> {
         N.checkArgNotNull(key, cs.key);
         N.checkArgNotNull(value, cs.value);
 
-        // Expiration is configured on the wrapped Caffeine cache; its Cache API has no
-        // per-write TTL/max-idle parameters to which these arguments could be delegated.
-        cacheImpl.put(key, value);
+        try {
+            cacheImpl.put(key, value);
+        } catch (final Throwable failure) {
+            // A delegate can publish the mapping and then fail during post-write processing.
+            if (isClosed.get()) {
+                discardLateWrite(key, value, failure);
+            }
+            throw failure;
+        }
 
-        // close() marks the wrapper closed before invalidating the cache. A put can pass the
-        // initial check, pause, and then write after that invalidation. Recheck the atomic flag
-        // and remove such a late write so a closed wrapper cannot retain an entry. Remove only the
-        // exact value instance written by this call: because callers can also retain and use the
-        // supplied Caffeine cache directly, an unconditional invalidate(key) could erase a newer
-        // direct write of a different instance that won the race after this put completed. A
-        // same-instance ABA rewrite cannot be distinguished without controlling all delegate
-        // writers. This keeps the normal path lock-free; only a put that observes closure needs
-        // conditional removal.
-        //
-        // The probe must be Policy.getIfPresentQuietly (documented side-effect-free), not
-        // asMap().computeIfPresent with an identity check: Caffeine processes a computeIfPresent
-        // that returns the same instance as an update - resetting the entry's access/write times
-        // (extending expireAfterAccess/expireAfterWrite) and, with recordStats(), logging a
-        // synthetic loadSuccess/loadFailure - so a closed wrapper would measurably mutate a newer
-        // mapping it explicitly disclaims ownership of. An equals-equal different instance written
-        // between the probe and the conditional remove is indistinguishable, same as the ABA case.
+        // close() may have invalidated everything between the initial check and this write.
         if (isClosed.get()) {
             final IllegalStateException closedException = new IllegalStateException("This cache has been closed");
-
-            // A custom Ticker or delegate can throw while probing or removing the late write;
-            // attach that failure as suppressed rather than masking the closed state.
-            try {
-                if (cacheImpl.policy().getIfPresentQuietly(key) == value) {
-                    cacheImpl.asMap().remove(key, value);
-                }
-            } catch (final RuntimeException e) {
-                closedException.addSuppressed(e);
-            }
-
+            discardLateWrite(key, value, closedException);
             throw closedException;
         }
 
         putCount.increment();
 
         return true;
+    }
+
+    private void discardLateWrite(final K key, final V value, final Throwable failure) {
+        // A quiet identity check preserves a newer value's expiration and load statistics.
+        // The conditional remove still cannot distinguish an equal replacement after the probe.
+        try {
+            if (cacheImpl.policy().getIfPresentQuietly(key) == value) {
+                cacheImpl.asMap().remove(key, value);
+            }
+        } catch (final Throwable cleanupFailure) {
+            // Preserve the first failure even if the delegate rethrows the same instance.
+            if (cleanupFailure != failure) {
+                failure.addSuppressed(cleanupFailure);
+            }
+        }
     }
 
     /**
@@ -311,17 +291,14 @@ public class CaffeineCache<K, V> extends AbstractCache<K, V> {
     }
 
     /**
-     * Checks if the cache contains a mapping for the specified key.
-     * This method inspects the underlying {@code asMap()} view, which does <i>not</i>
-     * record a read access or update Caffeine's frequency sketch, so it does not
-     * influence access-based eviction or pollute hit/miss statistics.
+     * Checks the supplied cache's {@code asMap()} view without recording a read, updating
+     * hit/miss statistics, or extending idle time. An expired entry reports {@code false}.
+     * The probe can trigger maintenance on the configured executor, including on the caller's
+     * thread with {@code Runnable::run}.
      *
-     * <p>Note that {@code asMap().containsKey()} evaluates expiration against the cache's
-     * ticker (a logically expired entry reports {@code false}), but it does not record an
-     * access or update statistics. When it finds a logically expired or reference-collected
-     * entry, Caffeine schedules its maintenance task on the cache's configured executor (which
-     * runs on the calling thread for a same-thread executor such as {@code Runnable::run}).
-     * As with any concurrent map query, a concurrent update may change the result immediately.
+     * <p>When wrapping an asynchronous Caffeine cache's {@code synchronous()} view, both
+     * this probe and {@link #getOrNull(Object)} treat an unfinished value as absent, even
+     * though the pending mapping can contribute to {@link #size()}.
      *
      * <p><b>Thread Safety:</b> This method is thread-safe and can be called concurrently
      * from multiple threads.
@@ -385,8 +362,8 @@ public class CaffeineCache<K, V> extends AbstractCache<K, V> {
     /**
      * Returns the estimated number of entries in the cache.
      * This is an approximation and may include entries that have expired but have not yet
-     * been removed by Caffeine's housekeeping. Concurrent updates can also change the count
-     * immediately after it is observed.
+     * been removed by Caffeine's housekeeping. A synchronous view of an asynchronous cache can
+     * also count pending values. Concurrent updates can change the count immediately after it is observed.
      * The underlying {@code long} estimate is clamped to {@code [0, Integer.MAX_VALUE]}.
      *
      * <p><b>Thread Safety:</b> This method is thread-safe and can be called concurrently
@@ -450,9 +427,9 @@ public class CaffeineCache<K, V> extends AbstractCache<K, V> {
      * After closing, newly started operations that read or mutate entries throw {@link IllegalStateException};
      * {@link #stats()}, {@link #caffeineStats()}, and {@link #isClosed()} remain available,
      * while {@link #keySet()} remains unsupported.
-     * This method invalidates all entries and marks the wrapper as closed. It neither closes nor
-     * relinquishes the underlying Caffeine cache (Caffeine caches do not implement
-     * {@link AutoCloseable}); callers that supplied the delegate may continue using it directly.
+     * The wrapper keeps a reference to the delegate so statistics remain live. Retaining a
+     * closed wrapper also retains the delegate, its callbacks and any entries added later.
+     * Keep a {@link CacheStats} snapshot instead if only historical measurements are needed.
      *
      * <p><b>&#9888;&#65039; Shared-instance impact:</b> Invalidation affects every user of the supplied
      * Caffeine cache, not only this wrapper. Entries written directly to the delegate after that
@@ -506,9 +483,8 @@ public class CaffeineCache<K, V> extends AbstractCache<K, V> {
 
     /**
      * Returns whether this cache has been closed.
-     * Use this method to check cache state before performing operations; otherwise,
-     * most operations will throw {@link IllegalStateException} once the cache is closed.
-     * Returns {@code true} if {@link #close()} has been called on this cache.
+     * This is a snapshot. A concurrent {@link #close()} can invalidate the cache immediately
+     * after this method returns {@code false}.
      *
      * <p><b>Thread Safety:</b> This method is thread-safe and can be called concurrently.
      * The atomic flag ensures visibility across threads.
@@ -553,7 +529,8 @@ public class CaffeineCache<K, V> extends AbstractCache<K, V> {
      * For the full set of Caffeine-native metrics (load counts, average load penalty, etc.), use
      * {@link #caffeineStats()}.
      *
-     * <p>This method does not check whether the cache has been closed.
+     * <p>After {@link #close()}, the delegate counters and estimated size still reflect
+     * direct use of the delegate. The wrapper's put count excludes those writes.
      *
      * <p><b>Thread Safety:</b> This method is thread-safe and returns a point-in-time snapshot;
      * the individual counters are sampled non-atomically and may be transiently inconsistent

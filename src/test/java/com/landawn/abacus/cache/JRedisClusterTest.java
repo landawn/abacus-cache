@@ -21,6 +21,10 @@ import static org.mockito.Mockito.when;
 import java.nio.charset.StandardCharsets;
 import java.time.Duration;
 import java.util.List;
+import java.util.Map;
+import java.util.concurrent.CountDownLatch;
+import java.util.concurrent.Executors;
+import java.util.concurrent.TimeUnit;
 
 import org.apache.commons.pool2.PooledObjectFactory;
 import org.apache.commons.pool2.impl.DefaultPooledObject;
@@ -113,20 +117,44 @@ class JRedisClusterTest {
     }
 
     @Test
+    void successfulTopologyDiscoveryPreservesAnExistingInterrupt() {
+        final RedisClusterClient.Builder builder = mock(RedisClusterClient.Builder.class, Mockito.RETURNS_SELF);
+        final RedisClusterClient built = mock(RedisClusterClient.class);
+        when(builder.build()).thenAnswer(invocation -> {
+            Thread.interrupted(); // A failed pool wait can be hidden by a successful probe on another node.
+            return built;
+        });
+
+        try (org.mockito.MockedStatic<RedisClusterClient> factory = Mockito.mockStatic(RedisClusterClient.class)) {
+            factory.when(RedisClusterClient::builder).thenReturn(builder);
+            Thread.currentThread().interrupt();
+            final JRedisCluster<Object> local = new JRedisCluster<>("127.0.0.1:7000");
+            try {
+                assertTrue(Thread.currentThread().isInterrupted());
+            } finally {
+                local.disconnect();
+            }
+        } finally {
+            Thread.interrupted();
+        }
+    }
+
+    @Test
     @SuppressWarnings("unchecked")
-    void defaultConstructorDisablesJmxRegistrationOnPoolConfig() {
+    void poolConfigDisablesJmxAndLimitsExhaustedPoolWait() {
         final RedisClusterClient.Builder builder = mock(RedisClusterClient.Builder.class, Mockito.RETURNS_SELF);
         final RedisClusterClient built = mock(RedisClusterClient.class);
         when(builder.build()).thenReturn(built);
 
         try (org.mockito.MockedStatic<RedisClusterClient> factory = Mockito.mockStatic(RedisClusterClient.class)) {
             factory.when(RedisClusterClient::builder).thenReturn(builder);
-            final JRedisCluster<Object> local = new JRedisCluster<>("10.0.0.1:7000", 1_000L);
+            final JRedisCluster<Object> local = new JRedisCluster<>("10.0.0.1:7000", 245L);
             try {
                 final org.mockito.ArgumentCaptor<GenericObjectPoolConfig<Connection>> captor = org.mockito.ArgumentCaptor
                         .forClass(GenericObjectPoolConfig.class);
                 verify(builder).poolConfig(captor.capture());
                 assertTrue(!captor.getValue().getJmxEnabled());
+                assertEquals(Duration.ofMillis(245), captor.getValue().getMaxWaitDuration());
             } finally {
                 local.disconnect();
             }
@@ -158,6 +186,19 @@ class JRedisClusterTest {
         assertSame(mockCluster, cache.clientFor(null));
     }
 
+    @Test
+    void bulkReadsValidateAllKeysFirstAndEncodeEmptyAndUnicodeKeysOnDemand() {
+        assertThrows(IllegalArgumentException.class, () -> cache.getBulk("a", "\uD800"));
+        Mockito.verifyNoInteractions(mockCluster);
+
+        final String unicode = "key-\uD83D\uDE80";
+        when(mockCluster.get(utf8(""))).thenReturn(cache.encode("empty"));
+        when(mockCluster.get(utf8(unicode))).thenReturn(cache.encode("unicode"));
+        assertEquals(Map.of("", "empty", unicode, "unicode"), cache.getBulk("", unicode, "", unicode));
+        verify(mockCluster).get(utf8(""));
+        verify(mockCluster).get(utf8(unicode));
+    }
+
     // Removals
 
     @Test
@@ -167,6 +208,22 @@ class JRedisClusterTest {
         cache.flushAll();
 
         verify(mockCluster).flushAll();
+    }
+
+    @Test
+    void flushAllWithNoKnownPrimariesCannotReportSuccess() {
+        // Keep the real Jedis broadcast aggregator. An empty topology returns null without
+        // issuing any commands, even though no exception was thrown by the driver.
+        try (MockedConstruction<ClusterConnectionProvider> providers = Mockito.mockConstruction(ClusterConnectionProvider.class)) {
+            final JRedisCluster<Object> local = new JRedisCluster<>("127.0.0.1:7000");
+            try {
+                final JedisException failure = assertThrows(JedisException.class, local::flushAll);
+                assertTrue(failure.getMessage().contains("FLUSHALL"));
+                verify(providers.constructed().getFirst()).getPrimaryNodesConnectionMap();
+            } finally {
+                local.disconnect();
+            }
+        }
     }
 
     @Test
@@ -188,6 +245,27 @@ class JRedisClusterTest {
 
         try {
             assertSame(broadcast, assertThrows(JedisBroadcastException.class, cache::flushAll));
+            assertTrue(Thread.currentThread().isInterrupted());
+        } finally {
+            Thread.interrupted();
+        }
+    }
+
+    @Test
+    void successfulFallbackPreservesAnExistingInterruptForObjectAndPrimitiveCommands() {
+        when(mockCluster.get(utf8("k"))).thenAnswer(invocation -> {
+            Thread.interrupted(); // Simulate a discarded interrupted attempt followed by a successful retry.
+            return null;
+        });
+        when(mockCluster.incr(utf8("k"))).thenAnswer(invocation -> {
+            Thread.interrupted();
+            return 2L;
+        });
+        try {
+            Thread.currentThread().interrupt();
+            assertNull(cache.get("k"));
+            assertTrue(Thread.currentThread().isInterrupted());
+            assertEquals(2L, cache.incr("k"));
             assertTrue(Thread.currentThread().isInterrupted());
         } finally {
             Thread.interrupted();
@@ -248,7 +326,7 @@ class JRedisClusterTest {
                 // The circuit is still closed, so an uninterrupted read reaches the cluster again; its genuine
                 // pool timeout is then recorded, which an open circuit (no backend call) would not do.
                 assertNull(distributed.getOrNull("key"));
-                assertTrue(DistributedCacheBreakerAccess.booleanField(DistributedCacheBreakerAccess.breakerState(distributed), "hasFailure"));
+                assertEquals(1, DistributedCacheBreakerAccess.failedCounter(distributed));
             } finally {
                 distributed.close();
             }
@@ -312,6 +390,142 @@ class JRedisClusterTest {
         cache.disconnect(); // safe to call again
 
         verify(mockCluster, times(1)).close();
+    }
+
+    @Test
+    void deferredShutdownDoesNotSuppressTheSameDriverErrorOntoItself() {
+        final Error failure = new AssertionError("shared failure");
+        when(mockCluster.incr(utf8("a"))).thenAnswer(_ -> {
+            cache.disconnect();
+            throw failure;
+        });
+        doAnswer(_ -> {
+            throw failure;
+        }).when(mockCluster).close();
+
+        assertSame(failure, assertThrows(Error.class, () -> cache.incr("a")));
+        assertEquals(0, failure.getSuppressed().length);
+        verify(mockCluster).close();
+    }
+
+    @Test
+    void deferredShutdownErrorIsVisibleToTheLastSuccessfulCommand() {
+        final Error failure = new AssertionError("close failed");
+        when(mockCluster.incr(utf8("a"))).thenAnswer(_ -> {
+            cache.disconnect();
+            return 42L;
+        });
+        doAnswer(_ -> {
+            throw failure;
+        }).when(mockCluster).close();
+
+        assertSame(failure, assertThrows(Error.class, () -> cache.incr("a")));
+        verify(mockCluster).close();
+    }
+
+    @Test
+    void disconnectDuringEncodingCannotDispatchToAClosedCluster() {
+        final JRedisCluster<Object> writer = new JRedisCluster<>("localhost:7000", mockCluster) {
+            @Override
+            protected byte[] encode(final Object value) {
+                disconnect();
+                return super.encode(value);
+            }
+        };
+
+        assertThrows(IllegalStateException.class, () -> writer.put("a", "v", 0));
+        verify(mockCluster).close();
+        Mockito.verifyNoMoreInteractions(mockCluster);
+    }
+
+    @Test
+    void disconnectDuringRoutingCannotDispatchACounter() {
+        final JRedisCluster<Object> counter = new JRedisCluster<>("localhost:7000", mockCluster) {
+            @Override
+            protected RedisClusterClient clientFor(final byte[] keyBytes) {
+                disconnect();
+                return super.clientFor(keyBytes);
+            }
+        };
+
+        assertThrows(IllegalStateException.class, () -> counter.incr("a", 2));
+        verify(mockCluster).close();
+        Mockito.verifyNoMoreInteractions(mockCluster);
+    }
+
+    @Test
+    void disconnectDuringBulkReadPreventsTheNextGet() {
+        when(mockCluster.get(utf8("a"))).thenAnswer(_ -> {
+            cache.disconnect();
+            verify(mockCluster, never()).close();
+            return null;
+        });
+
+        assertThrows(IllegalStateException.class, () -> cache.getBulk("a", "b"));
+        verify(mockCluster).close();
+        verify(mockCluster, never()).get(utf8("b"));
+    }
+
+    @Test
+    void disconnectDefersClosureUntilBothInFlightCommandsFinish() throws Exception {
+        final CountDownLatch started = new CountDownLatch(2);
+        final CountDownLatch finishGet = new CountDownLatch(1);
+        final CountDownLatch finishCounter = new CountDownLatch(1);
+        when(mockCluster.get(utf8("a"))).thenAnswer(_ -> {
+            started.countDown();
+            assertTrue(finishGet.await(10, TimeUnit.SECONDS));
+            return null;
+        });
+        when(mockCluster.decr(utf8("b"))).thenAnswer(_ -> {
+            started.countDown();
+            assertTrue(finishCounter.await(10, TimeUnit.SECONDS));
+            return -1L;
+        });
+
+        try (var executor = Executors.newVirtualThreadPerTaskExecutor()) {
+            final var first = executor.submit(() -> cache.get("a"));
+            final var last = executor.submit(() -> cache.decr("b"));
+            try {
+                assertTrue(started.await(5, TimeUnit.SECONDS));
+                executor.submit(cache::disconnect).get(5, TimeUnit.SECONDS);
+                assertThrows(IllegalStateException.class, cache::flushAll);
+                verify(mockCluster, never()).close();
+                finishGet.countDown();
+                assertNull(first.get(5, TimeUnit.SECONDS));
+                verify(mockCluster, never()).close();
+                finishCounter.countDown();
+                assertEquals(-1L, last.get(5, TimeUnit.SECONDS));
+                cache.disconnect();
+                verify(mockCluster).close();
+            } finally {
+                finishGet.countDown();
+                finishCounter.countDown();
+            }
+        }
+    }
+
+    @Test
+    void failedCommandCompletesDeferredShutdownAndKeepsItsInterruptAndPrimaryFailure() {
+        final JedisException failure = new JedisException("command failed", new InterruptedException());
+        final Error cleanup = new AssertionError("cleanup failed");
+        when(mockCluster.flushAll()).thenAnswer(_ -> {
+            cache.disconnect();
+            verify(mockCluster, never()).close();
+            throw failure;
+        });
+        doAnswer(_ -> {
+            Thread.interrupted();
+            throw cleanup;
+        }).when(mockCluster).close();
+        try {
+            assertSame(failure, assertThrows(JedisException.class, cache::flushAll));
+            assertTrue(Thread.currentThread().isInterrupted());
+            assertEquals(List.of(cleanup), List.of(failure.getSuppressed()));
+        } finally {
+            Thread.interrupted();
+        }
+        cache.disconnect();
+        verify(mockCluster).close();
     }
 
     @Test

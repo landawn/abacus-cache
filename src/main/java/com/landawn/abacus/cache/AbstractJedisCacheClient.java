@@ -15,23 +15,18 @@
 package com.landawn.abacus.cache;
 
 import java.net.InetSocketAddress;
-import java.util.ArrayDeque;
+import java.time.Duration;
 import java.util.Arrays;
 import java.util.Collection;
-import java.util.Collections;
-import java.util.Deque;
 import java.util.HashMap;
-import java.util.IdentityHashMap;
 import java.util.Iterator;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
-import java.util.Set;
 import java.util.function.Function;
 import java.util.function.LongSupplier;
 import java.util.function.Supplier;
 
-import com.esotericsoftware.kryo.KryoException;
 import com.landawn.abacus.annotation.MayReturnNull;
 import com.landawn.abacus.parser.KryoParser;
 import com.landawn.abacus.parser.ParserFactory;
@@ -64,9 +59,12 @@ import redis.clients.jedis.params.SetParams;
  *       to the owning node using the cluster slot map.</li>
  * </ul>
  *
- * <p><b>Serialization:</b> values are encoded with a shared {@link KryoParser}. {@code null} values
- * are stored as an empty byte array and decode back to {@code null}. Keys are encoded as UTF-8;
- * unpaired UTF-16 surrogates are rejected to prevent distinct strings from encoding to the same key.
+ * <p><b>Serialization:</b> The default Kryo parser preserves nanosecond timestamps and handles
+ * {@link java.util.UUID} without reflective access to its fields. Global UUID registrations and
+ * custom timestamp serializers configured before the first use of the default cache codec
+ * take precedence. Use a fresh key namespace when
+ * upgrading readers and writers of these types together. A null value is stored as an empty byte
+ * array. Unpaired UTF-16 surrogates in keys are rejected before UTF-8 conversion.
  * The parser does not track object references, so shared references are duplicated in the payload
  * and a value whose object graph contains a cycle cannot be stored: {@code put} fails with a
  * {@code KryoException} (a cycle through object fields) or a bare {@link StackOverflowError} (a cycle
@@ -77,32 +75,29 @@ import redis.clients.jedis.params.SetParams;
  *   <li>Increment/decrement operations auto-initialize non-existent keys to 0</li>
  *   <li>Decrement operations can result in negative values (unlike Memcached)</li>
  *   <li>All string keys are encoded using UTF-8</li>
- *   <li>Counter keys and object keys are disjoint worlds: {@code incr}/{@code decr} store raw
- *       ASCII digits that {@code get} cannot deserialize (Kryo decode fails), and {@code incr}/
- *       {@code decr} on a {@code put}-stored value always fails because its Kryo bytes are not a
- *       Redis integer — even when the logical value is a number. Read counters back with
- *       {@code incr(key, 0)} or {@code decr(key, 0)}, never with {@code get}. Caveat: reading an
- *       absent or expired counter this way re-creates it as a persistent key with value 0
- *       (Redis {@code INCRBY} auto-initializes missing keys and sets no TTL)</li>
+ *   <li>Keep counter keys separate from object keys. Redis stores counters as signed decimal
+ *       strings. Mixing these with Kryo usually fails, but some registrations can make a valid
+ *       object payload look exactly like a counter. A counter operation can then silently
+ *       overwrite the object. Read counters with {@code incr(key, 0)} or {@code decr(key, 0)}.
+ *       Both create a missing or expired counter with value zero and no expiration.</li>
  * </ul>
  *
  * <p><b>Thread Safety:</b> Thread-safe. Each command is dispatched through a {@link UnifiedJedis}
  * client that maintains its own internal connection pool and transparently borrows and returns a
  * connection per command, so instances may be freely shared across threads. {@link #disconnect()}
  * publishes the shutdown state before closing those pools, so operations started after shutdown
- * begins fail with {@link IllegalStateException}. An operation that already passed its lifecycle
- * check may still race with shutdown and surface the underlying Jedis close/connection exception;
- * callers should quiesce users before disconnecting when that distinction matters.
+ * begins fail with {@link IllegalStateException}. Commands already running can finish. If shutdown
+ * starts during a bulk read, a subsequent batch or key can fail its own admission check.
  *
  * <p><b>Interruption:</b> Jedis waits interruptibly for a pooled connection (when the pool is
  * exhausted) and for a cluster retry backoff, but it wraps the resulting
  * {@link InterruptedException} in a {@link JedisException} without restoring the thread's interrupt
  * status. Every command of this client restores that status before the exception propagates, so
  * the interrupt is not lost and callers such as {@link DistributedCache} can tell the failure from
- * a backend failure. One gap is internal to Jedis: when a cluster node's interrupted pool wait is
- * followed by a successful attempt on another node (the random-node fallback or a slot-cache
- * refresh), Jedis discards that failure, and the command completes with the interrupt lost. A
- * socket read on a platform thread is not interruptible; on a virtual thread, an interrupt closes
+ * a backend failure. The client also preserves an interrupt already set when a command or
+ * connection probe starts, even if Jedis retries successfully and discards the first failure.
+ * An interrupt arriving during such a retry can still be lost if Jedis clears it and hides
+ * the failure. A socket read on a platform thread is not interruptible. On a virtual thread, an interrupt closes
  * the connection and the command fails with the interrupt status still set. {@link #disconnect()}
  * likewise keeps an interrupt status that was set when it was called (see that method).
  *
@@ -112,18 +107,6 @@ import redis.clients.jedis.params.SetParams;
  * @see AbstractDistributedCacheClient
  */
 abstract class AbstractJedisCacheClient<T> extends AbstractDistributedCacheClient<T> {
-
-    /**
-     * Holds the Kryo parser shared by all Jedis cache clients, created on first access. It must not
-     * be a static field of this class: a throwing static initializer surfaces as an
-     * {@link ExceptionInInitializerError} on the first construction and as a bare
-     * {@link NoClassDefFoundError} ("Could not initialize class ...") on every later one. Every
-     * instance passes {@link #requireKryoAvailable()} before it can reach this holder.
-     */
-    private static final class KryoParserHolder {
-        /** The shared parser, created on first access of this holder class. */
-        static final KryoParser KRYO_PARSER = ParserFactory.createKryoParser();
-    }
 
     /**
      * Rejects construction when Kryo is absent. The Kryo wire format is this client family's
@@ -144,7 +127,7 @@ abstract class AbstractJedisCacheClient<T> extends AbstractDistributedCacheClien
         }
     }
 
-    private volatile boolean isShutdown = false;
+    private final ActiveCommands commands = new ActiveCommands();
 
     /**
      * Constructs an AbstractJedisCacheClient with the specified server URL.
@@ -163,10 +146,18 @@ abstract class AbstractJedisCacheClient<T> extends AbstractDistributedCacheClien
     /**
      * Creates the default connection-pool configuration shared by {@link JRedis} and {@link JRedisCluster}.
      *
-     * @return a fresh {@link ConnectionPoolConfig} with JMX MBean registration disabled
+     * @return a fresh {@link ConnectionPoolConfig} with JMX disabled and a {@link #DEFAULT_TIMEOUT}
+     *         millisecond wait when all connections are in use
      */
     protected static ConnectionPoolConfig buildPoolConfig() {
+        return buildPoolConfig(DEFAULT_TIMEOUT);
+    }
+
+    static ConnectionPoolConfig buildPoolConfig(final long timeout) {
         final ConnectionPoolConfig poolConfig = new ConnectionPoolConfig();
+        // Socket timeouts only apply after borrowing a connection. Without a separate limit
+        // here an exhausted pool can block even a cache read indefinitely.
+        poolConfig.setMaxWait(Duration.ofMillis(timeout));
         // Disable commons-pool2 JMX registration so pools that are not explicitly closed or are
         // stranded by a partway cluster topology-discovery failure are not pinned until JVM exit;
         // commons-pool2's EvictionTimer holds only a WeakReference to each pool's evictor.
@@ -184,13 +175,7 @@ abstract class AbstractJedisCacheClient<T> extends AbstractDistributedCacheClien
      *         {@link Integer#MAX_VALUE} (the underlying Jedis API accepts an {@code int} timeout)
      */
     protected static JedisClientConfig buildClientConfig(final long timeout) throws IllegalArgumentException {
-        N.checkArgPositive(timeout, cs.timeout);
-
-        if (timeout > Integer.MAX_VALUE) {
-            throw new IllegalArgumentException("timeout exceeds maximum value: " + timeout + " (max: " + Integer.MAX_VALUE + ")");
-        }
-
-        final int timeoutMillis = (int) timeout;
+        final int timeoutMillis = CacheFactory.checkRedisTimeout(timeout);
 
         return DefaultJedisClientConfig.builder().connectionTimeoutMillis(timeoutMillis).socketTimeoutMillis(timeoutMillis).build();
     }
@@ -245,10 +230,10 @@ abstract class AbstractJedisCacheClient<T> extends AbstractDistributedCacheClien
      * <p><b>Redis-specific behavior:</b> This operation uses the Redis GET command. If the key
      * does not exist or has expired, {@code null} is returned. The operation is O(1) time complexity.
      *
-     * <p><b>&#9888;&#65039; Counter keys cannot be read with this method:</b> keys created by {@code incr}/{@code decr}
-     * hold raw ASCII digits, not Kryo-serialized bytes, so deserialization fails. Read counters back
-     * with {@code incr(key, 0)} (or {@code decr(key, 0)}) instead — but note that reading an absent
-     * or expired counter this way re-creates it as a persistent key with value 0.
+     * <p>Use this method only for object keys. Decoding a native counter may throw a Kryo exception
+     * or yield an unrelated object, depending on the registered serializers. Read counters with
+     * {@code incr(key, 0)} or {@code decr(key, 0)}. Both create a missing or expired counter with
+     * value zero and no expiration.
      *
      * <p><b>Usage Examples:</b>
      * <pre>{@code
@@ -260,9 +245,8 @@ abstract class AbstractJedisCacheClient<T> extends AbstractDistributedCacheClien
      * // Negative: a null key is rejected
      * User bad = cache.get(null);                                   // throws IllegalArgumentException
      *
-     * // Negative: a counter key created by incr()/decr() cannot be deserialized by get()
-     * cache.incr("page:views");
-     * cache.get("page:views");                                      // throws KryoException (decode failure)
+     * // Use the native counter commands for counter keys
+     * long pageViews = cache.incr("page:views", 0);
      * }</pre>
      *
      * @param key the cache key whose associated value is to be retrieved. Must not be {@code null}.
@@ -279,21 +263,38 @@ abstract class AbstractJedisCacheClient<T> extends AbstractDistributedCacheClien
     public T get(final String key) throws IllegalStateException, IllegalArgumentException, RuntimeException {
         assertNotShutdown();
 
-        final byte[] keyBytes = getKeyBytes(key);
+        final byte[] keyBytes = snapshotKey(key);
 
-        return decode(runCommand(() -> clientFor(keyBytes).get(keyBytes)));
+        return read(keyBytes);
+    }
+
+    private T read(final byte[] keyBytes) {
+        final UnifiedJedis client = route(keyBytes);
+        return decode(dispatch(() -> client.get(keyBytes)));
+    }
+
+    final UnifiedJedis route(final byte[] keyBytes) {
+        if (usesBuiltInEncoding()) {
+            return clientFor(keyBytes);
+        }
+        // A previous batch can disconnect during decoding, or the router can disconnect
+        // itself. Stop before invoking another hook (including put's value encoder).
+        // dispatch still checks atomically when admitting the actual Jedis command.
+        assertNotShutdown();
+        final UnifiedJedis client = runCommand(() -> clientFor(keyBytes));
+        assertNotShutdown();
+        return client;
     }
 
     /**
      * Retrieves multiple values from the cache, returning a map of only the keys that were found.
      * Keys that are absent, expired, or decode to {@code null} are omitted from the result.
      *
-     * <p><b>Behavior:</b> Each <em>distinct</em> key is looked up once on its owning client (standalone
-     * shards batch every lookup per shard via {@code MGET}, so a key holding a non-string value reads
-     * as a miss; cluster clients issue one {@code GET} per distinct key, which fails with
-     * {@code WRONGTYPE} for such a key) and the found values are assembled into the returned map. Duplicate input keys
-     * therefore produce one map entry and one backend lookup, rather than observing the same key
-     * repeatedly at different instants. The keys are validated up-front, before any network call is made.
+     * <p>All keys are validated before the first request. Each distinct key is requested once.
+     * Standalone clients batch up to 1,000 keys per shard using {@code MGET}, which reports a
+     * non-string value as a miss. Cluster clients issue one {@code GET} per distinct key, which
+     * fails with {@code WRONGTYPE} for a non-string value. Separate requests can observe different
+     * points in time.
      *
      * <p><b>Usage Examples:</b>
      * <pre>{@code
@@ -313,7 +314,8 @@ abstract class AbstractJedisCacheClient<T> extends AbstractDistributedCacheClien
      * @throws IllegalArgumentException if {@code keys} is {@code null}, contains a {@code null} element,
      *         or contains a key with an unpaired UTF-16 surrogate
      * @throws RuntimeException if acquiring a Redis connection or executing the read command fails, Redis rejects the
-     *         command, or the returned bytes cannot be decoded by the configured Kryo serializers
+     *         command, a standalone shard returns the wrong number of results for a batch, or the
+     *         returned bytes cannot be decoded by the configured Kryo serializers
      * @see #get(String)
      * @see DistributedCacheClient#getBulk(Collection)
      */
@@ -332,7 +334,8 @@ abstract class AbstractJedisCacheClient<T> extends AbstractDistributedCacheClien
 
     /**
      * Retrieves multiple values from the cache, returning a map of only the keys that were found.
-     * Collection-based counterpart of {@link DistributedCacheClient#getBulk(String...)}.
+     * The validation, batching and null-value rules of {@link #getBulk(String...)} apply.
+     * This method traverses the input once and never calls {@link Collection#size()}.
      *
      * <p><b>Usage Examples:</b>
      * <pre>{@code
@@ -352,7 +355,8 @@ abstract class AbstractJedisCacheClient<T> extends AbstractDistributedCacheClien
      * @throws IllegalArgumentException if {@code keys} is {@code null}, contains a {@code null} element,
      *         or contains a key with an unpaired UTF-16 surrogate
      * @throws RuntimeException if acquiring a Redis connection or executing the read command fails, Redis rejects the
-     *         command, or the returned bytes cannot be decoded by the configured Kryo serializers
+     *         command, a standalone shard returns the wrong number of results for a batch, or the
+     *         returned bytes cannot be decoded by the configured Kryo serializers
      * @see #get(String)
      * @see DistributedCacheClient#getBulk(String...)
      */
@@ -381,16 +385,10 @@ abstract class AbstractJedisCacheClient<T> extends AbstractDistributedCacheClien
             return Map.of();
         }
 
-        // Deduplicate and encode via getKeyBytes(key) once per distinct key so subclass
-        // getKeyBytes overrides validate up-front (before any network call) and the default
-        // path avoids scanning each key twice. LinkedHashMap preserves first-occurrence order.
-        // Cap initial table size so huge duplicate-heavy collections do not over-allocate.
-        final Map<String, byte[]> keyBytesSnapshot = LinkedHashMap.newLinkedHashMap(Math.min(keys.size(), 64));
-        // Unsubclassed JRedis/JRedisCluster already produce a fresh UTF-8 byte[] from String.getBytes;
-        // custom subclasses keep a defensive clone because an overridden getKeyBytes may reuse a buffer.
-        final Class<?> runtimeClass = getClass();
-        final Function<String, byte[]> encoder = (runtimeClass == JRedis.class || runtimeClass == JRedisCluster.class) ? AbstractJedisCacheClient::utf8KeyBytes
-                : key -> getKeyBytes(key).clone();
+        // Some collections compute size() by traversing the input. Grow only with distinct keys.
+        // Overrides of getKeyBytes may validate or reuse a buffer, so capture their bytes here.
+        final Map<String, byte[]> keyBytesSnapshot = new LinkedHashMap<>();
+        final Function<String, byte[]> encoder = usesBuiltInEncoding() ? AbstractJedisCacheClient::validateBulkKey : this::snapshotKey;
         int index = 0;
 
         while (it.hasNext()) {
@@ -407,18 +405,46 @@ abstract class AbstractJedisCacheClient<T> extends AbstractDistributedCacheClien
         return keyBytesSnapshot;
     }
 
-    private static byte[] utf8KeyBytes(final String key) {
+    // The built-in encoder has no side effects. Keep only validated strings until the key is
+    // routed to a GET or an MGET batch, bounding the live UTF-8 buffers for large requests.
+    private static final byte[] DEFERRED_KEY = new byte[0];
+
+    final boolean usesBuiltInEncoding() {
+        return getClass() == JRedis.class || getClass() == JRedisCluster.class;
+    }
+
+    private static byte[] validateBulkKey(final String key) {
         checkUtf8Key(key);
-        return key.getBytes(Charsets.UTF_8);
+        return DEFERRED_KEY;
+    }
+
+    static byte[] bulkKeyBytes(final Map.Entry<String, byte[]> entry) {
+        // Identity distinguishes the private marker from a valid empty Redis key.
+        return entry.getValue() == DEFERRED_KEY ? entry.getKey().getBytes(Charsets.UTF_8) : entry.getValue();
+    }
+
+    private byte[] snapshotKey(final String key) {
+        if (usesBuiltInEncoding()) {
+            return getKeyBytes(key);
+        }
+
+        // A bulk request can run caller code both when iterating the keys and when
+        // encoding them. Either callback can disconnect before the next key is read.
+        assertNotShutdown();
+        final byte[] bytes = getKeyBytes(key);
+        assertNotShutdown();
+        // Even single-key commands can re-enter the client during serialization or routing
+        // and overwrite a subclass's scratch buffer.
+        return bytes.clone();
     }
 
     /**
-     * Fetches each distinct key from an already validated and encoded snapshot, one {@code GET} per
+     * Fetches each distinct key from an already validated snapshot, one {@code GET} per
      * key (the Redis Cluster client keeps this: its keys rarely share a hash slot, and Jedis splits a
      * multi-slot {@code MGET} into one command per run of consecutive same-slot keys anyway).
      * Package-private: only {@link JRedis} overrides it.
      *
-     * @param keyBytesByKey the private, validated snapshot mapping distinct keys to encoded key bytes
+     * @param keyBytesByKey the private, validated snapshot mapping keys to encoded bytes or the deferred marker
      * @return the found non-null values, indexed by key
      * @throws RuntimeException if acquiring a Redis connection or executing GET fails, Redis rejects
      *         the command, or a returned payload cannot be decoded by the configured Kryo serializers
@@ -428,11 +454,11 @@ abstract class AbstractJedisCacheClient<T> extends AbstractDistributedCacheClien
             return new HashMap<>();
         }
 
-        final Map<String, T> result = HashMap.newHashMap(keyBytesByKey.size());
+        final Map<String, T> result = HashMap.newHashMap(Math.min(keyBytesByKey.size(), 1024));
 
         for (final Map.Entry<String, byte[]> entry : keyBytesByKey.entrySet()) {
-            final byte[] keyBytes = entry.getValue();
-            final T value = decode(runCommand(() -> clientFor(keyBytes).get(keyBytes)));
+            final byte[] keyBytes = bulkKeyBytes(entry);
+            final T value = read(keyBytes);
 
             if (value != null) {
                 result.put(entry.getKey(), value);
@@ -492,19 +518,19 @@ abstract class AbstractJedisCacheClient<T> extends AbstractDistributedCacheClien
             throws IllegalStateException, IllegalArgumentException, RuntimeException, StackOverflowError {
         assertNotShutdown();
 
-        final byte[] keyBytes = getKeyBytes(key);
+        final byte[] keyBytes = snapshotKey(key);
+        // A routing override can re-enter put(). Finish routing before borrowing a subclass
+        // encoder's scratch buffer so a nested write cannot replace the outer value.
+        final UnifiedJedis client = route(keyBytes);
         final byte[] valueBytes = encode(value);
 
-        // As in every operation, clientFor runs inside runCommand, so a routing override that fails
-        // with a Jedis exception carrying a consumed interrupt gets the caller's interrupt restored.
         if (liveTime <= 0) {
-            // liveTime <= 0 means no expiration, use a plain SET.
-            return "OK".equals(runCommand(() -> clientFor(keyBytes).set(keyBytes, valueBytes)));
+            return "OK".equals(dispatch(() -> client.set(keyBytes, valueBytes)));
         }
 
         // SET ... PX atomically sets the value and a millisecond-precision expiration, honoring the
         // requested liveTime exactly (SET ... EX would round a sub-second TTL up to a whole second).
-        return "OK".equals(runCommand(() -> clientFor(keyBytes).set(keyBytes, valueBytes, SetParams.setParams().px(liveTime))));
+        return "OK".equals(dispatch(() -> client.set(keyBytes, valueBytes, SetParams.setParams().px(liveTime))));
     }
 
     /**
@@ -541,9 +567,10 @@ abstract class AbstractJedisCacheClient<T> extends AbstractDistributedCacheClien
     public boolean remove(final String key) throws IllegalStateException, IllegalArgumentException, JedisException {
         assertNotShutdown();
 
-        final byte[] keyBytes = getKeyBytes(key);
+        final byte[] keyBytes = snapshotKey(key);
 
-        return runLongCommand(() -> clientFor(keyBytes).del(keyBytes)) > 0L;
+        final UnifiedJedis client = route(keyBytes);
+        return dispatchLong(() -> client.del(keyBytes)) > 0L;
     }
 
     /**
@@ -554,9 +581,9 @@ abstract class AbstractJedisCacheClient<T> extends AbstractDistributedCacheClien
      * This differs from Memcached which returns -1 for non-existent keys. The operation is O(1) time complexity.
      * If the key is not an integer or the result exceeds Redis's signed 64-bit range, an error occurs.
      *
-     * <p><b>Thread Safety:</b> The Redis INCR command is atomic on the server side, so concurrent
-     * increments — whether from separate client instances or multiple threads sharing this pooled
-     * client — are serialized correctly by Redis and no increments are lost.
+     * <p>Redis serializes concurrent increments on the server. A lost response leaves the
+     * outcome uncertain, and a retry can apply the increment again. The cluster client may
+     * retry internally after a connection failure.
      *
      * <p><b>Usage Examples:</b>
      * <pre>{@code
@@ -584,9 +611,10 @@ abstract class AbstractJedisCacheClient<T> extends AbstractDistributedCacheClien
     public long incr(final String key) throws IllegalStateException, IllegalArgumentException, JedisException {
         assertNotShutdown();
 
-        final byte[] keyBytes = getKeyBytes(key);
+        final byte[] keyBytes = snapshotKey(key);
 
-        return runLongCommand(() -> clientFor(keyBytes).incr(keyBytes));
+        final UnifiedJedis client = route(keyBytes);
+        return dispatchLong(() -> client.incr(keyBytes));
     }
 
     /**
@@ -626,10 +654,11 @@ abstract class AbstractJedisCacheClient<T> extends AbstractDistributedCacheClien
     public long incr(final String key, final long delta) throws IllegalStateException, IllegalArgumentException, JedisException {
         assertNotShutdown();
 
-        final byte[] keyBytes = getKeyBytes(key);
+        final byte[] keyBytes = snapshotKey(key);
         N.checkArgNotNegative(delta, cs.delta);
 
-        return runLongCommand(() -> clientFor(keyBytes).incrBy(keyBytes, delta));
+        final UnifiedJedis client = route(keyBytes);
+        return dispatchLong(() -> client.incrBy(keyBytes, delta));
     }
 
     /**
@@ -665,9 +694,10 @@ abstract class AbstractJedisCacheClient<T> extends AbstractDistributedCacheClien
     public long decr(final String key) throws IllegalStateException, IllegalArgumentException, JedisException {
         assertNotShutdown();
 
-        final byte[] keyBytes = getKeyBytes(key);
+        final byte[] keyBytes = snapshotKey(key);
 
-        return runLongCommand(() -> clientFor(keyBytes).decr(keyBytes));
+        final UnifiedJedis client = route(keyBytes);
+        return dispatchLong(() -> client.decr(keyBytes));
     }
 
     /**
@@ -709,10 +739,11 @@ abstract class AbstractJedisCacheClient<T> extends AbstractDistributedCacheClien
     public long decr(final String key, final long delta) throws IllegalStateException, IllegalArgumentException, JedisException {
         assertNotShutdown();
 
-        final byte[] keyBytes = getKeyBytes(key);
+        final byte[] keyBytes = snapshotKey(key);
         N.checkArgNotNegative(delta, cs.delta);
 
-        return runLongCommand(() -> clientFor(keyBytes).decrBy(keyBytes, delta));
+        final UnifiedJedis client = route(keyBytes);
+        return dispatchLong(() -> client.decrBy(keyBytes, delta));
     }
 
     /**
@@ -728,17 +759,25 @@ abstract class AbstractJedisCacheClient<T> extends AbstractDistributedCacheClien
     @Override
     public abstract void flushAll() throws IllegalStateException, RuntimeException;
 
+    static void checkFlushReply(final String reply) {
+        // Jedis can return null without sending FLUSHALL when its cluster view has no primaries.
+        if (!"OK".equals(reply)) {
+            throw new JedisException("Redis did not acknowledge FLUSHALL (expected OK, received " + reply + ")");
+        }
+    }
+
     /**
      * Disconnects from all Redis instances and releases resources.
-     * After calling this method, the client cannot be used anymore and any subsequent
-     * operations will fail or throw exceptions.
+     * Subsequent data operations throw {@link IllegalStateException}. The configured
+     * {@link #serverUrl()} remains available for diagnostics.
      *
-     * <p>This template method is idempotent: the first call marks the instance shut down and then
-     * closes the underlying client(s) (via {@code closeClients()}); subsequent calls are no-ops.
-     * Publishing shutdown first prevents new operations from starting while pool closure is in
-     * progress. It does not remove any data from Redis; it only closes client-side connections.
-     * Redis clients are intended to be long-lived and shared; this terminal operation is appropriate
-     * for optional component or application shutdown, not routine per-request cleanup.
+     * <p>The first call prevents new commands immediately. If no command is running, this call
+     * closes the pools. Otherwise, the last command to finish closes them. A concurrent or
+     * reentrant disconnect never waits for a command or another disconnect. Finish outstanding
+     * operations before disconnecting if pool closure must be complete on return. If a custom
+     * key encoder or router disconnects the client, the operation stops before invoking the next
+     * encoder or router. Replies to commands already sent can still be decoded.
+     * Disconnecting leaves data on Redis intact.
      *
      * <p><b>Interruption:</b> closing the JVM's last commons-pool2 pool waits (up to 10 seconds by
      * default) for the shared idle-eviction thread to stop, and commons-pool2 swallows the
@@ -749,21 +788,89 @@ abstract class AbstractJedisCacheClient<T> extends AbstractDistributedCacheClien
      * <p><b>Thread Safety:</b> This method is thread-safe, but once called, no other operations should be
      * attempted on this client instance from any thread.
      *
-     * @throws Error if closing an underlying client raises an error; standalone shards are all
-     *         attempted before the first error is rethrown
+     * @throws Error if this call closes the clients and cleanup raises an error. When cleanup
+     *         is deferred, the last command instead observes the failure.
      * @see #flushAll()
      */
     @Override
-    public final synchronized void disconnect() throws Error {
-        // Guard with isShutdown so repeated calls are safe.
-        if (isShutdown) {
-            return;
+    public final void disconnect() throws Error {
+        synchronized (commands) {
+            if (commands.shutdown) {
+                return;
+            }
+            commands.shutdown = true;
+            if (commands.running != 0) {
+                return;
+            }
+        }
+        closePools();
+    }
+
+    /**
+     * Jedis Cluster can rediscover its seed nodes and recreate closed pools during a redirect.
+     * Admit each command and publish shutdown under the same short lock. Never hold that lock
+     * during I/O or wait for a callback that may itself call disconnect().
+     *
+     * <p>Each successful enter is paired with one leave, without allocating a per-call handle.
+     */
+    private final class ActiveCommands {
+        private volatile boolean shutdown;
+        private int running;
+
+        synchronized void enter() {
+            assertNotShutdown();
+            running++;
         }
 
-        // Publish shutdown before closing potentially slow pools. Operations already in flight are
-        // not forcibly cancelled, but no operation beginning after this write may enter a client.
-        isShutdown = true;
+        void leave(final Throwable commandFailure) {
+            synchronized (this) {
+                if (--running != 0 || !shutdown) {
+                    return;
+                }
+            }
 
+            try {
+                closePools();
+            } catch (final Throwable cleanupFailure) {
+                if (commandFailure == null) {
+                    throw cleanupFailure;
+                }
+                // A driver can reuse the same Error for the command and cleanup. Java's
+                // automatic suppression would mask it with a self-suppression exception.
+                if (cleanupFailure != commandFailure) {
+                    commandFailure.addSuppressed(cleanupFailure);
+                }
+            }
+        }
+    }
+
+    final <R> R dispatch(final Supplier<R> command) {
+        Throwable failure = null;
+        commands.enter();
+        try {
+            return runCommand(command);
+        } catch (final Throwable e) {
+            failure = e;
+            throw e;
+        } finally {
+            commands.leave(failure);
+        }
+    }
+
+    private long dispatchLong(final LongSupplier command) {
+        Throwable failure = null;
+        commands.enter();
+        try {
+            return runLongCommand(command);
+        } catch (final Throwable e) {
+            failure = e;
+            throw e;
+        } finally {
+            commands.leave(failure);
+        }
+    }
+
+    private void closePools() {
         // Closing the last pool cancels commons-pool2's shared evictor, and EvictionTimer.cancel
         // swallows the InterruptedException its termination wait throws, clearing the status of an
         // interrupted caller. Re-assert a status that was set on entry once the clients are closed.
@@ -772,20 +879,23 @@ abstract class AbstractJedisCacheClient<T> extends AbstractDistributedCacheClien
         try {
             closeClients();
         } finally {
-            if (interrupted) {
+            if (interrupted && !Thread.currentThread().isInterrupted()) {
                 Thread.currentThread().interrupt();
             }
         }
     }
 
     /**
-     * Closes the underlying Jedis client(s). Invoked at most once, by the idempotent
-     * {@link #disconnect()} template. Implementations should make a best-effort attempt to close every
-     * client even if one fails (logging per-client failures), rather than aborting on the first error.
+     * Closes the underlying clients once, after shutdown has started and the last command
+     * has finished. Implementations should attempt to close every client even if one fails.
      *
      * @throws Error if an underlying client raises an error while closing
      */
     protected abstract void closeClients() throws Error;
+
+    final boolean isDisconnected() {
+        return commands.shutdown;
+    }
 
     /**
      * Rejects an operation once {@link #disconnect()} has begun. Concrete topology-specific
@@ -794,16 +904,14 @@ abstract class AbstractJedisCacheClient<T> extends AbstractDistributedCacheClien
      * @throws IllegalStateException if this client has been disconnected or is being disconnected
      */
     protected final void assertNotShutdown() throws IllegalStateException {
-        if (isShutdown) {
+        if (isDisconnected()) {
             throw new IllegalStateException("This Redis cache client has been disconnected");
         }
     }
 
     /**
-     * Runs one Jedis command, restoring the calling thread's interrupt status if Jedis consumed it
-     * (via {@code restoreInterruptIfConsumed}). Concrete topology-specific operations route their
-     * commands through this hook as well, or, when they must continue past a failure (as
-     * {@code JRedis.flushAll()} does across shards), call {@code restoreInterruptIfConsumed} directly.
+     * Runs one Jedis command or client construction, preserving the caller's interrupt status.
+     * A failure reporting an interrupted wait also restores an interrupt received during the call.
      *
      * @param <R> the command's result type
      * @param command the command to run on the calling thread
@@ -811,11 +919,18 @@ abstract class AbstractJedisCacheClient<T> extends AbstractDistributedCacheClien
      * @throws RuntimeException whatever the command throws, unchanged
      */
     protected static <R> R runCommand(final Supplier<R> command) throws RuntimeException {
+        // A cluster fallback can consume a pre-existing interrupt on one node and succeed on
+        // another. In that case no exception reaches us, so inspecting failures alone is insufficient.
+        final boolean interrupted = Thread.currentThread().isInterrupted();
         try {
             return command.get();
         } catch (final RuntimeException e) {
             restoreInterruptIfConsumed(e);
             throw e;
+        } finally {
+            if (interrupted && !Thread.currentThread().isInterrupted()) {
+                Thread.currentThread().interrupt();
+            }
         }
     }
 
@@ -828,11 +943,16 @@ abstract class AbstractJedisCacheClient<T> extends AbstractDistributedCacheClien
      * @throws RuntimeException whatever the command throws, unchanged
      */
     protected static long runLongCommand(final LongSupplier command) throws RuntimeException {
+        final boolean interrupted = Thread.currentThread().isInterrupted();
         try {
             return command.getAsLong();
         } catch (final RuntimeException e) {
             restoreInterruptIfConsumed(e);
             throw e;
+        } finally {
+            if (interrupted && !Thread.currentThread().isInterrupted()) {
+                Thread.currentThread().interrupt();
+            }
         }
     }
 
@@ -851,45 +971,21 @@ abstract class AbstractJedisCacheClient<T> extends AbstractDistributedCacheClien
      * @param e a failure thrown by a Jedis command on the calling thread
      */
     static void restoreInterruptIfConsumed(final RuntimeException e) {
-        if (carriesInterrupt(e)) {
-            Thread.currentThread().interrupt();
+        if (Thread.currentThread().isInterrupted()) {
+            return;
         }
-    }
 
-    /**
-     * Searches the whole failure graph (causes, suppressed exceptions, and broadcast replies) for an
-     * {@link InterruptedException}. Iterative, with identity-based tracking, so a graph that refers
-     * back to itself is inspected once rather than recursed into until the stack overflows.
-     *
-     * @param failure the failure to inspect
-     * @return {@code true} if an {@link InterruptedException} is reachable from {@code failure}
-     */
-    private static boolean carriesInterrupt(final Throwable failure) {
-        final Set<Throwable> visited = Collections.newSetFromMap(new IdentityHashMap<>());
-        final Deque<Throwable> pending = new ArrayDeque<>();
-        pending.push(failure);
+        // Avoid traversal storage for a direct pool interrupt or an ordinary leaf error.
+        final Throwable cause = e.getCause();
+        if (cause instanceof InterruptedException) {
+            Thread.currentThread().interrupt();
+            return;
+        }
+        if (cause == null && !(e instanceof JedisBroadcastException) && e.getSuppressed().length == 0) {
+            return;
+        }
 
-        while (!pending.isEmpty()) {
-            final Throwable t = pending.pop();
-
-            if (!visited.add(t)) {
-                continue;
-            }
-
-            if (t instanceof InterruptedException) {
-                return true;
-            }
-
-            final Throwable cause = t.getCause();
-
-            if (cause != null) {
-                pending.push(cause);
-            }
-
-            for (final Throwable suppressed : t.getSuppressed()) {
-                pending.push(suppressed);
-            }
-
+        final boolean interrupted = containsFailure(e, t -> t instanceof InterruptedException, (t, pending) -> {
             if (t instanceof final JedisBroadcastException broadcast) {
                 for (final Object reply : broadcast.getReplies().values()) {
                     if (reply instanceof final Throwable replyFailure) {
@@ -897,9 +993,11 @@ abstract class AbstractJedisCacheClient<T> extends AbstractDistributedCacheClien
                     }
                 }
             }
-        }
+        });
 
-        return false;
+        if (interrupted) {
+            Thread.currentThread().interrupt();
+        }
     }
 
     /**
@@ -908,9 +1006,9 @@ abstract class AbstractJedisCacheClient<T> extends AbstractDistributedCacheClien
      * Unpaired UTF-16 surrogates are rejected rather than replaced with {@code '?'}, which would
      * cause distinct string keys to address the same Redis entry.
      *
-     * <p>An override may return a reused buffer: callers consume the result before the next call on
-     * the same thread, and bulk reads keep a private copy of each distinct key's bytes. Overrides
-     * also run once per distinct key before a bulk read sends anything, so they can validate keys.
+     * <p>An override may reuse a buffer on the same thread. Commands snapshot the bytes before
+     * executing any further hooks. Bulk reads invoke the override once per distinct key before
+     * sending anything, so overrides can also validate keys.
      *
      * @param key the cache key to convert. Must not be {@code null}.
      * @return the UTF-8 encoded byte array representation of the key, never {@code null}
@@ -938,7 +1036,7 @@ abstract class AbstractJedisCacheClient<T> extends AbstractDistributedCacheClien
      * @see #decode(byte[])
      */
     protected byte[] encode(final Object value) throws RuntimeException, StackOverflowError {
-        return value == null ? N.EMPTY_BYTE_ARRAY : KryoParserHolder.KRYO_PARSER.encode(value);
+        return value == null ? N.EMPTY_BYTE_ARRAY : CacheKryo.sharedParser().encode(value);
     }
 
     /**
@@ -947,30 +1045,11 @@ abstract class AbstractJedisCacheClient<T> extends AbstractDistributedCacheClien
      *
      * <p><b>Thread Safety:</b> Thread-safe; the {@link KryoParser} instance is shared and safe for concurrent use.
      *
-     * <p>A payload that is not Kryo data, such as the ASCII digits of a counter written by
-     * {@code incr}/{@code decr}, fails with a {@code KryoException}. Kryo data carries no format
-     * marker, so other foreign bytes (for example, text written by another Redis client) are not
-     * always detected: they usually fail the same way, occasionally with another runtime exception
-     * (such as a {@link ClassCastException}), and some short strings decode into an unrelated object
-     * (such as an empty {@code OptionalInt}). Arbitrary binary data can also carry a garbage length
-     * prefix that makes Kryo allocate a huge array, failing with an {@link OutOfMemoryError}, which
-     * is not converted: the stored bytes are trusted input to this client. Some foreign payloads make
-     * decoding fail with an {@link IncompatibleClassChangeError}: when the leading bytes resolve to
-     * an abstract registered class (the digits {@code '6'} and {@code '9'} map to
-     * {@code InputStream}/{@code OutputStream}), Kryo's generated constructor accessor raises an
-     * {@link InstantiationError}, and other bytes can build a type-confused object graph whose
-     * interface calls fail. That error is converted to a {@code KryoException}, with the error as its
-     * cause, so a foreign payload does not escape as an {@link Error}. An incompatibly changed
-     * application class (for example, one that no longer implements an interface a custom
-     * serializer calls) can raise the same two errors, and their type cannot tell the cases apart,
-     * so the exception message names both causes. The other subclasses ({@link NoSuchMethodError},
-     * {@link NoSuchFieldError}, {@link IllegalAccessError}, {@link AbstractMethodError}) only signal
-     * such a class incompatibility and are not converted. A {@link NoClassDefFoundError} (a payload
-     * naming a missing class, a class that cannot be initialized, or, on a case-insensitive file
-     * system, a class name in the wrong case) is converted to a {@code KryoException} as well. Note
-     * that {@link DistributedCache#getOrNull} counts a {@code KryoException} toward its circuit
-     * breaker like any other read failure, so a hot key that keeps failing this way (for example a
-     * missing dependency) can open the circuit for every key.
+     * <p>Read only data from a trusted, compatible writer. Kryo has no format tag. Foreign
+     * bytes can fail to decode, produce an unrelated value, or trigger very large allocations.
+     * Keep native Redis counters in a separate namespace. This method converts a missing class,
+     * an attempt to instantiate an abstract class or a bare {@link IncompatibleClassChangeError}
+     * into a Kryo exception. Other linkage errors, such as {@link NoSuchMethodError}, propagate.
      *
      * @param bytes the byte array to decode. May be {@code null} or empty.
      * @return the deserialized object, or {@code null} if the byte array is {@code null} or empty
@@ -980,45 +1059,6 @@ abstract class AbstractJedisCacheClient<T> extends AbstractDistributedCacheClien
      */
     @MayReturnNull
     protected T decode(final byte[] bytes) throws RuntimeException {
-        if (bytes == null || bytes.length == 0) {
-            return null;
-        }
-
-        try {
-            return KryoParserHolder.KRYO_PARSER.decode(bytes);
-        } catch (final NoClassDefFoundError e) {
-            // Foreign payloads whose bytes look like a class name differing only in letter case on a
-            // case-insensitive file system (or referencing a class whose dependency is absent) trigger
-            // NoClassDefFoundError inside Class.forName; convert to KryoException like other decode errors.
-            throw KryoDecodeFailure.of(e);
-        } catch (final IncompatibleClassChangeError e) {
-            // InstantiationError (counter digits) and the bare parent thrown by a type-confused graph
-            // decoded from foreign text are the foreign-payload signatures, though an incompatibly
-            // changed application class can raise them too; see the method documentation. The other
-            // subclasses are linkage failures of the application's classes only.
-            if (e.getClass() != IncompatibleClassChangeError.class && !(e instanceof InstantiationError)) {
-                throw e;
-            }
-
-            throw KryoDecodeFailure.of(e);
-        }
-    }
-
-    /**
-     * Builds the {@code KryoException} for a decode failure. Kept in a nested class so the only
-     * bytecode reference to the Kryo exception type is resolved lazily, at the moment of such a
-     * failure: a {@code throw new KryoException(...)} in {@link #decode(byte[])} itself would make
-     * the verifier load the Kryo class when linking this class, replacing the actionable
-     * {@link IllegalStateException} raised when Kryo is absent with a bare {@code NoClassDefFoundError}.
-     */
-    private static final class KryoDecodeFailure {
-        private KryoDecodeFailure() {
-        }
-
-        static RuntimeException of(final LinkageError e) {
-            return new KryoException("Cannot decode the cached bytes as a Kryo payload (" + e.getMessage()
-                    + "): either the entry was not written by this client's Kryo encoding (e.g. an incr/decr counter), or a class used while decoding"
-                    + " is unavailable or binary-incompatible with the code that uses it", e);
-        }
+        return bytes == null || bytes.length == 0 ? null : CacheKryo.decode(CacheKryo.sharedParser(), bytes, "this client's Kryo encoding");
     }
 }

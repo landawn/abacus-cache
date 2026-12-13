@@ -17,14 +17,9 @@ package com.landawn.abacus.cache;
 import java.util.concurrent.RejectedExecutionException;
 
 /**
- * A compatibility adapter that preserves the {@code ChronicleMap} class name.
- * <p>
- * This class is backed by {@link LocalCache} so existing code that references
- * {@code ChronicleMap} remains functional even when the optional Chronicle-Map
- * dependency is unavailable.
- * <p>
- * <b>&#9888;&#65039; Compatibility only:</b> This is not a true Chronicle-Map integration. The behavior matches
- * {@link LocalCache} semantics and exists solely to keep the public API usable.
+ * Legacy name for an on-heap {@link LocalCache}. To migrate a no-argument construction,
+ * use {@code new LocalCache<>(1024, 60_000L)}. Both other constructors accept the same
+ * arguments as their {@code LocalCache} counterparts.
  *
  * @param <K> the key type
  * @param <V> the value type
@@ -40,20 +35,19 @@ import java.util.concurrent.RejectedExecutionException;
 public class ChronicleMap<K, V> extends LocalCache<K, V> {
 
     /**
-     * Creates a ChronicleMap-compatible cache with default settings: capacity of 1024 entries,
+     * Creates a local cache with a capacity of 1024 entries,
      * an eviction scan delay of 60,000 ms (1 minute), and the default TTL/idle times defined by
      * {@link Cache#DEFAULT_LIVE_TIME} (3 hours) and {@link Cache#DEFAULT_MAX_IDLE_TIME} (30 minutes).
      *
-     * <p><b>Usage Examples:</b>
+     * <p>The equivalent construction after migration is
      * <pre>{@code
-     * ChronicleMap<String, String> map = new ChronicleMap<>();   // capacity 1024, 60s eviction delay
-     * map.stats().capacity();                                    // returns 1024 (default capacity)
-     * map.isClosed();                                            // returns false (freshly created)
-     * map.put("k", "v");                                         // returns true (stored with default 3h TTL / 30min idle)
-     * String value = map.getOrNull("k");                         // returns "v"
-     * map.getOrNull("absent");                                   // returns null (key not present)
-     * map.getOrNull((String) null);                              // throws IllegalArgumentException (key must not be null)
-     * map.close();                                               // stops this cache's background eviction task
+     * LocalCache<String, String> map = new LocalCache<>(1024, 60_000L);
+     * try {
+     *     map.put("k", "v");
+     *     String value = map.getOrNull("k");
+     * } finally {
+     *     map.close();
+     * }
      * }</pre>
      *
      * @throws RejectedExecutionException if the pool's maintenance scheduler rejects the eviction task
@@ -65,27 +59,13 @@ public class ChronicleMap<K, V> extends LocalCache<K, V> {
     }
 
     /**
-     * Creates a ChronicleMap-compatible cache with the specified capacity and eviction delay,
+     * Creates a local cache with the specified capacity and eviction delay,
      * using the default TTL/idle times defined by {@link Cache#DEFAULT_LIVE_TIME} (3 hours)
      * and {@link Cache#DEFAULT_MAX_IDLE_TIME} (30 minutes).
      *
-     * <p><b>Usage Examples:</b>
-     * <pre>{@code
-     * ChronicleMap<String, Integer> map = new ChronicleMap<>(1_024, 60_000L);   // capacity 1024, 60s eviction delay
-     * map.stats().capacity();                                                   // returns 1024 (capacity reflected in stats)
-     * map.put("count", 42);                                                     // returns true (uses default 3h TTL / 30min idle)
-     * map.getOrNull("count");                                                   // returns 42
-     *
-     * // An evictDelay of 0 is allowed and disables only the background expiry scan
-     * // (capacity eviction and on-access expiry still apply).
-     * Cache<String, Integer> noEvict = new ChronicleMap<>(64, 0L);   // valid
-     * noEvict.close();                                               // release cache resources
-     * map.close();                                                   // stop its background eviction task
-     *
-     * // Edge cases (validated by the constructor):
-     * new ChronicleMap<>(0, 60_000L);    // throws IllegalArgumentException (capacity must be positive)
-     * new ChronicleMap<>(1_024, -1L);    // throws IllegalArgumentException (evictDelay must be non-negative)
-     * }</pre>
+     * <p>To migrate, pass the same arguments to {@link LocalCache#LocalCache(int, long)}.
+     * For example, {@code new LocalCache<>(64, 0L)} keeps capacity eviction and on-access
+     * expiration while disabling periodic scans.
      *
      * @param capacity the maximum number of entries the cache can hold (must be positive)
      * @param evictDelay the delay in milliseconds between eviction runs (must be non-negative;
@@ -96,36 +76,24 @@ public class ChronicleMap<K, V> extends LocalCache<K, V> {
      *         its shutdown hook
      */
     public ChronicleMap(final int capacity, final long evictDelay) throws IllegalArgumentException, RejectedExecutionException, IllegalStateException {
-        this(capacity, evictDelay, DEFAULT_LIVE_TIME, DEFAULT_MAX_IDLE_TIME);
+        super(capacity, evictDelay);
     }
 
     /**
-     * Creates a ChronicleMap-compatible cache with custom capacity, eviction delay, and default timings.
+     * Creates a local cache with custom capacity, eviction delay, and default timings.
      * These defaults are used when entries are added via {@link #put(Object, Object)} without
      * explicit expiration; individual entries can override them by calling
      * {@link #put(Object, Object, long, long)}.
      *
-     * <p><b>Usage Examples:</b>
+     * <p>The same defaults and overrides apply after migrating to {@link LocalCache}.
      * <pre>{@code
-     * // capacity 2048, 30s eviction delay, 1h TTL, 5min idle (the per-cache defaults for put(key, value))
-     * ChronicleMap<String, String> map = new ChronicleMap<>(2_048, 30_000L, 3_600_000L, 300_000L);
-     * map.stats().capacity();                       // returns 2048 (capacity reflected in stats)
-     *
-     * // Per-entry overrides win over the constructor defaults.
-     * map.put("session", "abc", 10_000L, 5_000L);   // returns true (10s TTL, 5s idle for this entry)
-     * map.getOrNull("session");                     // returns "abc"
-     *
-     * // A null value is rejected (inherited LocalCache behavior).
-     * map.put("nullable", (String) null);           // throws IllegalArgumentException (value must not be null)
-     *
-     * // Non-positive default times mean "no expiration" for entries added via put(key, value).
-     * Cache<String, String> noExpire = new ChronicleMap<>(16, 0L, 0L, 0L);   // valid
-     * noExpire.close();                                                      // release cache resources
-     * map.close();                                                           // stop its background eviction task
-     *
-     * // Edge cases (validated by the constructor):
-     * new ChronicleMap<>(0, 30_000L, 3_600_000L, 300_000L);      // throws IllegalArgumentException (capacity must be positive)
-     * new ChronicleMap<>(2_048, -1L, 3_600_000L, 300_000L);      // throws IllegalArgumentException (evictDelay must be non-negative)
+     * LocalCache<String, String> map = new LocalCache<>(2_048, 30_000L, 3_600_000L, 300_000L);
+     * try {
+     *     map.put("user", "abc");                          // one hour TTL, five minutes idle
+     *     map.put("session", "abc", 10_000L, 5_000L);      // ten seconds TTL, five seconds idle
+     * } finally {
+     *     map.close();
+     * }
      * }</pre>
      *
      * @param capacity the maximum number of entries the cache can hold (must be positive)

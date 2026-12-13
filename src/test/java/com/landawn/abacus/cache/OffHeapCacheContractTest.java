@@ -7,6 +7,8 @@ import static org.junit.jupiter.api.Assertions.assertNull;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
+import java.lang.foreign.Arena;
+import java.nio.ByteBuffer;
 import java.util.Arrays;
 import java.util.Set;
 import java.util.stream.Stream;
@@ -58,6 +60,55 @@ class OffHeapCacheContractTest {
             }
             assertTrue(cache.put("key", value));
             assertArrayEquals(value, cache.get("key").orElse(null));
+        } finally {
+            cache.close();
+        }
+    }
+
+    @ParameterizedTest
+    @EnumSource(OffHeapBackend.class)
+    void fullCacheRejectsAnArraylessBufferWithoutReadingItsPayload(final OffHeapBackend backend) {
+        final int size = AbstractOffHeapCache.DEFAULT_MAX_BLOCK_SIZE;
+        final ByteBuffer buffer;
+        try (Arena arena = Arena.ofConfined()) {
+            buffer = arena.allocate(size).asByteBuffer().position(size);
+        }
+
+        final AbstractOffHeapCache<String, Object> cache = backend.create(1, 0);
+        try {
+            assertTrue(cache.put("filler", new byte[AbstractOffHeapCache.SEGMENT_SIZE]));
+            // The payload fits an empty cache. A premature read from the closed arena would throw.
+            assertFalse(cache.put("rejected", buffer));
+            assertFalse(cache.containsKey("rejected"));
+        } finally {
+            cache.close();
+        }
+    }
+
+    @ParameterizedTest
+    @EnumSource(OffHeapBackend.class)
+    void bufferReadFailureReturnsEveryReservedSlot(final OffHeapBackend backend) {
+        final int size = 3 * AbstractOffHeapCache.DEFAULT_MAX_BLOCK_SIZE + 17;
+        final ByteBuffer buffer;
+        try (Arena arena = Arena.ofConfined()) {
+            buffer = arena.allocate(size).asByteBuffer().position(size);
+        }
+
+        final AbstractOffHeapCache<String, ByteBuffer> cache = backend.create(2, 0);
+        try {
+            assertThrows(IllegalStateException.class, () -> cache.put("key", buffer));
+            assertTrue(cache.stats().occupiedSlots().isEmpty());
+            assertEquals(0, cache.size());
+
+            final byte[] expected = new byte[size];
+            for (int i = 0; i < size; i++) {
+                expected[i] = (byte) (i * 31 + i / AbstractOffHeapCache.DEFAULT_MAX_BLOCK_SIZE);
+            }
+            final ByteBuffer source = ByteBuffer.wrap(expected).asReadOnlyBuffer().position(3).mark().position(size);
+            assertTrue(cache.put("key", source));
+            assertEquals(size, source.position());
+            assertEquals(3, source.reset().position());
+            assertArrayEquals(expected, cache.getOrNull("key").array());
         } finally {
             cache.close();
         }

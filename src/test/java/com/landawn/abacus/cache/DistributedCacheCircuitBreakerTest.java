@@ -1,6 +1,5 @@
 package com.landawn.abacus.cache;
 
-import static com.landawn.abacus.cache.DistributedCacheBreakerAccess.booleanField;
 import static com.landawn.abacus.cache.DistributedCacheBreakerAccess.breakerState;
 import static com.landawn.abacus.cache.DistributedCacheBreakerAccess.intField;
 import static com.landawn.abacus.cache.DistributedCacheBreakerAccess.longField;
@@ -11,7 +10,6 @@ import static org.junit.jupiter.api.Assertions.assertNull;
 import static org.junit.jupiter.api.Assertions.assertSame;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
-import static org.junit.jupiter.api.Assumptions.assumeTrue;
 import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.ArgumentMatchers.anyString;
 import static org.mockito.Mockito.mock;
@@ -72,13 +70,13 @@ class DistributedCacheCircuitBreakerTest {
             final Object state = ((AtomicReference<?>) stateField.get(cache)).get();
             final Field failedCountField = state.getClass().getDeclaredField("failedCount");
             final Field lastFailedTimeField = state.getClass().getDeclaredField("lastFailedTime");
-            final Field hasFailureField = state.getClass().getDeclaredField("hasFailure");
+            final Field sequenceField = state.getClass().getDeclaredField("failureSequence");
             failedCountField.setAccessible(true);
             lastFailedTimeField.setAccessible(true);
-            hasFailureField.setAccessible(true);
+            sequenceField.setAccessible(true);
             assertEquals(0, failedCountField.getInt(state));
             assertEquals(0L, lastFailedTimeField.getLong(state));
-            assertFalse(hasFailureField.getBoolean(state));
+            assertEquals(0L, sequenceField.getLong(state));
             assertThrows(NoSuchFieldException.class, () -> DistributedCache.class.getDeclaredField("failedCounter"));
             assertThrows(NoSuchFieldException.class, () -> DistributedCache.class.getDeclaredField("lastFailedTime"));
         } finally {
@@ -87,7 +85,7 @@ class DistributedCacheCircuitBreakerTest {
     }
 
     @Test
-    void failurePublishesMarkerAndSuccessResetsWholeState() throws Exception {
+    void successClearsTheFailureRunButPreservesItsSequence() throws Exception {
         @SuppressWarnings("unchecked")
         final DistributedCacheClient<String> client = mock(DistributedCacheClient.class);
         when(client.get(anyString())).thenThrow(new IllegalStateException("backend unavailable"))
@@ -102,7 +100,7 @@ class DistributedCacheCircuitBreakerTest {
 
             final Object failedState = breakerState(cache);
             assertEquals(2, intField(failedState, "failedCount"));
-            assertTrue(booleanField(failedState, "hasFailure"));
+            assertEquals(2L, longField(failedState, "failureSequence"));
 
             // A zero retry delay lets the next read probe the backend immediately.
             assertEquals("value", cache.getOrNull("key"));
@@ -110,7 +108,7 @@ class DistributedCacheCircuitBreakerTest {
             final Object recoveredState = breakerState(cache);
             assertEquals(0, intField(recoveredState, "failedCount"));
             assertEquals(0L, longField(recoveredState, "lastFailedTime"));
-            assertFalse(booleanField(recoveredState, "hasFailure"));
+            assertEquals(2L, longField(recoveredState, "failureSequence"));
             verify(client, times(3)).get(anyString());
         } finally {
             cache.close();
@@ -187,7 +185,7 @@ class DistributedCacheCircuitBreakerTest {
 
                 setBreakerState(cache, 3, expiredFailureTime);
                 assertEquals("value", cache.getOrNull("key")); // successful probe
-                assertFalse(booleanField(breakerState(cache), "hasFailure"));
+                assertEquals(0, DistributedCacheBreakerAccess.failedCounter(cache));
                 verify(client, times(2)).get("a2V5");
             } finally {
                 cache.close();
@@ -207,6 +205,25 @@ class DistributedCacheCircuitBreakerTest {
             assertNull(cache.getOrNull("key")); // records the first failure
             assertNull(cache.getOrNull("key")); // short-circuited; no second backend call
             verify(client, times(1)).get(anyString());
+        } finally {
+            cache.close();
+        }
+    }
+
+    @ParameterizedTest
+    @ValueSource(ints = { 0, 1 })
+    void firstFailureThresholdCountsOnceEvenAtSaturationAndRecoversOnAMiss(final int threshold) throws Exception {
+        final DistributedCacheClient<String> client = mock(DistributedCacheClient.class);
+        when(client.get(anyString())).thenThrow(new IllegalStateException("offline")).thenThrow(new IllegalStateException("offline")).thenReturn(null);
+        final DistributedCache<String, String> cache = new DistributedCache<>(client, "", threshold, 0);
+        try {
+            assertNull(cache.getOrNull("first"));
+            assertNull(cache.getOrNull("second"));
+            assertEquals(1, DistributedCacheBreakerAccess.failedCounter(cache));
+            assertEquals(2L, longField(breakerState(cache), "failureSequence"));
+            assertNull(cache.getOrNull("missing"));
+            assertEquals(0, DistributedCacheBreakerAccess.failedCounter(cache));
+            verify(client, times(3)).get(anyString());
         } finally {
             cache.close();
         }
@@ -265,70 +282,87 @@ class DistributedCacheCircuitBreakerTest {
         }
     }
 
-    /**
-     * {@link System#nanoTime()} values may wrap around, so the success reset must compare timestamps by
-     * subtraction. The seeded stamp is ahead of the success in modular arithmetic (by almost 2^63 ns),
-     * but numerically negative after the overflow, so a raw {@code <} comparison would call it older
-     * and reset the circuit.
-     */
+    /** A concurrent failure survives recovery even when its monotonic timestamp wraps. */
     @Test
-    void successComparesFailureTimestampWrapSafely() throws Exception {
-        final long now = System.nanoTime();
-        assumeTrue(now > 0, "the stamp below overflows, and so differs from a raw comparison, only for a positive clock reading");
-
+    void successPreservesConcurrentFailureAcrossTimestampWrap() throws Exception {
         @SuppressWarnings("unchecked")
         final DistributedCacheClient<String> client = mock(DistributedCacheClient.class);
-        when(client.get(anyString())).thenReturn("value");
         final DistributedCache<String, String> cache = new DistributedCache<>(client, "", 5, 60_000L);
 
         try {
-            final long wrappedNewerStamp = now + Long.MAX_VALUE;
-            setBreakerState(cache, 3, wrappedNewerStamp);
+            // Both counts are below the threshold. Simulate two consecutive ticks across
+            // signed overflow without depending on the host's nanoTime origin.
+            final long wrappedNewerStamp = Long.MIN_VALUE;
+            setBreakerState(cache, 2, Long.MAX_VALUE);
+            when(client.get(anyString())).thenAnswer(invocation -> {
+                setBreakerState(cache, 3, wrappedNewerStamp);
+                return "value";
+            });
             assertEquals("value", cache.getOrNull("key"));
 
             final Object state = breakerState(cache);
-            assertTrue(booleanField(state, "hasFailure"), "a failure ahead of the success in modular time must survive it");
-            assertEquals(1, intField(state, "failedCount"));
+            assertEquals(1, intField(state, "failedCount"), "a failure ahead of the success in modular time must survive it");
             assertEquals(wrappedNewerStamp, longField(state, "lastFailedTime"));
         } finally {
             cache.close();
         }
     }
 
-    /**
-     * A successful read must only clear failures recorded before its response arrived. If a concurrent
-     * read records a failure after the response (success at t1, failure at t2 &gt; t1) but the success
-     * reset runs later still (t3 &gt; t2), an unconditional reset would silently restart the
-     * consecutive-failure count with stale availability information, delaying the circuit opening
-     * during a developing outage.
-     */
-    @Test
-    void successDoesNotEraseFailureRecordedAfterTheSuccessfulResponse() throws Exception {
+    @ParameterizedTest
+    @ValueSource(longs = { Long.MAX_VALUE, -1L })
+    void successRetainsFailuresAcrossSignedAndUnsignedSequenceWrap(final long sequence) throws Exception {
         @SuppressWarnings("unchecked")
         final DistributedCacheClient<String> client = mock(DistributedCacheClient.class);
-        when(client.get(anyString())).thenReturn("value");
+        final DistributedCache<String, String> cache = new DistributedCache<>(client, "", 4, 60_000L);
+        try {
+            setBreakerState(cache, 1, System.nanoTime(), sequence);
+            // Use the real failure path across the wrap. Only the failure recorded before
+            // this read started should be cleared by its successful response.
+            when(client.get(anyString())).thenAnswer(invocation -> {
+                assertNull(cache.getOrNull("failure 1"));
+                assertNull(cache.getOrNull("failure 2"));
+                return "value";
+            }).thenThrow(new IllegalStateException("outage"));
+
+            assertEquals("value", cache.getOrNull("slow"));
+            final Object result = breakerState(cache);
+            assertEquals(2, intField(result, "failedCount"));
+            assertEquals(sequence + 2, longField(result, "failureSequence"));
+            verify(client, times(3)).get(anyString());
+        } finally {
+            cache.close();
+        }
+    }
+
+    /** The sequence distinguishes failures on opposite sides of a circuit check, even at the same timestamp. */
+    @Test
+    void successPreservesConcurrentFailureInTheSameClockTick() throws Exception {
+        @SuppressWarnings("unchecked")
+        final DistributedCacheClient<String> client = mock(DistributedCacheClient.class);
         // Threshold above the seeded count so the read still reaches the backend.
         final DistributedCache<String, String> cache = new DistributedCache<>(client, "", 5, 60_000L);
 
         try {
-            // Stand in for a failure recorded after the successful response: a failure timestamp ahead
-            // of the clock sample taken when client.get returns. It must survive the success reset.
-            final long newerFailureTime = System.nanoTime() + TimeUnit.SECONDS.toNanos(60);
+            // Publish another failure between the circuit check and the response. The failures
+            // deliberately share one clock tick, so time alone cannot distinguish the two.
+            final long newerFailureTime = System.nanoTime();
             setBreakerState(cache, 1, newerFailureTime);
+            when(client.get(anyString())).thenAnswer(invocation -> {
+                setBreakerState(cache, 2, newerFailureTime);
+                return "value";
+            }).thenReturn("value");
             assertEquals("value", cache.getOrNull("key"));
 
             final Object preservedState = breakerState(cache);
             assertEquals(1, intField(preservedState, "failedCount"), "a newer concurrent failure must survive a stale success reset");
             assertEquals(newerFailureTime, longField(preservedState, "lastFailedTime"));
-            assertTrue(booleanField(preservedState, "hasFailure"));
 
-            // A failure recorded before the successful response is superseded by it: the state resets.
-            setBreakerState(cache, 1, System.nanoTime() - TimeUnit.SECONDS.toNanos(60));
+            // The next read starts after both failures, so it can clear the remaining one.
             assertEquals("value", cache.getOrNull("key"));
 
             final Object resetState = breakerState(cache);
             assertEquals(0, intField(resetState, "failedCount"));
-            assertFalse(booleanField(resetState, "hasFailure"));
+            assertEquals(0L, longField(resetState, "lastFailedTime"));
             verify(client, times(2)).get(anyString());
         } finally {
             cache.close();
@@ -360,7 +394,7 @@ class DistributedCacheCircuitBreakerTest {
         try {
             assertEquals("value", cache.getOrNull("key"));
             assertSame(recovered, state.get());
-            assertFalse(booleanField(state.get(), "hasFailure"));
+            assertEquals(0, intField(state.get(), "failedCount"));
             assertEquals("value", cache.getOrNull("next"));
             verify(controlled, times(1)).getAndUpdate(any());
         } finally {
@@ -368,13 +402,7 @@ class DistributedCacheCircuitBreakerTest {
         }
     }
 
-    /**
-     * A failure recorded after the successful response survives the success, but only as a run of one:
-     * the failures counted before the success belong to a run that the success interrupted, and keeping
-     * them would let that single newer failure open the circuit. Here the read passes the circuit check
-     * with 4 of 5 failures counted; while it is in flight, a concurrent failure stamped after its
-     * response brings the count to the threshold.
-     */
+    /** Four failures precede the read. The one recorded during it cannot keep the circuit open by itself. */
     @Test
     void successKeepsOnlyTheNewerFailureNotTheRunItInterrupted() throws Exception {
         @SuppressWarnings("unchecked")
@@ -391,9 +419,8 @@ class DistributedCacheCircuitBreakerTest {
             assertEquals("value", cache.getOrNull("key"));
 
             final Object state = breakerState(cache);
-            assertEquals(1, intField(state, "failedCount"), "only the failure recorded after the success may survive it");
+            assertEquals(1, intField(state, "failedCount"), "only the failure recorded after the circuit check should survive");
             assertEquals(newerFailureTime, longField(state, "lastFailedTime"));
-            assertTrue(booleanField(state, "hasFailure"));
 
             // One failure since the last success is below the threshold: the circuit must stay closed.
             assertEquals("next", cache.getOrNull("key"));
@@ -406,9 +433,7 @@ class DistributedCacheCircuitBreakerTest {
     /**
      * A success whose request started with no failure recorded leaves every failure recorded while it
      * was in flight untouched, the count included: here in-flight failures bring the count to the
-     * threshold of 3 and open the circuit, and the success must not close it again. (A read that
-     * started while a failure was recorded collapses such failures to a run of one instead; see
-     * {@link #successKeepsOnlyTheNewerFailureNotTheRunItInterrupted()}.)
+     * threshold of 3 and open the circuit, and the success must not close it again.
      */
     @Test
     void successThatStartedWithNoRecordedFailureLeavesEveryFailureRecordedWhileInFlight() throws Exception {
@@ -435,7 +460,60 @@ class DistributedCacheCircuitBreakerTest {
         }
     }
 
-    // Validation
+    @Test
+    @SuppressWarnings("unchecked")
+    void slowSuccessPreservesEveryNewFailureEvenAfterCountSaturates() throws Exception {
+        final DistributedCacheClient<String> client = mock(DistributedCacheClient.class);
+        final DistributedCache<String, String> cache = new DistributedCache<>(client, "", 3, 60_000L);
+        final RuntimeException outage = new IllegalStateException("backend down");
+
+        // Deterministically interleave the responses. The first failing request starts before
+        // the circuit opens but finishes after two faster failures bring the count to the cap.
+        when(client.get(anyString())).thenThrow(outage).thenAnswer(invocation -> {
+            assertNull(cache.getOrNull("delayed failure"));
+            return "slow success";
+        }).thenAnswer(invocation -> {
+            assertNull(cache.getOrNull("fast failure 1"));
+            assertNull(cache.getOrNull("fast failure 2"));
+            throw outage;
+        }).thenThrow(outage);
+
+        try {
+            assertNull(cache.getOrNull("prior failure"));
+            assertEquals("slow success", cache.getOrNull("slow"));
+            assertEquals(3, DistributedCacheBreakerAccess.failedCounter(cache));
+            assertNull(cache.getOrNull("must fail fast"));
+            verify(client, times(5)).get(anyString());
+        } finally {
+            cache.close();
+        }
+    }
+
+    @ParameterizedTest
+    @ValueSource(booleans = { false, true })
+    @SuppressWarnings("unchecked")
+    void staleSuccessPreservesStateAfterAnotherReadRecovered(final boolean failsAgain) throws Exception {
+        final DistributedCacheClient<String> client = mock(DistributedCacheClient.class);
+        final DistributedCache<String, String> cache = new DistributedCache<>(client, "", 5, 60_000L);
+        final RuntimeException outage = new IllegalStateException("backend down");
+        when(client.get(anyString())).thenThrow(outage).thenAnswer(invocation -> {
+            assertNull(cache.getOrNull("first failure"));
+            assertEquals("recovered", cache.getOrNull("recovered"));
+            if (failsAgain) {
+                assertNull(cache.getOrNull("new failure 1"));
+                assertNull(cache.getOrNull("new failure 2"));
+            }
+            return "slow success";
+        }).thenThrow(outage).thenReturn("recovered").thenThrow(outage);
+
+        try {
+            assertNull(cache.getOrNull("prior failure"));
+            assertEquals("slow success", cache.getOrNull("slow"));
+            assertEquals(failsAgain ? 2 : 0, DistributedCacheBreakerAccess.failedCounter(cache));
+        } finally {
+            cache.close();
+        }
+    }
 
     /**
      * Regression: a successful read sampled its "success time" only after its response, so a reader
@@ -640,11 +718,34 @@ class DistributedCacheCircuitBreakerTest {
         }
     }
 
+    @Test
+    void readInterruptedDirectlyByACustomClientPreservesTheFlagAndBreaker() throws Exception {
+        @SuppressWarnings("unchecked")
+        final DistributedCacheClient<String> client = mock(DistributedCacheClient.class);
+        when(client.get("a2V5")).thenAnswer(_ -> {
+            throw new InterruptedException("response wait interrupted");
+        }).thenReturn("value");
+        final DistributedCache<String, String> cache = new DistributedCache<>(client, "", 1, 60_000L);
+
+        try {
+            final Object before = breakerState(cache);
+            try {
+                assertNull(cache.getOrNull("key"));
+                assertTrue(Thread.currentThread().isInterrupted());
+            } finally {
+                Thread.interrupted();
+            }
+            assertSame(before, breakerState(cache));
+            assertEquals("value", cache.getOrNull("key"));
+        } finally {
+            cache.close();
+        }
+    }
+
     /**
-     * A read that fails because the calling thread is interrupted carries no backend-availability
-     * information (SpyMemcached refuses every operation from such a thread before contacting the
-     * server). Counting it would let one thread that keeps its interrupt flag set open the circuit
-     * for every thread; here a zero threshold would open it on the first such read.
+     * A thread that keeps its interrupt flag set can fail on every read even while the
+     * backend is healthy. At a threshold of zero, counting one of those failures would
+     * open the circuit for all other readers.
      */
     @ParameterizedTest
     @ValueSource(strings = { "tagged-enqueue-refusal", "wrapped-interrupted-exception", "closed-by-interrupt", "interrupted-io",
@@ -742,7 +843,7 @@ class DistributedCacheCircuitBreakerTest {
 
             final Object state = breakerState(cache);
             assertFalse(closedState == state, "the failure must be recorded");
-            assertTrue(booleanField(state, "hasFailure"));
+            assertEquals(1, intField(state, "failedCount"));
 
             // The zero threshold opened the circuit: the next read fails fast without the backend.
             assertNull(cache.getOrNull("key"));
@@ -786,7 +887,7 @@ class DistributedCacheCircuitBreakerTest {
 
             final Object state = breakerState(cache);
             assertFalse(closedState == state, "the failure must be recorded");
-            assertTrue(booleanField(state, "hasFailure"));
+            assertEquals(1, intField(state, "failedCount"));
 
             // The zero threshold opened the circuit: the next read fails fast without the backend.
             assertNull(cache.getOrNull("key"));

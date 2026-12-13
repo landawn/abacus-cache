@@ -9,6 +9,7 @@ import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertInstanceOf;
 import static org.junit.jupiter.api.Assertions.assertNotNull;
+import static org.junit.jupiter.api.Assertions.assertNotSame;
 import static org.junit.jupiter.api.Assertions.assertNull;
 import static org.junit.jupiter.api.Assertions.assertSame;
 import static org.junit.jupiter.api.Assertions.assertThrows;
@@ -35,7 +36,59 @@ class OffHeapAllocatorTest {
 
     private static final int SEGMENT_SIZE = AbstractOffHeapCache.SEGMENT_SIZE;
 
+    @Test
+    void closedCacheReleasesFullPartialAndEmptySegmentMetadata() throws Exception {
+        for (final boolean foreignMemory : new boolean[] { false, true }) {
+            final AbstractOffHeapCache<String, byte[]> cache = newCache(foreignMemory, 3, SEGMENT_SIZE, null);
+            final Object originalIndex = field(cache, "entries");
+            try {
+                assertTrue(cache.put("full", new byte[SEGMENT_SIZE]));
+                assertTrue(cache.put("partial", new byte[64]));
+                assertTrue(cache.put("empty", new byte[128]));
+                cache.remove("empty");
+                assertTrue(Arrays.stream(segmentsOf(cache)).allMatch(Objects::nonNull));
+            } finally {
+                cache.close();
+            }
+            assertNotSame(originalIndex, field(cache, "entries"), "clear alone would retain the original bucket table");
+            assertEquals(0, segmentsOf(cache).length);
+            assertEquals(0, vacancyHeads(cache).length);
+            assertEquals(0, vacancyTails(cache).length);
+            assertTrue(((BitSet) field(cache, "dedicatedSegments")).isEmpty());
+        }
+    }
+
     // Allocation and reuse
+
+    @Test
+    void unavailableFinalSizeClassSkipsReservationAndRollbackOfEarlierChunks() throws Exception {
+        for (final boolean foreignMemory : new boolean[] { false, true }) {
+            final Map<String, byte[]> disk = new ConcurrentHashMap<>();
+            final AbstractOffHeapCache<String, byte[]> cache = newCache(foreignMemory, 2, 1024, store(disk));
+            try {
+                assertTrue(cache.put("small", new byte[64]));
+                assertTrue(cache.put("large", new byte[1024]));
+                final FailingBitSet largeSlots = installFailingSlotBits(segmentsOf(cache)[1]);
+
+                // The full chunks have space, but both segments are dedicated and neither
+                // can house the 128-byte tail. No slot should be reserved even temporarily.
+                final byte[] value = new byte[500 * 1024 + 128];
+                value[value.length - 1] = 37;
+                assertTrue(cache.put("candidate", value));
+                assertEquals(0, largeSlots.nextClearBitCalls);
+                assertEquals(0, largeSlots.clearCalls);
+                assertArrayEquals(value, disk.get("candidate"));
+
+                cache.remove("small");
+                assertTrue(cache.put("candidate", value), "a newly empty segment can now hold the tail");
+                assertTrue(disk.isEmpty());
+                assertEquals(500, largeSlots.nextClearBitCalls);
+                assertArrayEquals(value, cache.getOrNull("candidate"));
+            } finally {
+                cache.close();
+            }
+        }
+    }
 
     @Test
     void allocationRollbackReclaimsSegmentsFilledByEarlierChunks() {
@@ -133,6 +186,35 @@ class OffHeapAllocatorTest {
                 assertEquals(0, cache.stats().occupiedMemory());
                 assertTrue(cache.put("after-clear", value));
                 assertArrayEquals(value, cache.getOrNull("after-clear"));
+                assertEquals(0, cache.stats().evictionCount());
+            } finally {
+                cache.close();
+            }
+        }
+    }
+
+    @Test
+    void emptyMiddleSegmentRemainsAvailableForADifferentSlotSize() {
+        final int slotSize = SEGMENT_SIZE / 2;
+        final byte[] value = new byte[slotSize];
+        for (final boolean foreignMemory : new boolean[] { false, true }) {
+            final AbstractOffHeapCache<String, byte[]> cache = newCache(foreignMemory, 3, slotSize, null);
+            try {
+                for (int i = 0; i < 6; i++) {
+                    assertTrue(cache.put("key-" + i, value));
+                }
+
+                // Each removal adds a new head, yielding the list 2, 1, 0. Then empty its middle segment.
+                cache.remove("key-0");
+                cache.remove("key-2");
+                cache.remove("key-4");
+                cache.remove("key-3");
+                assertTrue(cache.put("first", value));
+                assertTrue(cache.put("second", value));
+                assertEquals(Map.of(0, 2, 1, 0, 2, 2), cache.stats().occupiedSlots().get(slotSize));
+
+                assertTrue(cache.put("small", new byte[] { 11 }));
+                assertEquals(Map.of(1, 1), cache.stats().occupiedSlots().get(64));
                 assertEquals(0, cache.stats().evictionCount());
             } finally {
                 cache.close();

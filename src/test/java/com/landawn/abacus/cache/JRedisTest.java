@@ -11,6 +11,7 @@ import static org.junit.jupiter.api.Assertions.assertNotNull;
 import static org.junit.jupiter.api.Assertions.assertSame;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
+import static org.junit.jupiter.api.Assumptions.assumeTrue;
 import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.ArgumentMatchers.eq;
 import static org.mockito.Mockito.doAnswer;
@@ -21,12 +22,16 @@ import static org.mockito.Mockito.verify;
 import static org.mockito.Mockito.when;
 
 import java.io.IOException;
+import java.lang.management.ManagementFactory;
 import java.lang.reflect.InvocationTargetException;
 import java.net.InetAddress;
 import java.net.ServerSocket;
 import java.net.Socket;
 import java.nio.charset.StandardCharsets;
+import java.time.Duration;
+import java.util.AbstractList;
 import java.util.ArrayList;
+import java.util.Collections;
 import java.util.List;
 import java.util.Map;
 import java.util.concurrent.atomic.AtomicInteger;
@@ -37,6 +42,7 @@ import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.parallel.ResourceLock;
 import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.CsvSource;
 import org.junit.jupiter.params.provider.ValueSource;
 import org.mockito.MockedConstruction;
 import org.mockito.MockedStatic;
@@ -47,6 +53,7 @@ import com.landawn.abacus.LogCapture;
 import redis.clients.jedis.RedisClient;
 import redis.clients.jedis.exceptions.JedisException;
 import redis.clients.jedis.params.SetParams;
+import redis.clients.jedis.providers.PooledConnectionProvider;
 
 /**
  * Standalone Redis construction, shard routing, broadcast, and lifecycle tests. Client construction
@@ -55,6 +62,7 @@ import redis.clients.jedis.params.SetParams;
  */
 class JRedisTest {
 
+    private MockedConstruction<PooledConnectionProvider> providerIntercept;
     private MockedConstruction<RedisClient> ctorIntercept;
     /** One mocked RedisClient per constructed shard, in construction order. */
     private List<RedisClient> shards;
@@ -67,10 +75,12 @@ class JRedisTest {
     void setUp() {
         shards = new ArrayList<>();
         additionalCaches = new ArrayList<>();
-        // mockConstruction intercepts `new RedisClient(...)` so no real socket is ever opened.
-        // Commands are invoked directly on the (mocked) pooled client.
+        // Jedis builds the provider before constructing RedisClient. Mocking only the client
+        // would leave a real pool and its eviction task behind each time a shard is created.
+        providerIntercept = Mockito.mockConstruction(PooledConnectionProvider.class);
         ctorIntercept = Mockito.mockConstruction(RedisClient.class, (poolMock, context) -> shards.add(poolMock));
         cache = new JRedis<>("localhost:6379");
+        assertEquals(1, providerIntercept.constructed().size());
         assertEquals(1, shards.size(), "single-node URL should build exactly one shard");
         mockJedis = shards.get(0);
         assertNotNull(mockJedis, "mocked jedis client should have been injected");
@@ -78,14 +88,13 @@ class JRedisTest {
 
     @AfterEach
     void tearDown() {
-        try {
+        try (final var providers = providerIntercept;
+             final var clients = ctorIntercept) {
             for (final JRedis<Object> additional : additionalCaches) {
                 additional.disconnect();
             }
-            cache.disconnect();
-        } finally {
-            if (ctorIntercept != null) {
-                ctorIntercept.close();
+            if (cache != null) {
+                cache.disconnect();
             }
         }
     }
@@ -123,12 +132,15 @@ class JRedisTest {
      */
     @Test
     void constructionProbesEveryShardOnceAndIgnoresAFailedProbe() throws Exception {
-        ctorIntercept.close(); // build real clients for this test
+        ctorIntercept.close(); // Use real clients and pools for the loopback probe.
         ctorIntercept = null;
+        providerIntercept.close();
+        providerIntercept = null;
         final AtomicInteger accepted = new AtomicInteger();
+        final InetAddress loopback = InetAddress.getByName("127.0.0.1");
 
-        try (ServerSocket first = new ServerSocket(0, 50, InetAddress.getLoopbackAddress());
-             ServerSocket second = new ServerSocket(0, 50, InetAddress.getLoopbackAddress())) {
+        try (ServerSocket first = new ServerSocket(0, 50, loopback);
+             ServerSocket second = new ServerSocket(0, 50, loopback)) {
             for (final ServerSocket server : List.of(first, second)) {
                 final Thread acceptor = new Thread(() -> {
                     try {
@@ -174,9 +186,9 @@ class JRedisTest {
     }
 
     @ParameterizedTest
-    @ValueSource(booleans = { false, true })
-    void constructorRetainsFailureWhileClosingEveryBuiltShard(final boolean reusedFailure) {
-        final RuntimeException failure = new IllegalStateException("third shard failed");
+    @CsvSource({ "false, false", "true, false", "false, true", "true, true" })
+    void constructorRetainsFailureWhileClosingEveryBuiltShard(final boolean reusedFailure, final boolean fatal) {
+        final Throwable failure = fatal ? new AssertionError("third shard failed") : new IllegalStateException("third shard failed");
         final Throwable cleanupFailure = reusedFailure ? failure : new AssertionError("second shard close failed");
         final RedisClient first = Mockito.mock(RedisClient.class);
         final RedisClient second = Mockito.mock(RedisClient.class);
@@ -186,7 +198,7 @@ class JRedisTest {
 
         try (MockedStatic<RedisClient> factory = Mockito.mockStatic(RedisClient.class)) {
             factory.when(RedisClient::builder).thenReturn(builder);
-            final RuntimeException thrown = assertThrows(RuntimeException.class, () -> new JRedis<>("h1:6379,h2:6379,h3:6379"));
+            final Throwable thrown = assertThrows(failure.getClass(), () -> new JRedis<>("h1:6379,h2:6379,h3:6379"));
 
             assertSame(failure, thrown);
             assertArrayEquals(reusedFailure ? new Throwable[0] : new Throwable[] { cleanupFailure }, thrown.getSuppressed());
@@ -206,7 +218,7 @@ class JRedisTest {
      */
     @Test
     void missingKryoEveryConstructionFailsWithIllegalStateException() throws Exception {
-        final ClassLoader loader = new KryoHidingClassLoader(JRedisTest.class.getClassLoader());
+        final ClassLoader loader = new IsolatedCacheClassLoader(false);
         // Reflect only on JRedis itself: reflecting on ParserFactory's public methods would fail on
         // the Kryo types in their signatures. Initialization is deferred to the constructor call.
         final Class<?> jredis = Class.forName(JRedis.class.getName(), false, loader);
@@ -224,9 +236,10 @@ class JRedisTest {
     }
 
     @Test
-    void defaultPoolConfigDisablesJmxRegistration() {
+    void poolConfigDisablesJmxAndLimitsExhaustedPoolWait() {
         final org.apache.commons.pool2.impl.GenericObjectPoolConfig<redis.clients.jedis.Connection> poolConfig = AbstractJedisCacheClient.buildPoolConfig();
         assertTrue(!poolConfig.getJmxEnabled());
+        assertEquals(Duration.ofMillis(DistributedCacheClient.DEFAULT_TIMEOUT), poolConfig.getMaxWaitDuration());
 
         final RedisClient mockClient = Mockito.mock(RedisClient.class);
         final RedisClient.Builder builder = Mockito.mock(RedisClient.Builder.class, Mockito.RETURNS_SELF);
@@ -234,12 +247,13 @@ class JRedisTest {
 
         try (MockedStatic<RedisClient> factory = Mockito.mockStatic(RedisClient.class)) {
             factory.when(RedisClient::builder).thenReturn(builder);
-            final JRedis<Object> local = new JRedis<>("localhost:6379", 1000L);
+            final JRedis<Object> local = new JRedis<>("localhost:6379", 175L);
             try {
                 final org.mockito.ArgumentCaptor<org.apache.commons.pool2.impl.GenericObjectPoolConfig<redis.clients.jedis.Connection>> captor = org.mockito.ArgumentCaptor
                         .forClass(org.apache.commons.pool2.impl.GenericObjectPoolConfig.class);
                 verify(builder).poolConfig(captor.capture());
                 assertTrue(!captor.getValue().getJmxEnabled());
+                assertEquals(Duration.ofMillis(175), captor.getValue().getMaxWaitDuration());
             } finally {
                 local.disconnect();
             }
@@ -347,6 +361,42 @@ class JRedisTest {
     }
 
     @Test
+    @ResourceLock(LogCapture.RESOURCE)
+    void flushAllStopsAfterConcurrentDisconnectWithoutReportingUnattemptedShards() {
+        final JRedis<Object> sharded = newShardedCache("h1:6379,h2:6379,h3:6379,h4:6379");
+        when(shards.get(0).flushAll()).thenAnswer(call -> {
+            final Thread closing = Thread.startVirtualThread(sharded::disconnect);
+            assertTrue(closing.join(Duration.ofSeconds(5)));
+            return "OK";
+        });
+        try (LogCapture logs = new LogCapture(JRedis.class, Level.WARN)) {
+            final IllegalStateException failure = assertThrows(IllegalStateException.class, sharded::flushAll);
+            assertEquals(0, failure.getSuppressed().length);
+            assertTrue(logs.messages().isEmpty());
+        }
+        for (final RedisClient shard : shards.subList(1, shards.size())) {
+            verify(shard, never()).flushAll();
+            verify(shard).close();
+        }
+    }
+
+    @Test
+    void flushAllKeepsEarlierShardFailuresWhenDisconnectStopsDispatch() {
+        final JRedis<Object> sharded = newShardedCache("h1:6379,h2:6379,h3:6379,h4:6379");
+        final JedisException first = new JedisException("first shard failed");
+        when(shards.get(0).flushAll()).thenThrow(first);
+        when(shards.get(1).flushAll()).thenAnswer(call -> {
+            sharded.disconnect();
+            return "OK";
+        });
+        assertSame(first, assertThrows(JedisException.class, sharded::flushAll));
+        assertEquals(1, first.getSuppressed().length);
+        assertTrue(first.getSuppressed()[0] instanceof IllegalStateException);
+        verify(shards.get(2), never()).flushAll();
+        verify(shards.get(3), never()).flushAll();
+    }
+
+    @Test
     void flushAllRetainsAdditionalFailuresAsSuppressed() {
         final JRedis<Object> sharded = newShardedCache("h1:6379,h2:6379,h3:6379");
         final RuntimeException first = new RuntimeException("shard 1 down");
@@ -364,6 +414,20 @@ class JRedisTest {
     }
 
     @Test
+    void flushAllRejectsMissingAndUnexpectedAcknowledgementsButAttemptsEveryShard() {
+        final JRedis<Object> sharded = newShardedCache("h1:6379,h2:6379,h3:6379");
+        when(shards.get(0).flushAll()).thenReturn(null);
+        when(shards.get(1).flushAll()).thenReturn("QUEUED");
+        when(shards.get(2).flushAll()).thenReturn("OK");
+
+        final JedisException failure = assertThrows(JedisException.class, sharded::flushAll);
+        assertTrue(failure.getMessage().contains("FLUSHALL"));
+        assertEquals(1, failure.getSuppressed().length);
+        assertTrue(failure.getSuppressed()[0].getMessage().contains("QUEUED"));
+        verify(shards.get(2)).flushAll();
+    }
+
+    @Test
     void flushAllSingleShardCallsFlushAll() {
         when(mockJedis.flushAll()).thenReturn("OK");
 
@@ -373,6 +437,18 @@ class JRedisTest {
     }
 
     // Lifecycle
+
+    @Test
+    void disconnectAllowsACallbackToDisconnectAgainWhileThePoolCloses() {
+        doAnswer(_ -> {
+            final Thread callback = Thread.startVirtualThread(cache::disconnect);
+            assertTrue(callback.join(Duration.ofSeconds(5)), "the pool close must not own the client lock");
+            return null;
+        }).when(mockJedis).close();
+
+        cache.disconnect();
+        verify(mockJedis, times(1)).close();
+    }
 
     @Test
     void disconnectIsIdempotent() {
@@ -487,6 +563,8 @@ class JRedisTest {
         final RuntimeException sharedFlushFailure = new IllegalStateException("unavailable");
         when(shards.get(0).flushAll()).thenThrow(sharedFlushFailure);
         when(shards.get(1).flushAll()).thenThrow(sharedFlushFailure);
+        when(shards.get(2).flushAll()).thenReturn("OK");
+        when(shards.get(3).flushAll()).thenReturn("OK");
         final AssertionError firstCloseFailure = new AssertionError("second shard close");
         final AssertionError secondCloseFailure = new AssertionError("third shard close");
         doThrow(new IllegalStateException("first shard close")).when(shards.get(0)).close();
@@ -540,6 +618,174 @@ class JRedisTest {
     }
 
     @Test
+    void reentrantSerializationAndRoutingCannotOverwriteTheOuterKey() {
+        final JRedis<Object> reentrant = new JRedis<>("localhost:6379") {
+            private final byte[] scratch = new byte[1];
+
+            @Override
+            protected byte[] getKeyBytes(final String key) {
+                scratch[0] = (byte) key.charAt(0);
+                return scratch;
+            }
+
+            @Override
+            protected byte[] encode(final Object value) {
+                get("b");
+                return utf8("value");
+            }
+
+            @Override
+            protected RedisClient clientFor(final byte[] keyBytes) {
+                if (keyBytes[0] == 'c') {
+                    get("d");
+                }
+                return super.clientFor(keyBytes);
+            }
+        };
+        additionalCaches.add(reentrant);
+        final RedisClient shard = shards.getLast();
+        when(shard.set(utf8("a"), utf8("value"))).thenReturn("OK");
+
+        assertTrue(reentrant.put("a", "value", 0));
+        reentrant.remove("c");
+
+        verify(shard).get(utf8("b"));
+        verify(shard).get(utf8("d"));
+        verify(shard).del(utf8("c"));
+    }
+
+    @Test
+    void reentrantRoutingCannotOverwriteTheOuterValue() {
+        final JRedis<Object> reentrant = new JRedis<>("localhost:6379") {
+            private final byte[] scratch = new byte[1];
+
+            @Override
+            protected byte[] encode(final Object value) {
+                scratch[0] = (byte) value.toString().charAt(0);
+                return scratch;
+            }
+
+            @Override
+            protected RedisClient clientFor(final byte[] keyBytes) {
+                if (keyBytes[0] == 'a') {
+                    put("b", "y", 0);
+                }
+                return super.clientFor(keyBytes);
+            }
+        };
+        additionalCaches.add(reentrant);
+        final RedisClient shard = shards.getLast();
+        // Match while the command is executing because the encoder reuses its buffer.
+        when(shard.set(utf8("a"), utf8("x"))).thenReturn("OK");
+        when(shard.set(utf8("a"), utf8("z"), SetParams.setParams().px(50))).thenReturn("OK");
+
+        assertTrue(reentrant.put("a", "x", 0));
+        assertTrue(reentrant.put("a", "z", 50));
+        verify(shard, times(2)).set(eq(utf8("b")), any(byte[].class));
+    }
+
+    @ParameterizedTest
+    @ValueSource(booleans = { true, false })
+    void bulkReadStopsEncodingWhenTheIteratorOrEncoderDisconnects(final boolean closeInIterator) {
+        final List<String> encoded = new ArrayList<>();
+        final JRedis<Object> closing = new JRedis<>("localhost:6379") {
+            @Override
+            protected byte[] getKeyBytes(final String key) {
+                encoded.add(key);
+                if (!closeInIterator) {
+                    disconnect();
+                }
+                return super.getKeyBytes(key);
+            }
+
+            @Override
+            protected RedisClient clientFor(final byte[] keyBytes) {
+                throw new AssertionError("The pools were closed during key validation");
+            }
+        };
+        additionalCaches.add(closing);
+        final List<String> keys = new AbstractList<>() {
+            @Override
+            public String get(final int index) {
+                if (closeInIterator) {
+                    closing.disconnect();
+                }
+                return index == 0 ? "first" : "second";
+            }
+
+            @Override
+            public int size() {
+                return 2;
+            }
+        };
+
+        assertThrows(IllegalStateException.class, () -> closing.getBulk(keys));
+        assertEquals(closeInIterator ? List.of() : List.of("first"), encoded);
+        verify(shards.getLast()).close();
+    }
+
+    @Test
+    void disconnectWhileDecodingABatchStopsRoutingBeforeTheNextBatch() {
+        final AtomicInteger routes = new AtomicInteger();
+        final JRedis<Object> closing = new JRedis<>("localhost:6379") {
+            @Override
+            protected RedisClient clientFor(final byte[] keyBytes) {
+                routes.incrementAndGet();
+                return super.clientFor(keyBytes);
+            }
+
+            @Override
+            protected Object decode(final byte[] bytes) {
+                disconnect();
+                return null;
+            }
+        };
+        additionalCaches.add(closing);
+        final RedisClient shard = shards.getLast();
+        when(shard.mget(any(byte[][].class))).thenReturn(Collections.nCopies(JRedis.MGET_BATCH_SIZE, null));
+        final List<String> keys = java.util.stream.IntStream.rangeClosed(0, JRedis.MGET_BATCH_SIZE).mapToObj(Integer::toString).toList();
+
+        assertThrows(IllegalStateException.class, () -> closing.getBulk(keys));
+        assertEquals(JRedis.MGET_BATCH_SIZE, routes.get());
+        verify(shard).mget(any(byte[][].class));
+        verify(shard).close();
+    }
+
+    @ParameterizedTest
+    @ValueSource(booleans = { true, false })
+    void disconnectDuringRoutingSkipsFurtherRoutesAndValueSerialization(final boolean bulkRead) {
+        final List<String> calls = new ArrayList<>();
+        final JRedis<Object> closing = new JRedis<>("localhost:6379") {
+            @Override
+            protected RedisClient clientFor(final byte[] keyBytes) {
+                calls.add(new String(keyBytes, StandardCharsets.UTF_8));
+                final RedisClient client = super.clientFor(keyBytes);
+                disconnect();
+                return client;
+            }
+
+            @Override
+            protected byte[] encode(final Object value) {
+                calls.add("encode");
+                return super.encode(value);
+            }
+        };
+        additionalCaches.add(closing);
+        final RedisClient shard = shards.getLast();
+
+        if (bulkRead) {
+            assertThrows(IllegalStateException.class, () -> closing.getBulk("first", "second"));
+        } else {
+            assertThrows(IllegalStateException.class, () -> closing.put("first", "value", 0));
+        }
+
+        assertEquals(List.of("first"), calls);
+        verify(shard).close();
+        verify(shard, never()).mget(any(byte[][].class));
+        verify(shard, never()).set(any(byte[].class), any(byte[].class));
+    }
+
+    @Test
     void getBulkBatchesMultiKeyReadsPerShardViaMget() {
         final com.landawn.abacus.parser.KryoParser kryo = com.landawn.abacus.parser.ParserFactory.createKryoParser();
         final JRedis<Object> sharded = newShardedCache("127.0.0.1:6379,127.0.0.1:6380");
@@ -578,6 +824,130 @@ class JRedisTest {
         Mockito.verify(shard1).mget(new byte[][] { utf8(shard1Key) });
     }
 
+    @ParameterizedTest
+    @ValueSource(strings = { "127.0.0.1:6379", "127.0.0.1:6379,127.0.0.1:6380" })
+    void validatesLargeRequestsWithoutEncodingAllKeysUpFront(final String serverUrl) {
+        final JRedis<Object> reader = newShardedCache(serverUrl);
+        final com.sun.management.ThreadMXBean allocations = allocationCounter();
+
+        final String prefix = "x".repeat(1024);
+        final List<String> keys = new ArrayList<>();
+        for (int i = 0; i < 2_000; i++) {
+            keys.add(prefix + i);
+        }
+        keys.add("\uD800"); // Rejected before any batch is sent.
+        assertThrows(IllegalArgumentException.class, () -> reader.getBulk(keys));
+
+        // Eager encoding would copy more than 2 MB before detecting the invalid final key.
+        final long threadId = Thread.currentThread().threadId();
+        long allocated = Long.MAX_VALUE;
+        for (int sample = 0; sample < 3; sample++) {
+            final long before = allocations.getThreadAllocatedBytes(threadId);
+            assertThrows(IllegalArgumentException.class, () -> reader.getBulk(keys));
+            allocated = Math.min(allocated, allocations.getThreadAllocatedBytes(threadId) - before);
+        }
+
+        assertTrue(allocated < 1_000_000L, "bulk key validation allocated " + allocated + " bytes");
+        Mockito.verifyNoInteractions(shards.toArray());
+    }
+
+    @Test
+    void customRouterDoesNotReserveAFullBatchForEveryAlternateClient() {
+        final com.sun.management.ThreadMXBean allocations = allocationCounter();
+        final long threadId = Thread.currentThread().threadId();
+        final RedisClient[] routes = new RedisClient[16];
+        for (int i = 0; i < routes.length; i++) {
+            routes[i] = Mockito.mock(RedisClient.class, Mockito.withSettings().stubOnly());
+            when(routes[i].mget(any(byte[][].class))).thenAnswer(invocation -> Collections.nCopies(invocation.getArguments().length, null));
+        }
+
+        final class RoutedCache extends JRedis<Object> {
+            int routed;
+            long before;
+            long allocated = Long.MAX_VALUE;
+
+            RoutedCache() {
+                super("127.0.0.1:6379"); // The configured pool count does not predict the number of routes.
+            }
+
+            @Override
+            protected RedisClient clientFor(final byte[] keyBytes) {
+                // Measure only the first batch allocation for each route, excluding the key
+                // snapshot and the mock driver's command and reply processing.
+                if (routed == 0) {
+                    before = allocations.getThreadAllocatedBytes(threadId);
+                } else if (routed == routes.length) {
+                    allocated = Math.min(allocated, allocations.getThreadAllocatedBytes(threadId) - before);
+                }
+                routed++;
+                return routes[keyBytes[0] - 'a'];
+            }
+        }
+
+        final RoutedCache reader = new RoutedCache();
+        additionalCaches.add(reader);
+        final List<String> keys = new ArrayList<>();
+        for (int i = 0; i < JRedis.MGET_BATCH_SIZE; i++) {
+            keys.add(Character.toString('a' + i % routes.length) + i);
+        }
+        for (int sample = 0; sample < 3; sample++) {
+            reader.routed = 0;
+            assertTrue(reader.getBulk(keys).isEmpty());
+            assertEquals(keys.size(), reader.routed);
+        }
+
+        // Two 1,000-reference arrays per route would cost at least 128 KB, even with compressed references.
+        assertTrue(reader.allocated < 64_000L, "initial route allocation was " + reader.allocated + " bytes");
+    }
+
+    private static com.sun.management.ThreadMXBean allocationCounter() {
+        final java.lang.management.ThreadMXBean platformBean = ManagementFactory.getThreadMXBean();
+        assumeTrue(platformBean instanceof com.sun.management.ThreadMXBean);
+        final com.sun.management.ThreadMXBean allocations = (com.sun.management.ThreadMXBean) platformBean;
+        assumeTrue(allocations.isThreadAllocatedMemorySupported() && allocations.isThreadAllocatedMemoryEnabled());
+        return allocations;
+    }
+
+    @Test
+    void interleavedShardsFlushFullBatchesAndMatchPartialRepliesToTheRightKey() {
+        final JRedis<Object> reader = newShardedCache("127.0.0.1:6379,127.0.0.1:6380");
+        final List<String> keys = new ArrayList<>();
+        final List<String> first = new ArrayList<>();
+        final List<String> second = new ArrayList<>();
+        final List<List<String>> groups = List.of(first, second);
+        for (int i = 0; i < 4 * JRedis.MGET_BATCH_SIZE + 3; i++) {
+            final String key = i == 0 ? "" : "key-\uD83D\uDE03-" + i;
+            keys.add(key);
+            groups.get(shards.indexOf(reader.clientFor(utf8(key)))).add(key);
+        }
+        keys.addAll(List.copyOf(keys.subList(0, 200)));
+        final List<List<String>> received = List.of(new ArrayList<>(), new ArrayList<>());
+        for (int i = 0; i < shards.size(); i++) {
+            final List<String> shardKeys = received.get(i);
+            when(shards.get(i).mget(any(byte[][].class))).thenAnswer(invocation -> {
+                final Object[] requested = invocation.getArguments();
+                assertTrue(requested.length > 0 && requested.length <= JRedis.MGET_BATCH_SIZE);
+                final List<byte[]> replies = new ArrayList<>();
+                for (final Object raw : requested) {
+                    final String key = new String((byte[]) raw, StandardCharsets.UTF_8);
+                    shardKeys.add(key);
+                    replies.add(reader.encode(key));
+                }
+                return replies;
+            });
+        }
+
+        final Map<String, Object> found = reader.getBulk(keys);
+        assertEquals(groups, received, "each distinct key must be fetched exactly once on its owning shard");
+        assertEquals(first.size() + second.size(), found.size());
+        for (final String key : keys) {
+            assertEquals(key, found.get(key));
+        }
+        for (int i = 0; i < shards.size(); i++) {
+            assertEquals(Math.ceilDiv(groups.get(i).size(), JRedis.MGET_BATCH_SIZE), invocationCount(shards.get(i), "mget"));
+        }
+    }
+
     /**
      * Every bulk read uses MGET, even for a shard's only requested key. Redis answers a key holding a
      * non-string value with a WRONGTYPE error for GET but with nil for MGET, so mixing the two would
@@ -600,6 +970,18 @@ class JRedisTest {
         assertEquals(java.util.Map.of("string", "value"), cache.getBulk("hash", "string"));
         assertEquals(0, invocationCount(mockJedis, "get"));
         assertEquals(2, invocationCount(mockJedis, "mget"));
+    }
+
+    @Test
+    void getBulkRejectsMalformedMgetRepliesBeforeDecodingAnyPayload() {
+        final JRedis<Object> reader = Mockito.spy(cache);
+        final byte[] value = cache.encode("unmatched");
+        when(mockJedis.mget(any(byte[][].class))).thenReturn(null).thenReturn(List.of(value)).thenReturn(List.of(value, value, value));
+
+        for (int i = 0; i < 3; i++) {
+            assertThrows(JedisException.class, () -> reader.getBulk("a", "b"));
+        }
+        verify(reader, never()).decode(any());
     }
 
     @Test
@@ -789,49 +1171,5 @@ class JRedisTest {
 
     private static byte[] utf8(String s) {
         return s.getBytes(StandardCharsets.UTF_8);
-    }
-
-    /**
-     * Child-first loader for {@code com.landawn.abacus.*} classes that makes every Kryo class
-     * ({@code com.esotericsoftware.*}) unloadable; all other classes are delegated to the parent.
-     */
-    private static final class KryoHidingClassLoader extends ClassLoader {
-        KryoHidingClassLoader(final ClassLoader parent) {
-            super(parent);
-        }
-
-        @Override
-        protected Class<?> loadClass(final String name, final boolean resolve) throws ClassNotFoundException {
-            if (name.startsWith("com.esotericsoftware.")) {
-                throw new ClassNotFoundException(name);
-            }
-
-            if (!name.startsWith("com.landawn.abacus.")) {
-                return super.loadClass(name, resolve);
-            }
-
-            synchronized (getClassLoadingLock(name)) {
-                Class<?> cls = findLoadedClass(name);
-
-                if (cls == null) {
-                    try (java.io.InputStream in = getParent().getResourceAsStream(name.replace('.', '/') + ".class")) {
-                        if (in == null) {
-                            throw new ClassNotFoundException(name);
-                        }
-
-                        final byte[] bytes = in.readAllBytes();
-                        cls = defineClass(name, bytes, 0, bytes.length);
-                    } catch (final java.io.IOException e) {
-                        throw new ClassNotFoundException(name, e);
-                    }
-                }
-
-                if (resolve) {
-                    resolveClass(cls);
-                }
-
-                return cls;
-            }
-        }
     }
 }

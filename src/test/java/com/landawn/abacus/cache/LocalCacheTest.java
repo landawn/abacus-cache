@@ -9,14 +9,20 @@ import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertNotNull;
 import static org.junit.jupiter.api.Assertions.assertNull;
+import static org.junit.jupiter.api.Assertions.assertSame;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.when;
 
+import java.nio.ByteBuffer;
 import java.util.Set;
+import java.util.concurrent.FutureTask;
+import java.util.concurrent.TimeUnit;
 
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.ValueSource;
 
 import com.landawn.abacus.pool.EvictionPolicy;
 import com.landawn.abacus.pool.KeyedObjectPool;
@@ -167,7 +173,7 @@ class LocalCacheTest {
      * cache evicts {@code max(1, 20%)} of the entries, choosing the oldest last-access times.
      */
     @Test
-    void putNewKeyIntoFullCacheEvictsLeastRecentlyAccessedBatch() throws Exception {
+    void putNewKeyIntoFullCacheEvictsLeastRecentlyAccessedBatch() {
         final LocalCache<String, String> cache = new LocalCache<>(10, 0);
         try {
             for (int i = 0; i < 10; i++) {
@@ -175,7 +181,7 @@ class LocalCacheTest {
             }
 
             // Give k2..k9 a strictly later last-access time than k0 and k1.
-            Thread.sleep(50);
+            awaitClockTick();
             for (int i = 2; i < 10; i++) {
                 assertNotNull(cache.getOrNull("k" + i));
             }
@@ -222,14 +228,14 @@ class LocalCacheTest {
      * probed only with {@code containsKey} stay the oldest and are the ones evicted.
      */
     @Test
-    void containsKeyDoesNotProtectAnEntryFromCapacityEviction() throws Exception {
+    void containsKeyDoesNotProtectAnEntryFromCapacityEviction() {
         final LocalCache<String, String> cache = new LocalCache<>(10, 0);
         try {
             for (int i = 0; i < 10; i++) {
                 assertTrue(cache.put("k" + i, "v" + i));
             }
 
-            Thread.sleep(50);
+            awaitClockTick();
             // k2..k9 are read, which refreshes their last-access time.
             for (int i = 2; i < 10; i++) {
                 assertNotNull(cache.getOrNull("k" + i));
@@ -237,7 +243,7 @@ class LocalCacheTest {
 
             // Probed last: if containsKey refreshed access, k0 and k1 would become the newest
             // entries and k2/k3 would be evicted instead.
-            Thread.sleep(50);
+            awaitClockTick();
             assertTrue(cache.containsKey("k0"));
             assertTrue(cache.containsKey("k1"));
 
@@ -252,6 +258,11 @@ class LocalCacheTest {
         } finally {
             cache.close();
         }
+    }
+
+    private static void awaitClockTick() {
+        final long now = System.currentTimeMillis();
+        com.landawn.abacus.TestSupport.awaitCondition("pool access timestamps to advance", () -> System.currentTimeMillis() > now);
     }
 
     /**
@@ -534,6 +545,28 @@ class LocalCacheTest {
     }
 
     @Test
+    void measuredPoolWithoutALimitReportsBytesAtAdmissionUntilTheNextPut() {
+        final KeyedObjectPool<String, PoolableAdapter<ByteBuffer>> pool = PoolFactory.createKeyedObjectPool(2, 0, EvictionPolicy.LAST_ACCESS_TIME, 0L,
+                (key, wrapper) -> wrapper.value().remaining());
+        final LocalCache<String, ByteBuffer> cache = new LocalCache<>(0L, 0L, pool);
+        try {
+            final ByteBuffer value = ByteBuffer.allocate(8);
+            assertTrue(cache.put("k", value));
+            value.position(3);
+            assertSame(value, cache.getOrNull("k"));
+            assertEquals(-1, cache.stats().maxMemory());
+            assertEquals(8, cache.stats().dataSize());
+
+            assertTrue(cache.put("k", value));
+            assertEquals(5, cache.stats().dataSize());
+            cache.remove("k");
+            assertEquals(0, cache.stats().dataSize());
+        } finally {
+            cache.close();
+        }
+    }
+
+    @Test
     void statsReportsCounters() {
         final LocalCache<String, String> cache = new LocalCache<>(100, 0);
         try {
@@ -637,11 +670,151 @@ class LocalCacheTest {
 
     @Test
     @SuppressWarnings("unchecked")
+    void recursivePoolShutdownClosesTheDelegateOnce() {
+        final KeyedObjectPool<String, PoolableAdapter<String>> pool = mock(KeyedObjectPool.class);
+        final LocalCache<String, String> cache = new LocalCache<>(0, 0, pool);
+        org.mockito.Mockito.doAnswer(invocation -> {
+            cache.close();
+            return null;
+        }).when(pool).close();
+
+        cache.close();
+        assertTrue(cache.isClosed());
+        org.mockito.Mockito.verify(pool).close();
+    }
+
+    @Test
+    @SuppressWarnings("unchecked")
+    void poolShutdownCanWaitForAWorkerThatClosesTheCache() {
+        final KeyedObjectPool<String, PoolableAdapter<String>> pool = mock(KeyedObjectPool.class);
+        final LocalCache<String, String> cache = new LocalCache<>(0, 0, pool);
+        org.mockito.Mockito.doAnswer(invocation -> {
+            final FutureTask<Void> worker = new FutureTask<>(cache::close, null);
+            Thread.startVirtualThread(worker);
+            // Bound the wait so a regression cannot deadlock the test JVM.
+            worker.get(5, TimeUnit.SECONDS);
+            return null;
+        }).doNothing().when(pool).close();
+
+        cache.close();
+        assertTrue(cache.isClosed());
+        org.mockito.Mockito.verify(pool).close();
+    }
+
+    @Test
+    @SuppressWarnings("unchecked")
+    void inFlightOperationKeepsItsPoolReferenceWhenCloseDetachesIt() {
+        final KeyedObjectPool<String, PoolableAdapter<String>> pool = mock(KeyedObjectPool.class);
+        final LocalCache<String, String> cache = new LocalCache<>(0, 0, pool);
+        // Model a close between observing an open pool and dispatching the operation.
+        when(pool.isClosed()).thenAnswer(invocation -> {
+            cache.close();
+            return false;
+        });
+        final IllegalStateException closed = new IllegalStateException("pool closed");
+        when(pool.size()).thenThrow(closed);
+
+        assertSame(closed, assertThrows(IllegalStateException.class, cache::size));
+        assertTrue(cache.isClosed());
+        assertThrows(IllegalStateException.class, cache::size);
+        org.mockito.Mockito.verify(pool).size();
+    }
+
+    @Test
+    @SuppressWarnings("unchecked")
+    void shutdownDoesNotDependOnAWorkingStateProbe() {
+        final KeyedObjectPool<String, PoolableAdapter<String>> pool = mock(KeyedObjectPool.class);
+        final LocalCache<String, String> cache = new LocalCache<>(0, 0, pool);
+        when(pool.isClosed()).thenThrow(new IllegalStateException("state unavailable"));
+
+        cache.close();
+        cache.close();
+        assertTrue(cache.isClosed());
+        org.mockito.Mockito.verify(pool).close();
+        org.mockito.Mockito.verify(pool, org.mockito.Mockito.never()).isClosed();
+    }
+
+    @Test
+    @SuppressWarnings("unchecked")
+    void failedPoolCleanupDetachesAnAlreadyClosedPool() {
+        final KeyedObjectPool<String, PoolableAdapter<String>> pool = mock(KeyedObjectPool.class);
+        final LocalCache<String, String> cache = new LocalCache<>(0, 0, pool);
+        final IllegalStateException failure = new IllegalStateException("cleanup failed");
+        when(pool.isClosed()).thenReturn(true).thenThrow(new AssertionError("pool should be detached"));
+        org.mockito.Mockito.doThrow(failure).when(pool).close();
+
+        assertSame(failure, assertThrows(IllegalStateException.class, cache::close));
+        assertTrue(cache.isClosed());
+        cache.close();
+        assertThrows(IllegalStateException.class, cache::size);
+        org.mockito.Mockito.verify(pool).close();
+    }
+
+    @ParameterizedTest
+    @ValueSource(booleans = { false, true })
+    @SuppressWarnings("unchecked")
+    void failedStateCheckPreservesTheShutdownFailureAndAllowsRetry(final boolean sameFailure) {
+        final KeyedObjectPool<String, PoolableAdapter<String>> pool = mock(KeyedObjectPool.class);
+        final LocalCache<String, String> cache = new LocalCache<>(0, 0, pool);
+        final IllegalStateException failure = new IllegalStateException("shutdown failed");
+        final IllegalStateException probe = sameFailure ? failure : new IllegalStateException("state unknown");
+        when(pool.isClosed()).thenThrow(probe);
+        org.mockito.Mockito.doThrow(failure).doNothing().when(pool).close();
+
+        assertSame(failure, assertThrows(IllegalStateException.class, cache::close));
+        assertEquals(sameFailure ? 0 : 1, failure.getSuppressed().length);
+        if (!sameFailure) {
+            assertSame(probe, failure.getSuppressed()[0]);
+        }
+        cache.close();
+        assertTrue(cache.isClosed());
+        org.mockito.Mockito.verify(pool, org.mockito.Mockito.times(2)).close();
+    }
+
+    @Test
+    @SuppressWarnings("unchecked")
+    void undeclaredStateFailureDoesNotMaskTheOriginalCleanupFailure() {
+        final KeyedObjectPool<String, PoolableAdapter<String>> pool = mock(KeyedObjectPool.class);
+        final LocalCache<String, String> cache = new LocalCache<>(0, 0, pool);
+        final java.io.IOException failure = new java.io.IOException("cleanup failed");
+        final java.io.IOException probe = new java.io.IOException("state unknown");
+        // A non-Java implementation may throw a checked exception from either callback.
+        org.mockito.Mockito.doAnswer(invocation -> {
+            throw failure;
+        }).doNothing().when(pool).close();
+        when(pool.isClosed()).thenAnswer(invocation -> {
+            throw probe;
+        });
+
+        assertSame(failure, assertThrows(java.io.IOException.class, cache::close));
+        assertSame(probe, failure.getSuppressed()[0]);
+        cache.close();
+        assertTrue(cache.isClosed());
+        org.mockito.Mockito.verify(pool, org.mockito.Mockito.times(2)).close();
+    }
+
+    @Test
+    @SuppressWarnings("unchecked")
+    void closeRetriesFailedShutdownAndReleasesACustomPoolOnlyOnce() {
+        final KeyedObjectPool<String, PoolableAdapter<String>> pool = mock(KeyedObjectPool.class);
+        final LocalCache<String, String> cache = new LocalCache<>(0, 0, pool);
+        org.mockito.Mockito.doThrow(new IllegalStateException("busy")).doNothing().when(pool).close();
+
+        assertThrows(IllegalStateException.class, cache::close);
+        assertFalse(cache.isClosed());
+        cache.close();
+        cache.close();
+        assertTrue(cache.isClosed());
+        org.mockito.Mockito.verify(pool, org.mockito.Mockito.times(2)).close();
+        assertThrows(IllegalStateException.class, () -> cache.getOrNull("key"));
+    }
+
+    @Test
+    @SuppressWarnings("unchecked")
     void allDataOperationsAfterCloseThrowEvenWithPermissiveCustomPool() {
         final KeyedObjectPool<String, PoolableAdapter<String>> pool = mock(KeyedObjectPool.class);
         final LocalCache<String, String> cache = new LocalCache<>(60_000L, 30_000L, pool);
         cache.close();
-        when(pool.isClosed()).thenReturn(true);
 
         assertThrows(IllegalStateException.class, cache::keySet);
         assertThrows(IllegalStateException.class, cache::size);

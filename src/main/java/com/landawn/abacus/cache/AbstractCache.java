@@ -16,10 +16,12 @@ package com.landawn.abacus.cache;
 
 import java.util.Collections;
 import java.util.ConcurrentModificationException;
+import java.util.LinkedHashMap;
 import java.util.Map;
 import java.util.Objects;
+import java.util.concurrent.ArrayBlockingQueue;
+import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
-import java.util.concurrent.LinkedBlockingQueue;
 import java.util.concurrent.RejectedExecutionException;
 import java.util.concurrent.ThreadFactory;
 import java.util.concurrent.ThreadPoolExecutor;
@@ -32,26 +34,21 @@ import com.landawn.abacus.annotation.MayReturnNull;
 import com.landawn.abacus.util.AsyncExecutor;
 import com.landawn.abacus.util.ContinuableFuture;
 import com.landawn.abacus.util.IOUtil;
-import com.landawn.abacus.util.MoreExecutors;
 import com.landawn.abacus.util.N;
 import com.landawn.abacus.util.Properties;
 import com.landawn.abacus.util.u.Optional;
 
 /**
- * Abstract base class for all cache implementations providing common functionality.
- * Implements the asynchronous operations, property management, and default
- * behaviors defined in the {@link Cache} interface, and serves as the foundation
- * for all concrete cache implementations in the framework.
+ * Base class for caches that implement synchronous data access. {@link #get(Object)} wraps
+ * {@link #getOrNull(Object)} in an {@link Optional}, and {@link #put(Object, Object)} forwards
+ * the configured default timings. Subclasses determine which expiration settings they support.
  *
- * <p>Key features provided:
- * <ul>
- * <li>Asynchronous operation implementations using a shared thread pool. Each one only submits a
- *     task: argument validation and the closed-state check run inside that task, so their exceptions
- *     complete the returned future exceptionally instead of being thrown by the call.</li>
- * <li>Default TTL and idle time management.</li>
- * <li>Property bag for custom configuration.</li>
- * <li>{@link Optional}-based wrapper methods.</li>
- * </ul>
+ * <p>The asynchronous methods submit the corresponding synchronous operation to a shared,
+ * bounded executor. Argument validation and the closed-state check run on a worker. A
+ * rejected submission fails immediately, while a failed operation completes its future
+ * exceptionally. An asynchronous continuation on the returned future makes a separate
+ * submission and can be rejected even when the original task was accepted. Closing one
+ * cache does not shut down the shared executor.
  *
  * <p>Subclasses must implement:
  * <ul>
@@ -66,25 +63,9 @@ import com.landawn.abacus.util.u.Optional;
  * <li>{@link #isClosed()} - state check.</li>
  * </ul>
  *
- * <p>Example of extending this class:
- * <pre>{@code
- * public class MyCache<K, V> extends AbstractCache<K, V> {
- *     private final Map<K, V> storage = new ConcurrentHashMap<>();
- *     
- *     @Override
- *     public V getOrNull(K key) {
- *         return storage.get(key);
- *     }
- *     
- *     @Override
- *     public boolean put(K key, V value, long liveTime, long maxIdleTime) {
- *         storage.put(key, value);
- *         // Handle expiration logic
- *         return true;
- *     }
- *     // ... implement other abstract methods
- * }
- * }</pre>
+ * <p>Subclasses should coordinate shutdown with concurrent access, document resource
+ * ownership, and keep {@link #close()} idempotent. The property map is independent of the
+ * stored entries and remains available after closure.
  *
  * @param <K> the key type
  * @param <V> the value type
@@ -94,15 +75,33 @@ import com.landawn.abacus.util.u.Optional;
  */
 public abstract class AbstractCache<K, V> implements Cache<K, V> {
 
+    private static final ThreadGroup CACHE_THREADS = createCacheThreadGroup();
+
+    private static ThreadGroup createCacheThreadGroup() {
+        // Even the thread that first loads this class may belong to a short-lived application.
+        // A parent group's interrupt() reaches all descendants, so use a sibling of application groups.
+        ThreadGroup root = Thread.currentThread().getThreadGroup();
+        while (root.getParent() != null) {
+            root = root.getParent();
+        }
+        return new ThreadGroup(root, "abacus-cache");
+    }
+
+    static Thread.Builder.OfPlatform cacheThread() {
+        // Pools create workers lazily on arbitrary submitters, including after idle reclamation.
+        return Thread.ofPlatform().group(CACHE_THREADS).priority(Thread.NORM_PRIORITY).inheritInheritableThreadLocals(false);
+    }
+
     /**
-     * Shared async executor used by all cache implementations.
-     * Configured with a thread pool sized based on CPU cores to efficiently
-     * handle asynchronous cache operations without overwhelming the system.
-     * Core pool size is {@code max(64, CPU_CORES * 8)} and the configured maximum is
-     * {@code max(128, CPU_CORES * 16)}; because the work queue is unbounded, the pool never
-     * grows beyond the core size (the maximum is effectively unused). Below the core size every
-     * submission starts a new thread even when others are idle, so strictly sequential asynchronous
-     * calls can also grow the pool to that size. Idle threads are reclaimed after 180 seconds.
+     * Shared executor for asynchronous operations and off-heap pressure eviction.
+     * Up to eight workers per processor (minimum 64, maximum 256) can run concurrently.
+     * Once another 1,024 tasks are queued, submission throws {@link RejectedExecutionException}
+     * immediately. This bounds the number of pending operations retaining keys, values and caches.
+     * Applications should also limit outstanding work according to the size of their values.
+     * Neither the workers nor the shutdown hook inherit the creating thread's
+     * {@link InheritableThreadLocal} values. Workers run at normal priority in a dedicated
+     * thread group so interrupting a submitter's application group does not interrupt shared work.
+     * Idle threads are reclaimed after 180 seconds.
      * Worker threads are daemon threads and the pool is shut down
      * by a JVM exit hook, so an application that only used async cache operations can
      * still exit normally. That hook stops accepting new tasks and then waits up to 120 seconds
@@ -127,33 +126,49 @@ public abstract class AbstractCache<K, V> implements Cache<K, V> {
      *
      * @return the executor used by asynchronous cache operations
      */
-    private static AsyncExecutor createAsyncExecutor() {
-        final ThreadPoolExecutor threadPoolExecutor = new ThreadPoolExecutor(//
-                N.max(64, IOUtil.CPU_CORES * 8), // coreThreadPoolSize
-                N.max(128, IOUtil.CPU_CORES * 16), // maxThreadPoolSize
-                180L, TimeUnit.SECONDS, new LinkedBlockingQueue<>());
+    static AsyncExecutor createAsyncExecutor() {
+        final ThreadPoolExecutor pool = createAsyncPool(Math.clamp(IOUtil.CPU_CORES * 8, 64, 256));
+        registerShutdownHook(pool, "abacus-cache-shutdown");
+        return new AsyncExecutor(Executors.unconfigurableExecutorService(pool));
+    }
 
-        threadPoolExecutor.allowCoreThreadTimeOut(true);
+    static ThreadPoolExecutor createAsyncPool(final int workers) {
+        final ThreadFactory factory = cacheThread().daemon().name("abacus-cache-", 0).factory();
+        // Never block a submitter or run a rejected task inline. Off-heap eviction can be
+        // submitted while the caller holds cache locks that the task itself needs.
+        final ThreadPoolExecutor pool = new ThreadPoolExecutor(workers, workers, 180L, TimeUnit.SECONDS, new ArrayBlockingQueue<>(1024), factory);
+        pool.allowCoreThreadTimeOut(true);
+        return pool;
+    }
 
-        // Daemon threads + delayed-shutdown JVM exit hook: idle pool threads must not
-        // prevent the JVM from exiting after the application finishes. If AbstractCache is
-        // first loaded during JVM shutdown (with abacus-common already initialized; see the
-        // Javadoc), addShutdownHook throws IllegalStateException: fall back to daemon threads
-        // without a hook so this class's initialization still succeeds.
+    /**
+     * Requests an orderly shutdown of a shared daemon executor at JVM exit and waits up to
+     * 120 seconds for its tasks. Registration is skipped if JVM shutdown has started.
+     * Use this only for application-wide executors because the hook holds a strong reference
+     * to the executor until exit.
+     *
+     * @param executor the executor to shut down
+     * @param name the shutdown hook's nonblank thread name
+     * @throws IllegalArgumentException if the executor is null or the name is null or blank
+     */
+    static void registerShutdownHook(final ExecutorService executor, final String name) {
+        N.checkArgNotNull(executor, "executor");
+        N.checkArgument(name != null && !name.isBlank(), "Shutdown hook name must not be blank");
+
+        // A hook stays reachable until JVM exit. Using the default thread factory here would
+        // pin the initializing request even though the pool's own workers are isolated.
+        final Thread hook = cacheThread().name(name).unstarted(() -> {
+            executor.shutdown();
+            try {
+                executor.awaitTermination(120, TimeUnit.SECONDS);
+            } catch (final InterruptedException e) {
+                Thread.currentThread().interrupt();
+            }
+        });
         try {
-            return new AsyncExecutor(MoreExecutors.getExitingExecutorService(threadPoolExecutor));
+            Runtime.getRuntime().addShutdownHook(hook);
         } catch (final IllegalStateException e) {
-            // Required, not defensive: abacus-common's MoreExecutors.getExitingExecutorService is
-            // failure-atomic and restores the executor's original (non-daemon) thread factory when
-            // registering the hook fails, so the daemon factory must be installed here.
-            final ThreadFactory backingFactory = threadPoolExecutor.getThreadFactory();
-            threadPoolExecutor.setThreadFactory(runnable -> {
-                final Thread thread = backingFactory.newThread(runnable);
-                thread.setDaemon(true);
-                return thread;
-            });
-
-            return new AsyncExecutor(Executors.unconfigurableExecutorService(threadPoolExecutor));
+            // Shutdown has already started. The daemon workers cannot delay JVM exit.
         }
     }
 
@@ -163,9 +178,12 @@ public abstract class AbstractCache<K, V> implements Cache<K, V> {
      * Backed by a synchronized map so property operations through this cache or the live view
      * returned by {@link #getProperties()} are serialized. The custom wrapper below also delegates
      * compound {@link java.util.Map} operations such as {@code putIfAbsent}, {@code compute}, and
-     * {@code merge} directly to that synchronized map. Copying and string formatting traverse
-     * the map under the same lock. Individual operations on the live
-     * collection views are synchronized too, but iterators, spliterators, and streams obtained from
+     * {@code merge} directly to that synchronized map. Formatting, hashing, map equality,
+     * and {@code containsValue} use shallow snapshots to keep value callbacks outside
+     * the map lock. Conditional removals and replacements also compare values outside
+     * the lock, then verify the mapping before changing it. Individual operations on the live
+     * collection views are synchronized too,
+     * but iterators, spliterators, and streams obtained from
      * those views are not safe while another thread mutates the properties because the backing
      * map's mutex is internal.
      * Use {@link Properties#copy()} to obtain a stable snapshot for traversal.
@@ -173,9 +191,8 @@ public abstract class AbstractCache<K, V> implements Cache<K, V> {
     protected final Properties<String, Object> properties = new SynchronizedProperties<>();
 
     /**
-     * A {@link Properties} implementation whose entire {@link java.util.Map} surface delegates
-     * compound/default operations to one synchronized backing map. Traversals implemented by
-     * {@code Properties} itself also need synchronization or a snapshot of that map.
+     * A {@link Properties} implementation backed by one synchronized map. Traversals
+     * implemented by {@code Properties} itself also need synchronization or a snapshot.
      */
     private static final class SynchronizedProperties<K, V> extends Properties<K, V> {
 
@@ -184,28 +201,37 @@ public abstract class AbstractCache<K, V> implements Cache<K, V> {
         }
 
         @Override
-        public V putIfAbsent(final K key, final V value) {
-            return values.putIfAbsent(key, value);
-        }
-
-        @Override
-        public V getOrDefault(final Object key, final V defaultValue) {
-            return values.getOrDefault(key, defaultValue);
-        }
-
-        @Override
         public boolean remove(final Object key, final Object value) {
-            return values.remove(key, value);
-        }
-
-        @Override
-        public V replace(final K key, final V value) {
-            return values.replace(key, value);
+            return updateIfEqual(key, value, () -> values.remove(key));
         }
 
         @Override
         public boolean replace(final K key, final V oldValue, final V newValue) {
-            return values.replace(key, oldValue, newValue);
+            return updateIfEqual(key, oldValue, () -> values.put(key, newValue));
+        }
+
+        private boolean updateIfEqual(final Object key, final Object expected, final Runnable update) {
+            // The synchronized map's conditional methods call equals under its lock. A value
+            // can itself be another cache's property bag, so comparing it there risks deadlock.
+            for (;;) {
+                final V observed = values.get(key);
+                if (!Objects.equals(observed, expected)) {
+                    return false;
+                }
+
+                synchronized (values) {
+                    // Another writer may have changed the mapping during the comparison.
+                    // Retry on a different reference and distinguish absence from a stored null.
+                    if (values.get(key) != observed) {
+                        continue;
+                    }
+                    if (observed == null && !values.containsKey(key)) {
+                        return false;
+                    }
+                    update.run();
+                    return true;
+                }
+            }
         }
 
         /**
@@ -307,18 +333,47 @@ public abstract class AbstractCache<K, V> implements Cache<K, V> {
                 return;
             }
 
-            // Snapshot another SynchronizedProperties outside our own monitor: Collections.synchronizedMap
-            // iterates m.entrySet() while holding this.values, which would either traverse m.values without
-            // m's lock (via Properties.entrySet) or risk an AB-BA monitor deadlock if it locked both.
-            final Map<? extends K, ? extends V> source = (m instanceof final SynchronizedProperties<? extends K, ? extends V> sp) ? sp.copy() : m;
-            values.putAll(source);
+            // A synchronized source can be hidden behind an unmodifiable view. Call its
+            // forEach outside our monitor so it can lock its own traversal without nesting locks.
+            final Map<K, V> snapshot = LinkedHashMap.newLinkedHashMap(m.size());
+            m.forEach(snapshot::put);
+            values.putAll(snapshot);
         }
 
         @Override
         public Properties<K, V> copy() {
             synchronized (values) {
-                return Properties.create(values);
+                return super.copy();
             }
+        }
+
+        // A value's equality check can acquire an application lock, even when
+        // the value is the search argument. Copy only the value references for a scan.
+        @Override
+        public boolean containsValue(final Object value) {
+            if (value == null) {
+                return values.containsValue(null);
+            }
+
+            for (final Object stored : values.values().toArray()) {
+                if (Objects.equals(value, stored)) {
+                    return true;
+                }
+            }
+            return false;
+        }
+
+        // Empty property bags are common. Avoid allocating a map or a Properties wrapper
+        // for them while keeping all value callbacks outside the backing map's monitor.
+        private Map<K, V> snapshot() {
+            synchronized (values) {
+                return values.isEmpty() ? Collections.emptyMap() : new LinkedHashMap<>(values);
+            }
+        }
+
+        @Override
+        public int hashCode() {
+            return snapshot().hashCode();
         }
 
         @Override
@@ -331,19 +386,21 @@ public abstract class AbstractCache<K, V> implements Cache<K, V> {
                 return false;
             }
 
-            // Snapshot a peer SynchronizedProperties before acquiring this.values so concurrent symmetric
-            // p1.equals(p2) and p2.equals(p1) calls cannot AB-BA deadlock on the two internal monitors.
-            final Map<?, ?> target = (other instanceof final SynchronizedProperties<?, ?> sp) ? sp.copy() : other;
-            synchronized (values) {
-                return values.equals(target);
-            }
+            // Capture the two bags separately, without ever nesting their locks.
+            return snapshot().equals(other instanceof final SynchronizedProperties<?, ?> sp ? sp.snapshot() : other);
         }
 
         @Override
         public String toString() {
-            synchronized (values) {
-                return super.toString();
+            final int size = values.size();
+            if (size == 0) {
+                return "{}";
             }
+
+            // Preserve Map.toString's direct self-reference marker on the detached map.
+            final Map<K, Object> snapshot = LinkedHashMap.newLinkedHashMap(size);
+            values.forEach((key, value) -> snapshot.put(key, value == this ? snapshot : value));
+            return snapshot.toString();
         }
     }
 
@@ -444,6 +501,7 @@ public abstract class AbstractCache<K, V> implements Cache<K, V> {
      *
      * @throws IllegalStateException {@inheritDoc}
      * @throws IllegalArgumentException {@inheritDoc}
+     * @throws RejectedExecutionException {@inheritDoc}
      * @throws RuntimeException if the delegated cache operation propagates a backend write, serialization, or cache callback failure
      * @throws StackOverflowError if Kryo serialization in the delegated put (a Kryo-backed distributed client,
      *         or an off-heap cache's default serializer) encounters a cycle made only of collections, maps, or
@@ -622,9 +680,15 @@ public abstract class AbstractCache<K, V> implements Cache<K, V> {
      * {@inheritDoc}
      *
      * <p>This base implementation returns the {@link #properties} instance held by this cache.
-     * Individual map operations, including compound operations such as {@code putAll}, {@code compute},
-     * {@code merge}, {@code copy}, {@code equals}, and {@code toString}, are synchronized (peer
-     * {@code SynchronizedProperties} instances are snapshotted first to avoid lock-ordering cycles).
+     * Individual map operations are synchronized. Bulk updates read the source into a temporary
+     * snapshot before locking the destination. Equality, hashing, formatting, and
+     * {@code containsValue} take shallow snapshots before invoking methods on property values.
+     * Comparing two cache property bags takes a separate snapshot of each.
+     * Conditional {@code remove} and {@code replace} compare values outside the lock and
+     * may repeat the comparison if another writer changes the mapping.
+     * Callbacks passed to {@code compute}, {@code merge},
+     * {@code forEach} and related methods run under the map lock, as can callbacks on live
+     * collection views. Keep them short and avoid acquiring other locks in them.
      * Iterators, spliterators, and streams obtained from
      * {@code keySet()}, {@code values()}, or {@code entrySet()} are not safe during concurrent
      * mutation because the synchronized backing map's mutex is not exposed; call

@@ -28,38 +28,21 @@ import com.landawn.abacus.annotation.UnsupportedOperation;
 import com.landawn.abacus.util.N;
 
 /**
- * A wrapper implementation that adapts Ehcache 3.x to the Abacus
- * {@link com.landawn.abacus.cache.Cache Cache} interface.
- * Ehcache is a widely-used, standards-based caching library for Java with support for
- * multiple tiers of storage (on-heap, off-heap, disk) and enterprise features.
- * This class provides a bridge between Ehcache's API and the standardized Cache interface,
- * allowing Ehcache to be used seamlessly within the Abacus caching framework.
+ * Adapts an Ehcache 3.x instance to the Abacus {@link com.landawn.abacus.cache.Cache Cache}
+ * interface. A configured loader can supply missing values on reads. Closing the wrapper
+ * releases its reference to the cache and leaves the entries and manager intact.
  *
- * <p>
- * <b>&#9888;&#65039; Expiration arguments are ignored:</b> This wrapper does not forward the
- * {@code liveTime} and {@code maxIdleTime} parameters in {@link #put(Object, Object, long, long)}.
- * Configure an {@link org.ehcache.expiry.ExpiryPolicy} when building the Ehcache instance instead;
- * that policy can choose different expiration durations for different entries.
+ * <p>Configure an {@link org.ehcache.expiry.ExpiryPolicy} on the Ehcache builder to control
+ * each entry's lifetime. The wrapper ignores the {@code liveTime} and {@code maxIdleTime}
+ * arguments to {@link #put(Object, Object, long, long)}.
  *
- * <p>
- * Ehcache features available through the underlying instance (bulk operations and {@code putIfAbsent}
- * are surfaced directly by this wrapper; the remaining capabilities are configured on the Ehcache
- * instance you pass in):
- * <ul>
- * <li>Multi-tier storage (on-heap, off-heap, disk)</li>
- * <li>Cache-through and cache-aside patterns with loaders/writers</li>
- * <li>Bulk operations ({@code getAll}, {@code putAll}, {@code removeAll})</li>
- * <li>Atomic operations like putIfAbsent</li>
- * <li>JSR-107 (JCache) compliance (through Ehcache's separate JCache provider; this wrapper itself
- *     takes a native {@code org.ehcache.Cache}, not a {@code javax.cache.Cache})</li>
- * </ul>
+ * <p>The adapter also exposes {@link #putIfAbsent(Object, Object)}, {@link #getAll(Set)},
+ * {@link #putAll(Map)} and {@link #removeAll(Set)}. To obtain statistics, use the
+ * {@code StatisticsService} registered on the owning {@code CacheManager}.
  *
- * <p><b>No {@code stats()} method (by design):</b> unlike {@link LocalCache} and {@link CaffeineCache},
- * this wrapper does not expose a {@link CacheStats} snapshot. Ehcache 3.x statistics are produced by a
- * {@code StatisticsService} registered on the {@code CacheManager}, not by the {@code org.ehcache.Cache}
- * instance this wrapper holds, and the wrapper also cannot report entry count (see {@link #size()}).
- * A fabricated all-zero snapshot would be misleading, so {@code stats()} is intentionally omitted; obtain
- * statistics through the Ehcache {@code StatisticsService} on your {@code CacheManager} if required.
+ * <p>Keep the input collections and their contents stable until a bulk call returns.
+ * The wrapper checks for nulls before passing the same collection to Ehcache. This avoids
+ * copying the entire batch. A loader or writer failure may leave partial results.
  *
  * <p><b>Application-wide usage example:</b>
  * <pre>{@code
@@ -74,9 +57,13 @@ import com.landawn.abacus.util.N;
  *
  * // Wrap with Abacus Cache interface
  * Ehcache<String, Person> cache = new Ehcache<>(ehcache);
- * Person person = new Person();
- * cache.put("key1", person, 0, 0);   // TTL params ignored, use cache-level config
- * Person retrieved = cache.getOrNull("key1");
+ * try {
+ *     cache.put("key1", new Person());
+ *     Person retrieved = cache.getOrNull("key1");
+ * } finally {
+ *     cache.close();
+ *     cacheManager.close();   // Only the manager's owner should do this.
+ * }
  * }</pre>
  *
  * @param <K> the type of keys used to identify cache entries
@@ -140,10 +127,9 @@ public class Ehcache<K, V> extends AbstractCache<K, V> {
      * }</pre>
      *
      * @param key the cache key whose associated value is to be returned (must not be {@code null})
-     * @return the value associated with the specified key, or {@code null} if not found, expired, or evicted.
-     *         Without a cache loader, Ehcache's default (robust) resilience strategy also turns an internal
-     *         store failure ({@code StoreAccessException}) into {@code null} instead of throwing; with a
-     *         loader, that strategy answers from the loader instead
+     * @return the cached or loaded value, or {@code null} if neither is available.
+     *         On an internal {@code StoreAccessException}, Ehcache's default resilience
+     *         strategy consults the loader when configured and otherwise returns {@code null}
      * @throws IllegalStateException if the cache has been closed, or if the underlying Ehcache instance is not
      *         available (for example, it was removed from or closed with its {@code CacheManager})
      * @throws IllegalArgumentException if {@code key} is {@code null}
@@ -221,9 +207,9 @@ public class Ehcache<K, V> extends AbstractCache<K, V> {
 
     /**
      * Removes the mapping for a key from the cache if it is present.
-     * This operation is idempotent - removing a non-existent key leaves the cache unchanged and does
-     * not throw. If a cache writer is configured, a delete for that key is still issued to it
-     * (synchronously with write-through; queued and delivered later with write-behind).
+     * A configured writer receives a delete even for a missing key. A write-through failure
+     * propagates to this caller or, for {@link #asyncRemove(Object)}, through its future.
+     * Write-behind queues the delete for later delivery, so completion only confirms submission.
      *
      * <p><b>Thread Safety:</b> This method is thread-safe. Ehcache guarantees thread-safe
      * concurrent removal of cache entries.
@@ -232,8 +218,8 @@ public class Ehcache<K, V> extends AbstractCache<K, V> {
      * <pre>{@code
      * Ehcache<String, User> cache = new Ehcache<>(ehcache);
      * cache.put("userId123", user, 0, 0);   // returns true; seeds an entry
-     * cache.remove("userId123");            // entry removed; getOrNull("userId123") now returns null
-     * cache.remove("absent");               // idempotent: removing a missing key is a no-op (no exception)
+     * cache.remove("userId123");            // a later read may invoke a loader
+     * cache.remove("absent");               // a configured writer still receives a delete
      *
      * cache.remove(null);             // throws IllegalArgumentException (null key)
      * }</pre>
@@ -294,21 +280,16 @@ public class Ehcache<K, V> extends AbstractCache<K, V> {
     }
 
     /**
-     * Atomically puts a value if the key is not already present.
-     * This operation is atomic and thread-safe, ensuring that concurrent operations
-     * maintain consistency. If the key already exists, the existing value is returned
-     * unchanged. A configured cache loader may supply that existing value even on a cache miss.
-     * Expiration, eviction, and resilience policies still apply, so this operation alone does not
-     * guarantee exclusive locking or exactly-once initialization of external resources.
-     *
-     * <p><b>Note:</b> This is an Ehcache-specific method not present in the base Cache interface,
-     * leveraging Ehcache's native atomic operations for optimal performance.
+     * Delegates to Ehcache's atomic {@code putIfAbsent}. A cache miss can trigger a load.
+     * If the loader supplies a value, Ehcache returns it without writing the candidate.
+     * Expiration, eviction, and resilience policies still apply, so this operation alone
+     * cannot guarantee exclusive locking or exactly-once initialization of external resources.
      *
      * <p><b>Usage Examples:</b>
      * <pre>{@code
      * Ehcache<String, User> cache = new Ehcache<>(ehcache);
      *
-     * // First insert: key absent, value is stored and null is returned
+     * // Without a loader and assuming the entry is retained
      * User previous = cache.putIfAbsent("user:123", newUser);   // returns null; newUser is stored
      *
      * // Second insert for the same key: existing value returned, cache left unchanged
@@ -321,11 +302,10 @@ public class Ehcache<K, V> extends AbstractCache<K, V> {
      *
      * @param key the cache key with which the specified value is to be associated (must not be {@code null})
      * @param value the cache value to be associated with the specified key (must not be {@code null}; this wrapper rejects {@code null} values with {@code IllegalArgumentException})
-     * @return the previous value associated with the specified key, or {@code null} if there was no live
-     *         mapping. {@code null} does not by itself prove that {@code value} was retained: as with
-     *         {@link #put(Object, Object, long, long)}, a zero creation duration from the configured
-     *         {@code ExpiryPolicy}, or a store failure handled by Ehcache's default (robust) resilience
-     *         strategy, also yields {@code null} without retaining the value
+     * @return the existing or loaded value, or {@code null} if neither was available.
+     *         A {@code null} result does not guarantee retention. A zero creation duration
+     *         from the configured {@code ExpiryPolicy} or a store failure handled by
+     *         Ehcache's default resilience strategy can also yield {@code null}
      * @throws IllegalStateException if the cache has been closed, or if the underlying Ehcache instance is not
      *         available (for example, it was removed from or closed with its {@code CacheManager})
      * @throws IllegalArgumentException if {@code key} or {@code value} is {@code null}
@@ -465,25 +445,22 @@ public class Ehcache<K, V> extends AbstractCache<K, V> {
 
         N.checkArgNotNull(entries, cs.entries);
 
-        if (!entries.isEmpty()) {
-            entries.forEach((key, value) -> {
-                if (key == null) {
-                    throw new IllegalArgumentException("null key is found in entries");
-                }
+        entries.forEach((key, value) -> {
+            if (key == null) {
+                throw new IllegalArgumentException("null key is found in entries");
+            }
 
-                if (value == null) {
-                    throw new IllegalArgumentException("null value is found in entries");
-                }
-            });
-        }
+            if (value == null) {
+                throw new IllegalArgumentException("null value is found in entries");
+            }
+        });
 
         cache.putAll(entries);
     }
 
     /**
      * Removes multiple keys from the cache in a single bulk call.
-     * Ehcache's built-in stores still process the keys one at a time. The operation is idempotent -
-     * non-existent keys leave the cache unchanged and do not cause an exception.
+     * Ehcache's built-in stores still process the keys one at a time. Absence alone is not an error.
      *
      * <p>A configured cache writer receives a delete for every requested key, including keys that
      * are not present. How the deletes arrive depends on its Ehcache configuration:
@@ -514,8 +491,8 @@ public class Ehcache<K, V> extends AbstractCache<K, V> {
      *
      * Set<String> keysToRemove = Set.of("user:1", "user:2");
      * cache.removeAll(keysToRemove);                 // both entries removed
-     * cache.getOrNull("user:1");                     // returns null
-     * cache.removeAll(Set.of("absent"));             // idempotent: non-existent keys are ignored (no exception)
+     * cache.getOrNull("user:1");                     // returns null unless a loader supplies a value
+     * cache.removeAll(Set.of("absent"));             // a configured writer still receives a delete
      *
      * cache.removeAll(null);                         // throws IllegalArgumentException (null keys)
      * }</pre>
@@ -539,22 +516,8 @@ public class Ehcache<K, V> extends AbstractCache<K, V> {
     }
 
     /**
-     * Returns the set of keys in the cache.
-     * This operation is not supported by the Ehcache wrapper because Ehcache 3.x does not provide
-     * an efficient API for retrieving all keys. Key iteration would require materializing all keys
-     * from potentially multiple storage tiers (on-heap, off-heap, disk), which could be extremely
-     * expensive in terms of memory and performance. For distributed or disk-backed caches, this
-     * operation would require scanning entire storage tiers.
-     *
-     * <p><b>Why Not Supported:</b>
-     * <ul>
-     * <li>Ehcache 3.x only offers entry iteration ({@code Iterable<Cache.Entry>}), which would
-     *     require a full O(n) scan of all storage tiers to materialize a key set</li>
-     * <li>Multi-tier storage makes key enumeration prohibitively expensive</li>
-     * <li>Memory overhead of materializing all keys could exceed available heap</li>
-     * <li>For disk/distributed tiers, full scans would severely impact performance</li>
-     * <li>Inconsistent with Ehcache's design philosophy of avoiding full cache scans</li>
-     * </ul>
+     * Key enumeration is unsupported. Building a key set would require scanning the
+     * storage tiers and retaining all keys in heap memory.
      *
      * <p><b>Alternatives:</b> Use the underlying Ehcache entry iterator when a scan is acceptable,
      * or a cache implementation that supports key iteration (such as {@link LocalCache}).
@@ -580,21 +543,8 @@ public class Ehcache<K, V> extends AbstractCache<K, V> {
     }
 
     /**
-     * Returns the number of entries in the cache.
-     * This operation is not supported by the Ehcache wrapper because Ehcache 3.x does not provide
-     * a size() method or equivalent API to efficiently count cache entries. Computing the size would
-     * require a full traversal of Ehcache's entry iterator across all storage tiers (on-heap,
-     * off-heap, and disk) and would be prohibitively expensive for large caches.
-     *
-     * <p><b>Why Not Supported:</b>
-     * <ul>
-     * <li>Ehcache 3.x API does not provide a size(), count(), or estimatedSize() method</li>
-     * <li>Multi-tier storage (on-heap, off-heap, disk) makes accurate counting complex</li>
-     * <li>The only alternative is the entry iterator ({@code Iterable<Cache.Entry>}), and a full
-     *     iteration of all storage tiers would be prohibitively expensive</li>
-     * <li>For disk-backed or distributed caches, counting could require extensive I/O operations</li>
-     * <li>Result would be stale immediately in highly concurrent scenarios</li>
-     * </ul>
+     * Size reporting is unsupported. Ehcache 3.x has no native entry count and a full
+     * scan can require disk I/O.
      *
      * <p><b>Alternatives:</b> Use a cache implementation that supports size reporting (such as
      * {@link LocalCache} or {@link CaffeineCache}), or query Ehcache's {@code StatisticsService}
@@ -636,7 +586,7 @@ public class Ehcache<K, V> extends AbstractCache<K, V> {
      * Ehcache<String, User> cache = new Ehcache<>(ehcache);
      * cache.put("userId123", user, 0, 0);  // returns true; seeds an entry
      * cache.clear();                       // removes all entries from the cache
-     * cache.getOrNull("userId123");        // returns null
+     * cache.getOrNull("userId123");        // returns null unless a loader supplies a value
      * }</pre>
      *
      * @throws IllegalStateException if the cache has been closed, or if the underlying Ehcache instance is not
@@ -697,7 +647,7 @@ public class Ehcache<K, V> extends AbstractCache<K, V> {
      * Ehcache<String, User> cache = new Ehcache<>(ehcache);
      * boolean closed = cache.isClosed();   // returns false (freshly created)
      * if (!cache.isClosed()) {
-     *     User user = cache.getOrNull("userId123");   // safe to use while the cache is open
+     *     User user = cache.getOrNull("userId123");   // the wrapper or manager could close concurrently
      * }
      *
      * cache.close();                       // deliberately retire the application wrapper early
@@ -736,7 +686,7 @@ public class Ehcache<K, V> extends AbstractCache<K, V> {
 
     private Cache<K, V> openCache() throws IllegalStateException {
         assertNotClosed();
-
+        // close() can detach the delegate between the overridable check and this read.
         final Cache<K, V> cache = cacheImpl;
         if (cache == null) {
             throw new IllegalStateException("This cache has been closed");

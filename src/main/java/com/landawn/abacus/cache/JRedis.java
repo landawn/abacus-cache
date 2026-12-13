@@ -18,8 +18,10 @@ import java.net.InetSocketAddress;
 import java.util.ArrayList;
 import java.util.HashMap;
 import java.util.IdentityHashMap;
+import java.util.Iterator;
 import java.util.List;
 import java.util.Map;
+import java.util.function.Function;
 import java.util.zip.CRC32;
 
 import com.landawn.abacus.logging.Logger;
@@ -30,6 +32,7 @@ import redis.clients.jedis.HostAndPort;
 import redis.clients.jedis.JedisClientConfig;
 import redis.clients.jedis.RedisClient;
 import redis.clients.jedis.UnifiedJedis;
+import redis.clients.jedis.exceptions.JedisException;
 
 /**
  * A Redis-based distributed cache client implementation using Jedis with client-side sharding.
@@ -50,12 +53,15 @@ import redis.clients.jedis.UnifiedJedis;
  *   <li>Millisecond-precision TTL support via {@code SET ... PX}</li>
  * </ul>
  *
- * <p><b>Serialization &amp; Counters:</b> Values are encoded with a shared {@code KryoParser} without
- * object-reference tracking (cyclic object graphs fail with {@code KryoException} or
- * {@link StackOverflowError}, and shared references are duplicated). Keys are UTF-8 encoded, rejecting
- * unpaired UTF-16 surrogates. Counter keys ({@code incr}/{@code decr}, which auto-initialize missing
- * keys to {@code 0} and allow negative results) store raw ASCII digits and must not be mixed with
- * {@code put}/{@code get} object keys; read counters back with {@code incr(key, 0)}.
+ * <p><b>Serialization and counters.</b> Values use Kryo without reference tracking. Cache acyclic
+ * graphs only. The default parser preserves nanosecond timestamps and supports {@link java.util.UUID}
+ * without opening {@code java.util} to reflection. The parser reads the previous default formats.
+ * It honors existing global UUID registrations and custom timestamp serializers. Complete the
+ * same global registrations on each node before using any default cache codec and keep them
+ * stable for as long as cached data can be read.
+ * Upgrade all readers before writing UUIDs or sub-millisecond timestamps, or use a fresh prefix.
+ * Counters use decimal strings and need separate keys from serialized objects.
+ * {@code incr(key, 0)} reads a counter and creates it without expiration if missing.
  *
  * <p><b>Sharding:</b> Each configured {@code host:port} becomes an independent shard backed by its
  * own {@link RedisClient}. A key is routed to a shard by hashing its UTF-8 bytes with CRC-32
@@ -72,21 +78,22 @@ import redis.clients.jedis.UnifiedJedis;
  * consumes the calling thread's interrupt status during a pool wait, this client restores the interrupt
  * flag before propagating the exception, and {@link #disconnect()} keeps a status that was set when it
  * was called although closing the shard pools can clear it.
- * Instances are intended to be long-lived and application-scoped; optionally call
- * {@link #disconnect()} once during application shutdown rather than around each cache use.
+ * Share one client and call {@link #disconnect()} at application shutdown. Disconnect rejects
+ * new commands immediately. If a command is in flight, the last command closes the pools.
  *
- * <p><b>Connection pooling:</b> Each shard's {@link RedisClient} uses the default connection pool
- * configuration (Apache Commons Pool): at most 8 connections per shard, and a command that finds
- * all of them in use waits, with no time limit, until one is returned. Each shard's pool object
+ * <p><b>Connection pooling:</b> Each shard's {@link RedisClient} uses up to 8 connections.
+ * When all are in use, the pool waits up to the configured timeout for a returned connection.
+ * Each shard's pool object
  * (and its idle-eviction task) is created eagerly during construction. Because no RESP protocol
  * version is configured, Jedis also probes each shard once while building its client: it borrows
  * one pooled connection (performing the protocol handshake) and returns it to the pool, so
  * constructing a {@code JRedis} contacts every server, one shard at a time. A failed probe is
- * ignored: an unreachable or unresponsive shard delays construction (by up to the connect timeout
- * plus the socket timeout) but does not fail it. Address
+ * ignored. An unreachable or unresponsive shard can delay construction without failing it.
+ * DNS resolution, separate connection attempts for each resolved address, and multiple socket
+ * reads during the handshake can together take longer than the configured timeout. Address
  * parsing (malformed {@code host:port}, invalid port) fails during construction with
  * {@link IllegalArgumentException}; an unresolvable hostname, however, does NOT fail construction:
- * its probe fails at once, without a connection attempt or a timeout, and, like an unreachable
+ * its probe fails after name resolution, without a connection attempt, and, like an unreachable
  * server, it surfaces on the first operation routed to that shard.
  *
  * <p><b>Usage Examples:</b>
@@ -166,13 +173,11 @@ public class JRedis<T> extends AbstractJedisCacheClient<T> {
      * Creates a new JRedis instance with a specified timeout.
      * The server URL should contain comma- or whitespace-separated {@code host:port} pairs for one or
      * more Redis instances.
-     * The timeout applies to both connection establishment and socket read operations on every
+     * The timeout applies to pool waits, connection establishment and socket reads on every
      * shard. Data is distributed across all specified Redis instances using client-side sharding.
      *
-     * <p>The timeout bounds individual connection and socket read waits. It is not an end-to-end
-     * deadline: waiting for a pooled connection (unbounded while all of the shard's connections are
-     * in use) and serialization add time, and socket writes are not
-     * bounded by a socket read timeout.
+     * <p>Each wait has its own timeout. The waits can add up, and the socket read timeout
+     * does not cover serialization or socket writes.
      *
      * <p><b>Usage Examples:</b>
      * <pre>{@code
@@ -193,7 +198,7 @@ public class JRedis<T> extends AbstractJedisCacheClient<T> {
      * }</pre>
      *
      * @param serverUrl the Redis server URL(s) as comma- or whitespace-separated {@code host:port} pairs. Must not be {@code null}, empty, or blank.
-     * @param timeout the connection and socket timeout in milliseconds. Must be positive and must not exceed {@link Integer#MAX_VALUE} (since the underlying Jedis API accepts an {@code int} timeout).
+     * @param timeout the pool wait, connection and socket read timeout in milliseconds, from 1 to {@link Integer#MAX_VALUE}
      * @throws IllegalArgumentException if {@code serverUrl} is {@code null}, empty, blank, or contains no valid server addresses,
      *         or if {@code timeout} is not positive or exceeds {@link Integer#MAX_VALUE}
      * @throws IllegalStateException if the optional Kryo dependency is not on the classpath or cannot be initialized (checked
@@ -217,11 +222,11 @@ public class JRedis<T> extends AbstractJedisCacheClient<T> {
                 // performs a reverse DNS lookup. Reverse DNS can block startup, fail if no PTR record
                 // exists, or substitute a hostname that Jedis would then resolve again. Shard routing
                 // itself depends only on the cache-key bytes and the configured address order.
-                shardClients.add(RedisClient.builder()
+                shardClients.add(runCommand(() -> RedisClient.builder()
                         .hostAndPort(new HostAndPort(addr.getHostString(), addr.getPort()))
                         .clientConfig(clientConfig)
-                        .poolConfig(buildPoolConfig())
-                        .build());
+                        .poolConfig(buildPoolConfig(timeout))
+                        .build()));
             }
         } catch (final RuntimeException | Error e) {
             // Closing a pool can clear the interrupt status (see AbstractJedisCacheClient.disconnect()),
@@ -299,9 +304,10 @@ public class JRedis<T> extends AbstractJedisCacheClient<T> {
      * read does not block a shard with one unbounded command. Every key is read with {@code MGET},
      * even a shard's only one: a key holding a non-string value (written by another application)
      * reads as a miss here, whereas {@link #get(String)} (Redis {@code GET}) fails with
-     * {@code WRONGTYPE}.
+     * {@code WRONGTYPE}. Each batch must contain exactly one reply per requested key, including
+     * misses. The reply count is checked before decoding any value from that batch.
      *
-     * @param keyBytesByKey the private, validated snapshot mapping distinct keys to encoded key bytes
+     * @param keyBytesByKey the private, validated snapshot mapping keys to encoded bytes or the deferred marker
      * @return the found non-null values, indexed by key
      * @throws RuntimeException if routing a key, acquiring a Redis connection, or executing
      *         {@code MGET} fails, Redis rejects the command, or a returned payload cannot be decoded
@@ -314,64 +320,91 @@ public class JRedis<T> extends AbstractJedisCacheClient<T> {
             return new HashMap<>();
         }
 
-        final Map<String, T> result = HashMap.newHashMap(keyCount);
-
-        if (clients.size() == 1 && getClass() == JRedis.class) {
-            // One shard and no routing override: every key goes to the sole client, so skip grouping.
-            fetchShardBulk(clients.get(0), new ArrayList<>(keyBytesByKey.entrySet()), result);
+        // Size the result conservatively because a very large request can have few hits.
+        final Map<String, T> result = HashMap.newHashMap(Math.min(keyCount, MGET_BATCH_SIZE));
+        if (clients.size() == 1 && usesBuiltInEncoding()) {
+            // Two independent cursors over our stable insertion-ordered snapshot avoid a
+            // second list of names and an extra copy of each batch's byte-array references.
+            final var entries = keyBytesByKey.entrySet().iterator();
+            final Iterator<String> names = keyBytesByKey.keySet().iterator();
+            for (int remaining = keyCount; remaining > 0;) {
+                final byte[][] encoded = new byte[Math.min(remaining, MGET_BATCH_SIZE)][];
+                for (int i = 0; i < encoded.length; i++) {
+                    encoded[i] = bulkKeyBytes(entries.next());
+                }
+                readBatch(clients.getFirst(), encoded, names, result);
+                remaining -= encoded.length;
+            }
             return result;
         }
 
-        // The grouping runs inside runCommand, like the single-key paths' clientFor calls, so a routing
-        // override that fails with a Jedis exception carrying a consumed interrupt gets the caller's
-        // interrupt flag restored.
-        final Map<UnifiedJedis, List<Map.Entry<String, byte[]>>> byClient = runCommand(() -> groupByClient(keyBytesByKey));
+        // All keys have already been validated. Route each UTF-8 buffer once and release full
+        // batches immediately, keeping at most one partial batch per shard. A routing override
+        // can return a different client from any of the configured pools, so group by identity.
+        final Map<UnifiedJedis, MgetBatch> batches = new IdentityHashMap<>(Math.min(clients.size(), keyCount));
+        // A custom router may return thousands of clients even with one configured shard.
+        // In that case size each new batch for one key and grow it only as needed.
+        final int expectedKeys = usesBuiltInEncoding() ? Math.ceilDiv(keyCount, clients.size()) : 1;
+        final Function<UnifiedJedis, MgetBatch> newBatch = client -> new MgetBatch(client, expectedKeys);
 
-        for (final Map.Entry<UnifiedJedis, List<Map.Entry<String, byte[]>>> group : byClient.entrySet()) {
-            fetchShardBulk(group.getKey(), group.getValue(), result);
+        for (final Map.Entry<String, byte[]> entry : keyBytesByKey.entrySet()) {
+            final byte[] bytes = bulkKeyBytes(entry);
+            batches.computeIfAbsent(route(bytes), newBatch).add(entry.getKey(), bytes, result);
         }
 
+        for (final MgetBatch batch : batches.values()) {
+            batch.flush(result);
+        }
         return result;
     }
 
-    /** The most keys a single {@code MGET} carries; larger bulk reads are split into several. */
+    /** The most keys a single {@code MGET} carries. */
     static final int MGET_BATCH_SIZE = 1000;
 
-    private Map<UnifiedJedis, List<Map.Entry<String, byte[]>>> groupByClient(final Map<String, byte[]> keyBytesByKey) {
-        final Map<UnifiedJedis, List<Map.Entry<String, byte[]>>> byClient = new IdentityHashMap<>();
+    /** Names match replies by position, including nil replies for missing keys. */
+    private final class MgetBatch {
+        private final UnifiedJedis client;
+        private final List<String> keys;
+        private final List<byte[]> encoded;
 
-        for (final Map.Entry<String, byte[]> entry : keyBytesByKey.entrySet()) {
-            byClient.computeIfAbsent(clientFor(entry.getValue()), _ -> new ArrayList<>()).add(entry);
+        MgetBatch(final UnifiedJedis client, final int expectedKeys) {
+            this.client = client;
+            final int capacity = Math.min(expectedKeys, MGET_BATCH_SIZE);
+            keys = new ArrayList<>(capacity);
+            encoded = new ArrayList<>(capacity);
         }
 
-        return byClient;
-    }
+        void add(final String key, final byte[] bytes, final Map<String, T> result) {
+            keys.add(key);
+            encoded.add(bytes);
+            if (keys.size() == MGET_BATCH_SIZE) {
+                flush(result);
+            }
+        }
 
-    /**
-     * Reads one shard's keys with {@code MGET}, at most {@value #MGET_BATCH_SIZE} keys per command.
-     * {@code MGET} is used even for a single key, so a key holding a non-string value always reads as
-     * a miss, however many other requested keys share its shard (a one-key {@code GET} would fail
-     * with {@code WRONGTYPE} instead).
-     */
-    private void fetchShardBulk(final UnifiedJedis shardClient, final List<Map.Entry<String, byte[]>> shardEntries, final Map<String, T> result) {
-        final int size = shardEntries.size();
-
-        for (int from = 0; from < size; from += MGET_BATCH_SIZE) {
-            final int batchSize = Math.min(MGET_BATCH_SIZE, size - from);
-            final byte[][] rawKeys = new byte[batchSize][];
-            for (int i = 0; i < batchSize; i++) {
-                rawKeys[i] = shardEntries.get(from + i).getValue();
+        void flush(final Map<String, T> result) {
+            if (keys.isEmpty()) {
+                return;
             }
 
-            final List<byte[]> rawValues = runCommand(() -> shardClient.mget(rawKeys));
-            if (rawValues != null) {
-                final int replyCount = Math.min(batchSize, rawValues.size());
-                for (int i = 0; i < replyCount; i++) {
-                    final T decoded = decode(rawValues.get(i));
-                    if (decoded != null) {
-                        result.put(shardEntries.get(from + i).getKey(), decoded);
-                    }
-                }
+            readBatch(client, encoded.toArray(byte[][]::new), keys.iterator(), result);
+            keys.clear();
+            encoded.clear();
+        }
+    }
+
+    private void readBatch(final UnifiedJedis client, final byte[][] encoded, final Iterator<String> names, final Map<String, T> result) {
+        // Use MGET even for a single key so a non-string value consistently reads as a miss.
+        final List<byte[]> values = dispatch(() -> client.mget(encoded));
+        if (values == null || values.size() != encoded.length) {
+            throw new JedisException("Expected " + encoded.length + " MGET results, received " + (values == null ? "null" : values.size()));
+        }
+
+        for (final byte[] bytes : values) {
+            final String key = names.next(); // A nil result still occupies a position.
+            final T decoded = decode(bytes);
+            if (decoded != null) {
+                result.put(key, decoded);
             }
         }
     }
@@ -383,17 +416,18 @@ public class JRedis<T> extends AbstractJedisCacheClient<T> {
      *
      * <p><b>Redis-specific behavior:</b> This operation issues the Redis FLUSHALL command on each
      * shard. It removes all keys from all databases (not just the currently selected database). If a
-     * FLUSHALL on one shard fails, the remaining shards are still attempted. Every failure is logged
-     * at WARN level with its shard index; the first failure is rethrown after all shards have been
-     * processed, with additional failures attached to it as suppressed exceptions.
+     * FLUSHALL on one shard fails, the remaining shards are still attempted while the client
+     * is open. A concurrent disconnect stops further dispatch. Already issued commands can
+     * still take effect. The first failure is rethrown with later failures suppressed.
      *
      * <p><b>&#9888;&#65039; Destructive operation:</b> This operation affects ALL databases on each Redis instance, not just the one
      * being used by this client. If other applications share the same Redis instances, their data will
      * also be deleted.
      *
      * @throws IllegalStateException if this client has been disconnected or is being disconnected
-     * @throws RuntimeException if acquiring a shard connection or executing FLUSHALL fails; the first
-     *         such exception is rethrown after all remaining shards have been attempted, with later
+     * @throws RuntimeException if acquiring a shard connection or executing FLUSHALL fails, or if
+     *         a shard fails to acknowledge the flush with {@code OK}. The first
+     *         such exception is rethrown after all reachable shards have been attempted, with later
      *         failures attached as suppressed exceptions
      * @see #disconnect()
      */
@@ -407,22 +441,22 @@ public class JRedis<T> extends AbstractJedisCacheClient<T> {
             final RedisClient shardClient = clients.get(shardIndex);
 
             try {
-                shardClient.flushAll();
+                checkFlushReply(dispatch(shardClient::flushAll));
             } catch (final RuntimeException e) {
-                // Re-assert an interrupt that the shard's pool consumed (see runCommand) before the
-                // remaining shards are attempted.
-                restoreInterruptIfConsumed(e);
-
-                if (logger.isWarnEnabled()) {
-                    // The log line is the only place the failing shard's INDEX is recorded; the
-                    // exception itself is rethrown (or attached as suppressed) for programmatic use.
-                    logger.warn("Redis flushAll() failure on shard index " + shardIndex + "; continuing with remaining shards", e);
-                }
-
                 if (firstException == null) {
                     firstException = e;
                 } else if (e != firstException) {
                     firstException.addSuppressed(e);
+                }
+
+                // Once admission closes, each remaining dispatch would repeat the same
+                // local refusal without contacting a shard. Keep the first failure intact.
+                final boolean disconnected = isDisconnected();
+                if (logger.isWarnEnabled() && !(disconnected && e instanceof IllegalStateException)) {
+                    logger.warn("Redis flushAll() failure on shard index " + shardIndex, e);
+                }
+                if (disconnected) {
+                    break;
                 }
             }
         }

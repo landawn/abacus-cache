@@ -26,18 +26,12 @@ import com.landawn.abacus.pool.PoolableAdapter;
 import com.landawn.abacus.util.N;
 
 /**
- * A thread-safe, in-memory cache implementation with automatic eviction and expiration support.
- * This cache stores objects in local memory and provides configurable time-to-live (TTL) and
- * idle timeout capabilities. It uses an underlying {@code KeyedObjectPool} for efficient memory management
- * and automatic eviction of expired entries.
+ * A thread-safe, in-memory cache backed by a {@link KeyedObjectPool}. The default pool
+ * retains the original keys and values. Keep keys' equality and hash codes stable while
+ * cached, and coordinate access to mutable values separately.
  *
- * <p>Key features:
- * <ul>
- * <li>Thread-safe operations</li>
- * <li>Automatic eviction based on capacity and time</li>
- * <li>Per-entry TTL and idle timeout support</li>
- * <li>Comprehensive statistics via {@link #stats()}</li>
- * </ul>
+ * <p>Call {@link #close()} when the cache is retired. The default pool registers a JVM
+ * shutdown hook that retains the pool and its entries even if periodic eviction is disabled.
  *
  * <p><b>Capacity eviction:</b> when the cache is full, storing a <i>new</i> key makes the default
  * pool evict a batch of entries before admitting it: {@code max(1, 20%)} of the current entries,
@@ -47,9 +41,9 @@ import com.landawn.abacus.util.N;
  * Replacing an existing key never evicts other entries. A custom pool supplied via
  * {@link #LocalCache(long, long, KeyedObjectPool)} applies its own eviction policy.
  *
- * <p><b>Clock:</b> each entry's TTL and idle time are tracked with the wall clock
- * ({@link System#currentTimeMillis()}, via the pool's {@code ActivityPrint}), so stepping the system
- * clock forward can expire entries early, and stepping it back delays their expiration by the same amount.
+ * <p>The default pool measures TTL and idle time using {@link System#currentTimeMillis()}.
+ * An entry expires when elapsed time exceeds either configured limit. Moving the clock
+ * forward can expire entries early, and moving it back can delay expiration.
  *
  * <p><b>Concurrency:</b> the default pool guards its entries with a single lock, so every entry
  * operation, reads included, is serialized and throughput does not grow with the number of threads.
@@ -80,7 +74,10 @@ import com.landawn.abacus.util.N;
  */
 public class LocalCache<K, V> extends AbstractCache<K, V> {
 
-    private final KeyedObjectPool<K, PoolableAdapter<V>> pool;
+    private volatile KeyedObjectPool<K, PoolableAdapter<V>> pool;
+
+    // Guarded by this. A supplied pool may call back before it marks itself closed.
+    private boolean closing;
 
     /**
      * Creates a new LocalCache with specified capacity and eviction delay.
@@ -257,12 +254,11 @@ public class LocalCache<K, V> extends AbstractCache<K, V> {
     @MayReturnNull
     @Override
     public V getOrNull(final K key) throws IllegalStateException, IllegalArgumentException {
-        assertNotClosed();
+        final KeyedObjectPool<K, PoolableAdapter<V>> current = openPool();
         N.checkArgNotNull(key, cs.key);
 
-        final PoolableAdapter<V> w = pool.get(key);
-
-        return w == null ? null : w.value();
+        final PoolableAdapter<V> entry = current.get(key);
+        return entry == null ? null : entry.value();
     }
 
     /**
@@ -329,7 +325,7 @@ public class LocalCache<K, V> extends AbstractCache<K, V> {
      */
     @Override
     public boolean put(final K key, final V value, final long liveTime, final long maxIdleTime) throws IllegalStateException, IllegalArgumentException {
-        assertNotClosed();
+        final KeyedObjectPool<K, PoolableAdapter<V>> current = openPool();
         N.checkArgNotNull(key, cs.key);
         N.checkArgNotNull(value, cs.value);
 
@@ -340,7 +336,7 @@ public class LocalCache<K, V> extends AbstractCache<K, V> {
         final long effectiveLiveTime = liveTime <= 0 ? Long.MAX_VALUE : liveTime;
         final long effectiveMaxIdleTime = maxIdleTime <= 0 ? Long.MAX_VALUE : maxIdleTime;
 
-        return pool.put(key, Poolable.wrap(value, effectiveLiveTime, effectiveMaxIdleTime));
+        return current.put(key, Poolable.wrap(value, effectiveLiveTime, effectiveMaxIdleTime));
     }
 
     /**
@@ -374,10 +370,10 @@ public class LocalCache<K, V> extends AbstractCache<K, V> {
      */
     @Override
     public void remove(final K key) throws IllegalStateException, IllegalArgumentException {
-        assertNotClosed();
+        final KeyedObjectPool<K, PoolableAdapter<V>> current = openPool();
         N.checkArgNotNull(key, cs.key);
 
-        pool.remove(key);
+        current.remove(key);
     }
 
     /**
@@ -423,10 +419,10 @@ public class LocalCache<K, V> extends AbstractCache<K, V> {
      */
     @Override
     public boolean containsKey(final K key) throws IllegalStateException, IllegalArgumentException {
-        assertNotClosed();
+        final KeyedObjectPool<K, PoolableAdapter<V>> current = openPool();
         N.checkArgNotNull(key, cs.key);
 
-        return pool.peek(key) != null;
+        return current.peek(key) != null;
     }
 
     /**
@@ -478,9 +474,7 @@ public class LocalCache<K, V> extends AbstractCache<K, V> {
      */
     @Override
     public Set<K> keySet() throws IllegalStateException {
-        assertNotClosed();
-
-        return pool.keySet();
+        return openPool().keySet();
     }
 
     /**
@@ -514,14 +508,13 @@ public class LocalCache<K, V> extends AbstractCache<K, V> {
      */
     @Override
     public int size() throws IllegalStateException {
-        assertNotClosed();
-
-        return pool.size();
+        return openPool().size();
     }
 
     /**
      * Removes all entries from the cache immediately.
-     * This operation is atomic and thread-safe. After this operation completes,
+     * The default pool detaches all entries under one lock. A custom pool supplies
+     * its own concurrency guarantees. After this operation completes,
      * {@link #size()} will return 0 (unless concurrent put operations occur during
      * or immediately after the clear). This is useful for cache invalidation scenarios
      * where all cached data needs to be refreshed.
@@ -550,9 +543,7 @@ public class LocalCache<K, V> extends AbstractCache<K, V> {
      */
     @Override
     public void clear() throws IllegalStateException {
-        assertNotClosed();
-
-        pool.clear();
+        openPool().clear();
     }
 
     /**
@@ -571,7 +562,7 @@ public class LocalCache<K, V> extends AbstractCache<K, V> {
      * <ul>
      * <li><b>capacity</b> - Maximum number of entries the cache can hold</li>
      * <li><b>size</b> - Current number of entries in the cache (may include expired entries)</li>
-     * <li><b>putCount</b> - Total number of successful put operations since cache creation
+     * <li><b>putCount</b> - Total number of successful put operations since pool creation
      *     (puts rejected by the pool, e.g. by its capacity or memory limit or because the entry
      *     had already expired, are not counted)</li>
      * <li><b>getCount</b> - Total number of get operations (hits + misses)</li>
@@ -580,8 +571,10 @@ public class LocalCache<K, V> extends AbstractCache<K, V> {
      * <li><b>evictionCount</b> - Number of entries evicted (due to capacity, TTL, or idle timeout)</li>
      * <li><b>maxMemory</b> - The pool's memory limit, or {@code -1} if none is configured
      *     (always {@code -1} for the default pool)</li>
-     * <li><b>dataSize</b> - The pool's measured data size, or {@code -1} if the pool does not measure
-     *     entries (always {@code -1} for the default pool)</li>
+     * <li><b>dataSize</b> - Sum of the entry sizes measured at admission, or {@code -1} if
+     *     the pool does not measure entries (including the default pool). A custom pool can
+     *     measure entries without setting a memory limit. Mutating an admitted value does
+     *     not refresh its measured size.</li>
      * </ul>
      *
      * <p><b>Thread Safety:</b> This method is thread-safe and can be called concurrently.
@@ -626,9 +619,7 @@ public class LocalCache<K, V> extends AbstractCache<K, V> {
      * @see PoolStats
      */
     public CacheStats stats() throws IllegalStateException, IllegalArgumentException {
-        assertNotClosed();
-
-        final PoolStats poolStats = pool.stats();
+        final PoolStats poolStats = openPool().stats();
 
         // Defensive only: PoolStats (a final record) already rejects maxMemory/dataSize below -1, and
         // a dataSize of -1 together with a memory limit, so a real pool throws inside pool.stats()
@@ -639,16 +630,18 @@ public class LocalCache<K, V> extends AbstractCache<K, V> {
     }
 
     /**
-     * Closes the cache and releases all associated resources.
-     * Stops the eviction scheduler, clears all entries, and releases the underlying
-     * object pool. After closing, the cache cannot be used - subsequent data operations
+     * Closes the underlying object pool. The default pool cancels its eviction task,
+     * removes its shutdown hook, and clears all entries. Subsequent data operations
      * ({@code get}/{@code put}/{@code remove}/{@code containsKey}/{@code keySet}/{@code size}/{@code clear}/{@code stats})
      * throw {@link IllegalStateException} from this cache's own state check (before argument validation
      * or pool delegation).
      *
-     * <p>This method is idempotent and thread-safe - multiple calls have no additional
-     * effect beyond the first invocation. The method is synchronized to ensure proper
-     * shutdown coordination. Local caches are commonly application-scoped; call this method
+     * <p>The cache releases its reference to the pool on successful close or when the
+     * pool confirms it has closed despite a cleanup failure. A subsequent close skips
+     * a detached pool. If shutdown fails and the pool stays open or its state cannot
+     * be determined, a later call can retry shutdown. A failure checking the state
+     * is suppressed on the original shutdown failure.
+     * Local caches are commonly application-scoped. Call this method
      * only when deliberately decommissioning one before process termination and no component
      * will use it again. It is not per-operation or per-request cleanup. A pool created by
      * {@code PoolFactory}, including the default one, also registers a JVM shutdown hook that closes
@@ -660,10 +653,9 @@ public class LocalCache<K, V> extends AbstractCache<K, V> {
      * Close every cache instance created dynamically (for example one per tenant or per
      * reconfiguration) when it is retired.
      *
-     * <p><b>Thread Safety:</b> This method is synchronized on the cache instance, so concurrent
-     * invocations of {@code close()} are serialized. Other cache methods are not synchronized on
-     * the same monitor; thread safety for in-flight {@code get}/{@code put}/{@code remove}/etc.
-     * operations during close is the responsibility of the underlying pool.
+     * <p>One caller performs shutdown. Concurrent or recursive calls return immediately while
+     * that attempt is in progress, even if it later fails. The pool coordinates entry operations
+     * with shutdown. Stop submitting work before closing the cache.
      *
      * <p><b>Usage Examples:</b>
      * <pre>{@code
@@ -681,19 +673,51 @@ public class LocalCache<K, V> extends AbstractCache<K, V> {
      * applicationCache.close();       // idempotent no-op after the first call
      * }</pre>
      *
+     * @throws RuntimeException if the pool fails during shutdown
      */
     @Override
-    public synchronized void close() {
-        pool.close();
+    public void close() {
+        final KeyedObjectPool<K, PoolableAdapter<V>> current;
+        synchronized (this) {
+            current = pool;
+            if (current == null || closing) {
+                return;
+            }
+            closing = true;
+        }
+
+        // Never hold our monitor across pool callbacks. A custom pool can wait for a
+        // worker that calls close() on this cache as part of its own shutdown.
+        try {
+            // Pool.close() is idempotent. A failing state probe must not prevent the
+            // owner from releasing the pool, so only ask for its state after a failure.
+            current.close();
+            pool = null;
+        } catch (final Throwable failure) {
+            // A pool can commit closure before a cleanup callback fails. Detach it
+            // in that case, but keep a still-open pool reachable for a retry.
+            try {
+                if (current.isClosed()) {
+                    pool = null;
+                }
+            } catch (final Throwable stateFailure) {
+                if (stateFailure != failure) {
+                    failure.addSuppressed(stateFailure);
+                }
+            }
+            throw failure;
+        } finally {
+            synchronized (this) {
+                closing = false;
+            }
+        }
     }
 
     /**
-     * Checks whether the underlying pool has been closed, either through {@link #close()}, by the
-     * pool's own JVM shutdown hook during JVM shutdown, or directly by code that supplied a custom pool.
-     * Use this method to verify whether the cache is still operational before
-     * performing operations, especially in long-running applications or when
-     * sharing cache instances across components. Once closed, the cache cannot
-     * be reopened - a new instance must be created.
+     * Checks whether the cache or its pool has been closed. This includes closure by
+     * the pool's JVM shutdown hook or by code that supplied a custom pool.
+     * A concurrent close can make a {@code false} result stale before the next operation.
+     * Once closed, the cache cannot be reopened.
      *
      * <p><b>Thread Safety:</b> This method is thread-safe and can be called concurrently.
      *
@@ -723,22 +747,24 @@ public class LocalCache<K, V> extends AbstractCache<K, V> {
      * System.out.println("Cache closed: " + cache.isClosed());   // prints "Cache closed: true"
      * }</pre>
      *
-     * @return {@code true} if the underlying pool is closed; {@code false} otherwise
+     * @return {@code true} if this cache or its underlying pool is closed
      */
     @Override
     public boolean isClosed() {
-        return pool.isClosed();
+        final KeyedObjectPool<K, PoolableAdapter<V>> current = pool;
+        return current == null || current.isClosed();
     }
 
     /**
-     * Verifies that this cache has not been closed, so the state check runs before argument validation.
-     * The underlying pool performs the same check again for operations that reach it.
+     * Capture the delegate once so a concurrent close cannot null it between validation and use.
      *
      * @throws IllegalStateException if the cache has been closed
      */
-    private void assertNotClosed() throws IllegalStateException {
-        if (pool.isClosed()) {
+    private KeyedObjectPool<K, PoolableAdapter<V>> openPool() throws IllegalStateException {
+        final KeyedObjectPool<K, PoolableAdapter<V>> current = pool;
+        if (current == null || current.isClosed()) {
             throw new IllegalStateException("This cache has been closed");
         }
+        return current;
     }
 }

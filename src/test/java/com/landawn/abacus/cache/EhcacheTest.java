@@ -26,6 +26,7 @@ import java.util.Map;
 import java.util.Set;
 import java.util.concurrent.CopyOnWriteArrayList;
 import java.util.concurrent.CountDownLatch;
+import java.util.concurrent.ExecutionException;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicLong;
 
@@ -38,6 +39,7 @@ import org.ehcache.config.builders.WriteBehindConfigurationBuilder;
 import org.ehcache.impl.internal.TimeSourceConfiguration;
 import org.ehcache.spi.loaderwriter.CacheLoaderWriter;
 import org.ehcache.spi.loaderwriter.CacheLoadingException;
+import org.ehcache.spi.loaderwriter.CacheWritingException;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.ValueSource;
@@ -383,6 +385,22 @@ class EhcacheTest {
     }
 
     @Test
+    void putIfAbsentCanReturnALoadedValueWithoutWritingTheCandidate() {
+        final RecordingWriter loader = new RecordingWriter(0);
+        try (CacheManager manager = CacheManagerBuilder.newCacheManagerBuilder().build(true)) {
+            final Ehcache<String, String> wrapper = new Ehcache<>(manager.createCache("loadBeforePut", heapConfig().withLoaderWriter(loader)));
+            try {
+                assertFalse(wrapper.containsKey("k"));
+                assertEquals("loaded-k", wrapper.putIfAbsent("k", "candidate"));
+                assertEquals("loaded-k", wrapper.getOrNull("k"));
+                assertEquals(List.of("load k"), loader.sortedCalls());
+            } finally {
+                wrapper.close();
+            }
+        }
+    }
+
+    @Test
     void putIfAbsentNullKey() {
         final CacheManager cm = CacheManagerBuilder.newCacheManagerBuilder().build(true);
         try {
@@ -528,6 +546,44 @@ class EhcacheTest {
             assertThrows(IllegalArgumentException.class, () -> wrapper.removeAll(null));
         } finally {
             cm.close();
+        }
+    }
+
+    @Test
+    void repeatedRemovalOfAbsentKeysStillCallsTheWriter() {
+        final RecordingWriter writer = new RecordingWriter(2);
+        try (CacheManager manager = CacheManagerBuilder.newCacheManagerBuilder().build(true)) {
+            final Ehcache<String, String> wrapper = new Ehcache<>(manager.createCache("missing", heapConfig().withLoaderWriter(writer)));
+            try {
+                wrapper.remove("absent");
+                wrapper.remove("absent");
+                assertFalse(wrapper.containsKey("absent"));
+                assertEquals(List.of("delete absent", "delete absent"), writer.sortedCalls());
+            } finally {
+                wrapper.close();
+            }
+        }
+    }
+
+    @Test
+    @SuppressWarnings("unchecked")
+    void missingEntryWriterFailureReachesTheCallerAndAsyncFuture() throws Exception {
+        final CacheLoaderWriter<String, String> writer = mock(CacheLoaderWriter.class);
+        final Exception failure = new Exception("delete failed");
+        org.mockito.Mockito.doThrow(failure).when(writer).delete("missing");
+        try (CacheManager manager = CacheManagerBuilder.newCacheManagerBuilder().build(true)) {
+            final Ehcache<String, String> wrapper = new Ehcache<>(manager.createCache("deleteFailure", heapConfig().withLoaderWriter(writer)));
+            try {
+                // Each removal reaches the write-through backend, even when no entry exists.
+                assertSame(failure, assertThrows(CacheWritingException.class, () -> wrapper.remove("missing")).getCause());
+                final var removal = wrapper.asyncRemove("missing");
+                final ExecutionException asyncFailure = assertThrows(ExecutionException.class, () -> removal.get(5, TimeUnit.SECONDS));
+                assertTrue(asyncFailure.getCause() instanceof CacheWritingException);
+                assertSame(failure, asyncFailure.getCause().getCause());
+                verify(writer, org.mockito.Mockito.times(2)).delete("missing");
+            } finally {
+                wrapper.close();
+            }
         }
     }
 

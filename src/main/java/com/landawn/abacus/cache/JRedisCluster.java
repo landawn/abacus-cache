@@ -36,12 +36,16 @@ import redis.clients.jedis.exceptions.JedisException;
  * uses it to send every command directly to the slot-owning node (following {@code MOVED}/{@code ASK}
  * redirects when its cached topology is stale). Objects are serialized using Kryo ({@code null}
  * values are stored as empty byte arrays; cyclic object graphs fail with {@code KryoException} or
- * {@link StackOverflowError}).
+ * {@link StackOverflowError}). For {@link java.util.UUID} and nanosecond timestamps use a
+ * separate key namespace during upgrades, as described in {@link JRedis}.
  *
  * <p><b>Serialization &amp; Counters:</b> Keys are UTF-8 encoded, rejecting unpaired UTF-16 surrogates.
  * Counter keys ({@code incr}/{@code decr}, which auto-initialize missing keys to {@code 0} and allow
  * negative results) store raw ASCII digits and must not be mixed with {@code put}/{@code get} object
- * keys; read counters back with {@code incr(key, 0)}.
+ * keys. Reading with {@code incr(key, 0)} creates a missing counter without an expiration.
+ * Each counter command executes atomically on its primary. Jedis can retry after a connection
+ * failure, so losing the response to an applied command can cause a single client call to
+ * change the counter more than once.
  *
  * <p><b>When to use this vs {@link JRedis}:</b>
  * <ul>
@@ -60,13 +64,14 @@ import redis.clients.jedis.exceptions.JedisException;
  * {@link RedisClusterClient} maintains an internal connection pool per node and transparently borrows
  * and returns connections per command, so it may be freely shared across threads. If Jedis consumes
  * the calling thread's interrupt status during a pool wait or retry backoff, this client restores the
- * interrupt flag before propagating the exception, and {@link #disconnect()} keeps a status that was set
- * when it was called although closing the node pools can clear it.
- * Instances are intended to be long-lived and application-scoped; optionally call
- * {@link #disconnect()} once during application shutdown rather than around each cache use.
+ * interrupt flag before propagating the exception. An interrupt set before a command, topology
+ * discovery, or {@link #disconnect()} is preserved even if the operation succeeds. An interrupt
+ * received during a retry can still be lost if Jedis consumes it and discards the failed attempt.
+ * Share one client and call {@link #disconnect()} at application shutdown. Disconnect rejects
+ * new commands immediately. The last command in flight closes the pools, so a redirection
+ * cannot recreate them after shutdown.
  *
- * <p><b>flushAll:</b> {@link #flushAll()} broadcasts {@code FLUSHALL} to every primary (master) node
- * in the cluster. If any master fails, Jedis raises a broadcast exception after attempting them all.
+ * <p>{@link #flushAll()} broadcasts {@code FLUSHALL} to every primary in the client's cluster view.
  *
  * <p><b>Usage Examples:</b>
  * <pre>{@code
@@ -140,8 +145,8 @@ public class JRedisCluster<T> extends AbstractJedisCacheClient<T> {
     /**
      * Creates a new JRedisCluster instance with a specified timeout.
      * The server URL should contain comma- or whitespace-separated {@code host:port} pairs for one or
-     * more Redis Cluster seed nodes. The timeout applies to both connection establishment and socket
-     * read operations against every cluster node.
+     * more Redis Cluster seed nodes. The timeout applies to pool waits, connection establishment
+     * and socket reads against every cluster node.
      *
      * <p><b>Usage Examples:</b>
      * <pre>{@code
@@ -169,13 +174,12 @@ public class JRedisCluster<T> extends AbstractJedisCacheClient<T> {
      * total retry budget of about 5&times; the socket timeout), so a single operation against a
      * failing cluster can block for several multiples of the configured timeout — unlike
      * {@link JRedis}, which makes exactly one attempt.
-     * The timeout is not an end-to-end deadline: pool acquisition (each node's default pool holds at
-     * most 8 connections, and a command waits with no time limit while all of them are in use),
-     * topology discovery, and serialization also take time, and socket writes are not bounded by a
-     * socket read timeout.
+     * Each node's pool holds up to 8 connections. When all are in use, each wait for a returned
+     * connection has its own timeout. Topology discovery and serialization also take time, and
+     * the socket read timeout does not bound socket writes.
      *
      * @param serverUrl the Redis Cluster seed node(s) as comma- or whitespace-separated {@code host:port} pairs. Must not be {@code null}, empty, or blank.
-     * @param timeout the connection and socket timeout in milliseconds. Must be positive and must not exceed {@link Integer#MAX_VALUE} (since the underlying Jedis API accepts an {@code int} timeout).
+     * @param timeout the pool wait, connection and socket read timeout in milliseconds, from 1 to {@link Integer#MAX_VALUE}
      * @throws IllegalArgumentException if {@code serverUrl} is {@code null}, empty, blank, or contains no valid server addresses,
      *         or if {@code timeout} is not positive or exceeds {@link Integer#MAX_VALUE}
      * @throws IllegalStateException if the optional Kryo dependency is not on the classpath or cannot be initialized (checked
@@ -197,12 +201,7 @@ public class JRedisCluster<T> extends AbstractJedisCacheClient<T> {
             nodes.add(new HostAndPort(addr.getHostString(), addr.getPort()));
         }
 
-        try {
-            cluster = RedisClusterClient.builder().nodes(nodes).clientConfig(clientConfig).poolConfig(buildPoolConfig()).build();
-        } catch (final RuntimeException e) {
-            restoreInterruptIfConsumed(e);
-            throw e;
-        }
+        cluster = runCommand(() -> RedisClusterClient.builder().nodes(nodes).clientConfig(clientConfig).poolConfig(buildPoolConfig(timeout)).build());
     }
 
     /**
@@ -238,21 +237,15 @@ public class JRedisCluster<T> extends AbstractJedisCacheClient<T> {
     }
 
     /**
-     * Requests removal of all keys from every primary in the Redis Cluster.
-     * A successful broadcast removes all data across the cluster. Use with extreme caution in
-     * production environments because a partially failed broadcast may still flush some primaries.
-     *
-     * <p><b>Redis-specific behavior:</b> {@code FLUSHALL} is broadcast to every primary (master) node
-     * in the cluster (replicas are not targeted, so no {@code READONLY} errors occur). If one or more
-     * masters fail, Jedis raises a broadcast exception <em>after</em> attempting every master, so a
-     * single failing node does not prevent the others from being flushed.
-     *
-     * <p><b>&#9888;&#65039; Destructive operation:</b> This removes all keys from database 0 on every primary
-     * node. If other applications share the cluster, their data is also deleted.
+     * Requests removal of <b>all keys, including other applications' data</b>, from every
+     * primary in the client's current cluster view. A role change can leave that view stale
+     * and a former primary can return {@code READONLY}. Jedis reports broadcast failures
+     * after attempting the other nodes, which may already have flushed their data.
      *
      * @throws IllegalStateException if this client has been disconnected or is being disconnected
-     * @throws JedisException if flushing one or more cluster nodes fails (typically a
-     *         {@code JedisBroadcastException} reporting the per-node outcomes)
+     * @throws JedisException if the broadcast returns no {@code OK} acknowledgement (including
+     *         when Jedis knows of no primaries), or if flushing one or more cluster nodes fails
+     *         (typically a {@code JedisBroadcastException} reporting the per-node outcomes)
      * @see #disconnect()
      */
     @Override
@@ -261,7 +254,7 @@ public class JRedisCluster<T> extends AbstractJedisCacheClient<T> {
 
         // RedisClusterClient.flushAll() is a broadcast command: Jedis sends FLUSHALL to every primary
         // node and aggregates the per-node results, so no manual node iteration is required here.
-        runCommand(cluster::flushAll);
+        checkFlushReply(dispatch(cluster::flushAll));
     }
 
     /**

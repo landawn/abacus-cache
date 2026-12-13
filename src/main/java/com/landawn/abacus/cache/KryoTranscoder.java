@@ -42,7 +42,14 @@ import net.spy.memcached.transcoders.Transcoder;
  * <p>Every reader and writer of a cache key must use compatible Kryo versions, registrations,
  * serializers, and class definitions. These payloads are not interchangeable with the stock
  * SpyMemcached transcoder's format, even though this transcoder stores a flag value of zero.
- * Invalidate existing entries or use a separate key namespace when changing formats.
+ * By default, the cache preserves {@link java.sql.Timestamp} nanoseconds, accesses
+ * {@link java.util.UUID} without reflection and reads both types in their previous default
+ * formats. An existing global UUID registration or custom timestamp serializer takes precedence.
+ * The constructor checks Kryo availability. The first operation needing the shared parser
+ * inspects the registrations. Complete all {@link ParserFactory#registerKryo} calls before using
+ * the default codecs and keep the configuration identical on every node. Upgrade readers before
+ * writing the new formats, or use a fresh key namespace. A caller-supplied parser retains its
+ * own registrations and serializers.
  *
  * <p><b>&#9888;&#65039; Circular references are not supported:</b> {@link KryoParser}
  * creates its Kryo instances with reference tracking disabled (Kryo's default), so encoding an
@@ -81,56 +88,25 @@ import net.spy.memcached.transcoders.Transcoder;
  */
 public class KryoTranscoder<T> implements Transcoder<T> {
 
-    /**
-     * Lazily initialized shared default Kryo parser used when no parser is supplied to the
-     * constructor. Reused across instances to avoid the cost of building a parser per transcoder;
-     * it pools Kryo/Output/Input instances internally under locks, so it is safe for concurrent
-     * use. Held in a nested holder class so that constructing a {@code KryoTranscoder} with a
-     * caller-supplied parser never touches it. When the optional Kryo dependency is absent, the
-     * default-parser path fails with an actionable {@link IllegalStateException}; that failure must
-     * not leak into code paths that never need the default.
-     */
-    private static final class DefaultParserHolder {
-        /** The shared default parser, created on first access of this holder class. */
-        static final KryoParser DEFAULT_KRYO_PARSER = ParserFactory.createKryoParser();
-    }
-
-    /**
-     * Returns the shared parser after checking the optional dependency.
-     *
-     * @return the default Kryo parser
-     * @throws IllegalStateException if the optional Kryo dependency is unavailable
-     */
-    private static KryoParser defaultKryoParser() throws IllegalStateException {
+    private static void requireKryoAvailable() throws IllegalStateException {
         if (!ParserFactory.isKryoParserAvailable()) {
             throw new IllegalStateException("Kryo is required by KryoTranscoder but is not available;"
                     + " add the optional com.esotericsoftware:kryo dependency, make sure abacus-common's KryoParser can be"
                     + " initialized (on JDK 17+ it may need --add-opens for java.base packages), or use another transcoder");
         }
+    }
 
-        // Touch the lazy holder only after the normal-method availability check. Throwing from the
-        // holder initializer would wrap the documented IllegalStateException in
-        // ExceptionInInitializerError and permanently poison this class-init path.
-        return DefaultParserHolder.DEFAULT_KRYO_PARSER;
+    private KryoParser parser() {
+        // A counter-only or presence-only Memcached client never needs the cache codecs.
+        return customParser == null ? CacheKryo.sharedParser() : customParser;
     }
 
     /** Makes the streaming {@link KryoParser#serialize} write the same bytes as {@link KryoParser#encode}. */
     private static final KryoSerConfig ENCODING_CONFIG = new KryoSerConfig().setWriteClass(true);
 
-    private final KryoParser kryoParser;
+    private final KryoParser customParser;
 
     private final int maxSize;
-
-    /**
-     * Validates the encoded item size limit.
-     *
-     * @param maxSize the maximum encoded size in bytes
-     * @return the validated limit
-     * @throws IllegalArgumentException if {@code maxSize} is not positive
-     */
-    private static int checkMaxSize(final int maxSize) throws IllegalArgumentException {
-        return N.checkArgPositive(maxSize, cs.maxSize);
-    }
 
     /**
      * Creates a new {@code KryoTranscoder} configured with the default maximum size.
@@ -176,8 +152,8 @@ public class KryoTranscoder<T> implements Transcoder<T> {
      *
      * <p>Use this constructor when you need to enforce custom size limits based on your
      * application's memory constraints or cache infrastructure requirements. SpyMemcached also
-     * applies this limit to entries it reads (see {@link #getMaxSize()}); direct calls to
-     * {@link #decode(CachedData)} do not re-check it. Do not set it below the size of entries
+     * applies this limit to entries it reads (see {@link #getMaxSize()}). Direct calls to
+     * {@link #decode(CachedData)} enforce it too. Do not set it below the size of entries
      * written by other clients that share the cache.
      *
      * <p><b>Usage Examples:</b>
@@ -205,10 +181,10 @@ public class KryoTranscoder<T> implements Transcoder<T> {
      * @see #KryoTranscoder(int, KryoParser)
      */
     public KryoTranscoder(final int maxSize) throws IllegalArgumentException, IllegalStateException {
-        // Constructor arguments are evaluated left-to-right. Validate before touching the lazy
-        // default-parser holder so an invalid size always produces the documented argument error
-        // (and does not initialize Kryo unnecessarily).
-        this(checkMaxSize(maxSize), defaultKryoParser());
+        // An invalid size must fail before checking the optional Kryo dependency.
+        this.maxSize = N.checkArgPositive(maxSize, cs.maxSize);
+        requireKryoAvailable();
+        customParser = null;
     }
 
     /**
@@ -265,11 +241,8 @@ public class KryoTranscoder<T> implements Transcoder<T> {
      * @throws IllegalArgumentException if {@code maxSize} is not positive or {@code kryoParser} is {@code null}
      */
     public KryoTranscoder(final int maxSize, final KryoParser kryoParser) throws IllegalArgumentException {
-        checkMaxSize(maxSize);
-        N.checkArgNotNull(kryoParser, cs.kryoParser);
-
-        this.maxSize = maxSize;
-        this.kryoParser = kryoParser;
+        this.maxSize = N.checkArgPositive(maxSize, cs.maxSize);
+        customParser = N.checkArgNotNull(kryoParser, cs.kryoParser);
     }
 
     /**
@@ -322,7 +295,8 @@ public class KryoTranscoder<T> implements Transcoder<T> {
      * copied before rejection; the exception message therefore reports the size reached when
      * serialization stopped, a lower bound of the full encoded size. If a serializer catches the
      * rejection and then fails in another way, that failure is attached to the
-     * {@code IllegalArgumentException} as a suppressed exception. Kryo's intermediate output buffer
+     * {@code IllegalArgumentException} as a suppressed exception. Cleanup failures suppressed
+     * on wrappers around the rejection are preserved as well. Kryo's intermediate output buffer
      * and allocations made by custom serializers are separate from this encoded-payload limit. The
      * limit is not recorded in the returned {@code CachedData}.
      *
@@ -364,8 +338,7 @@ public class KryoTranscoder<T> implements Transcoder<T> {
         try {
             // writeClass=true preserves KryoParser.encode's wire format, while the streaming path
             // stops oversized values before they can grow an unrestricted buffer and a full copy.
-            kryoParser.serialize(o, ENCODING_CONFIG, output);
-            output.throwIfRejected(); // A custom serializer may have swallowed a rejected write.
+            parser().serialize(o, ENCODING_CONFIG, output);
             return new CachedData(0, output.toByteArray(), maxSize);
         } catch (final RuntimeException e) {
             final IllegalArgumentException sizeFailure = output.sizeFailure;
@@ -374,17 +347,8 @@ public class KryoTranscoder<T> implements Transcoder<T> {
             // transcoder's IllegalArgumentException contract without changing unrelated failures,
             // and keep a different failure (raised after a serializer swallowed the rejection).
             if (sizeFailure != null) {
-                if (!isCausedBy(e, sizeFailure)) {
-                    sizeFailure.addSuppressed(e);
-                } else if (e != sizeFailure) {
-                    // The rejection is thrown in place of the wrapper that carried it, so carry the
-                    // wrapper's suppressed failures (e.g. a close failure that try-with-resources
-                    // attached) over to it. A rejection that propagated unwrapped already has its own.
-                    for (final Throwable suppressed : e.getSuppressed()) {
-                        if (suppressed != sizeFailure) {
-                            sizeFailure.addSuppressed(suppressed);
-                        }
-                    }
+                if (e != sizeFailure) {
+                    preserveSerializerFailures(sizeFailure, e);
                 }
                 throw sizeFailure;
             }
@@ -393,34 +357,46 @@ public class KryoTranscoder<T> implements Transcoder<T> {
             // UncheckedIOException. This stream never throws IOException, so the cause came from a
             // serializer (e.g. Java serialization of a non-Serializable field), which encode has
             // always reported as a KryoException.
-            if (e instanceof UncheckedIOException && e.getCause() instanceof IOException) {
-                throw KryoFailures.ofEncode(o, (IOException) e.getCause());
+            if (e instanceof UncheckedIOException && e.getCause() instanceof final IOException cause) {
+                // A serializer's try-with-resources can attach close failures to the
+                // unchecked wrapper. Keep them when restoring the public Kryo exception.
+                final RuntimeException failure = KryoFailures.ofEncode(o, cause);
+                for (final Throwable suppressed : e.getSuppressed()) {
+                    failure.addSuppressed(suppressed);
+                }
+                throw failure;
             }
 
             throw e;
         }
     }
 
-    private static boolean isCausedBy(final Throwable e, final Throwable cause) {
-        if (e == cause || e.getCause() == cause) {
-            return true;
+    private static void preserveSerializerFailures(final IllegalArgumentException rejection, final RuntimeException failure) {
+        // A serializer can wrap the rejection more than once, with close failures attached at
+        // any level. listCauses also stops at cycles in an unrelated serializer failure.
+        final List<Throwable> chain = ExceptionUtil.listCauses(failure);
+        final int rejectionIndex = chain.indexOf(rejection);
+        if (rejectionIndex < 0) {
+            rejection.addSuppressed(failure);
+            return;
         }
 
-        // Throwable.initCause rejects only self-causation, so a serializer's failure can carry a
-        // cyclic cause chain (A -> B -> A); findCause stops at the first repeated link instead of
-        // spinning forever like a plain getCause() walk.
-        return ExceptionUtil.findCause(e, t -> t == cause).isPresent();
+        for (int i = 0; i < rejectionIndex; i++) {
+            for (final Throwable suppressed : chain.get(i).getSuppressed()) {
+                if (suppressed != rejection) {
+                    rejection.addSuppressed(suppressed);
+                }
+            }
+        }
     }
 
     /**
      * Collects the encoded payload, rejecting a write that would exceed {@code maxSize} before copying it.
      * Kryo hands this stream its whole internal buffer on each flush, so a payload that fits that buffer
      * (the common case) arrives in one write, whose exact-size copy becomes the payload itself. Later
-     * writes accumulate into chunks that start at 8 KB and double up to 1 MB, never exceeding the
-     * remaining {@code maxSize} budget; a single write larger than the current chunk size gets one
-     * chunk of exactly the bytes it still needs, so it is copied in one step rather than split. The
-     * chunks are joined once at the end, avoiding thousands of small-chunk allocations and the
-     * single-byte array allocation {@link #write(int)} would otherwise need.
+     * writes accumulate into chunks that start at 8 KiB and double up to 1 MiB within the
+     * remaining {@code maxSize} budget. A short final flush at a chunk boundary gets an
+     * exact-size chunk. The chunks are joined once at the end.
      */
     private static final class SizeLimitedOutputStream extends OutputStream {
         private static final int INITIAL_CHUNK_SIZE = 8192;
@@ -456,7 +432,7 @@ public class KryoTranscoder<T> implements Transcoder<T> {
                 return;
             }
 
-            if (size == 0 && firstChunk == null && activeChunk == null) {
+            if (size == 0) {
                 firstChunk = Arrays.copyOfRange(data, offset, offset + length);
                 size = length;
                 return;
@@ -487,16 +463,25 @@ public class KryoTranscoder<T> implements Transcoder<T> {
                 }
 
                 fullChunks.add(activeChunk);
-                nextChunkSize = Math.min(MAX_CHUNK_SIZE, nextChunkSize << 1);
+                // A custom serializer can continue after a short flush. Restart growth for
+                // such writes so a few extra bytes don't immediately reserve another MiB.
+                nextChunkSize = activeChunk.length < INITIAL_CHUNK_SIZE ? INITIAL_CHUNK_SIZE : Math.min(MAX_CHUNK_SIZE, nextChunkSize << 1);
             }
 
-            final int remainingBudget = maxSize - size;
-            final int target = Math.max(minNeeded, Math.min(nextChunkSize, remainingBudget));
+            // Kryo normally flushes whole 8 KiB buffers followed by one short tail. At a
+            // growth boundary even a one-byte tail would otherwise allocate up to 1 MiB.
+            final boolean shortTail = size > 0 && size % INITIAL_CHUNK_SIZE == 0 && minNeeded < INITIAL_CHUNK_SIZE;
+            final int target = shortTail ? minNeeded : Math.max(minNeeded, Math.min(nextChunkSize, maxSize - size));
             activeChunk = new byte[target];
             activeChunkPos = 0;
         }
 
         byte[] toByteArray() {
+            // Never publish a partial payload if a custom serializer swallowed a rejected write.
+            if (sizeFailure != null) {
+                throw sizeFailure;
+            }
+
             if (activeChunk == null) {
                 return firstChunk == null ? N.EMPTY_BYTE_ARRAY : firstChunk;
             }
@@ -532,6 +517,11 @@ public class KryoTranscoder<T> implements Transcoder<T> {
                 if (length <= maxSize - size) {
                     return;
                 }
+                // A serializer may catch this rejection and keep running. No later write can
+                // succeed, so release the accumulated payload before returning control to it.
+                firstChunk = null;
+                activeChunk = null;
+                fullChunks = null;
                 // Serialization stops here, so the full size is unknown; report what it reached.
                 sizeFailure = new IllegalArgumentException(
                         "Encoded data size (at least " + ((long) size + length) + " bytes) exceeds maxSize (" + maxSize + " bytes)");
@@ -545,12 +535,6 @@ public class KryoTranscoder<T> implements Transcoder<T> {
             // serializer swallowed the rejection) instead of attaching a copy of the rejection to the
             // rejection itself as a suppressed failure.
             throw new IllegalArgumentException(sizeFailure.getMessage(), sizeFailure);
-        }
-
-        void throwIfRejected() {
-            if (sizeFailure != null) {
-                throw sizeFailure;
-            }
         }
     }
 
@@ -573,10 +557,9 @@ public class KryoTranscoder<T> implements Transcoder<T> {
      * and no configured serializer provides its instantiation. Custom serializers and class
      * registrations must match those used to encode the entry. Entries marked with non-zero
      * Memcached flags are rejected up front, whereas {@code flags == 0} Kryo payloads carry no
-     * format marker, so unflagged foreign data is not always detected: a counter's ASCII digits
-     * always fail, but other unflagged bytes (for example, a raw UTF-8 string stored with
-     * {@code flags == 0} by the stock transcoder) can decode into an unrelated object, such as an
-     * empty {@code OptionalInt}.
+     * format marker. Unflagged foreign bytes can fail to decode or yield an unrelated object.
+     * Even a counter's ASCII digits can form a valid Kryo payload with some registrations.
+     * Use separate keys for native counters and serialized objects.
      *
      * <p><b>Usage Examples:</b>
      * <pre>{@code
@@ -601,8 +584,8 @@ public class KryoTranscoder<T> implements Transcoder<T> {
      * @param d the cached data to decode and deserialize; if {@code null}, {@code null} is returned
      * @return the deserialized object of type {@code T}, or {@code null} if {@code d} is
      *         {@code null}, its data is empty (with {@code flags == 0}), or {@code null} was originally encoded
-     * @throws IllegalArgumentException if the parser's Kryo registrations assign one registration ID to
-     *         two different classes
+     * @throws IllegalArgumentException if the payload exceeds {@link #getMaxSize()} or the parser's
+     *         Kryo registrations assign one registration ID to two different classes
      * @throws RuntimeException if the payload carries non-zero Memcached flags (e.g. an entry written
      *         with Java serialization, GZIP compression, or primitive packing by another transcoder,
      *         including zero-length packed values), is corrupt or truncated,
@@ -636,39 +619,17 @@ public class KryoTranscoder<T> implements Transcoder<T> {
             return null;
         }
 
-        try {
-            return kryoParser.decode(data);
-        } catch (final NoClassDefFoundError e) {
-            // A payload naming a class that is missing, cannot be initialized, or (on a
-            // case-insensitive file system) differs from a real class only in case fails inside
-            // Class.forName with NoClassDefFoundError; report it like any other undecodable payload.
-            throw KryoFailures.ofDecode(e);
-        } catch (final IncompatibleClassChangeError e) {
-            // Kryo's generated (ReflectASM) constructor accessor executes `new` directly, so a foreign
-            // payload whose leading bytes resolve to an abstract registered class (e.g. the ASCII
-            // digits '6'/'9' of a memcached counter -> InputStream/OutputStream) surfaces as an
-            // InstantiationError rather than the documented KryoException. Other foreign bytes (e.g.
-            // a raw string stored by another transcoder) can decode into a type-confused object graph
-            // whose interface calls throw the parent IncompatibleClassChangeError. An incompatibly
-            // changed application class can raise those same two errors, which the type cannot tell
-            // apart, so the message names both causes and keeps the error. The other subclasses
-            // (NoSuchMethodError, IllegalAccessError, ...) come only from such a class change, so
-            // they propagate unchanged.
-            if (e.getClass() != IncompatibleClassChangeError.class && !(e instanceof InstantiationError)) {
-                throw e;
-            }
-
-            throw KryoFailures.ofDecode(e);
+        // Direct callers can supply CachedData created with a larger limit than this reader's.
+        if (data.length > maxSize) {
+            throw new IllegalArgumentException("Encoded data size (" + data.length + " bytes) exceeds maxSize (" + maxSize + " bytes)");
         }
+
+        return CacheKryo.decode(parser(), data, "a compatible KryoTranscoder");
     }
 
     /**
-     * Builds the {@link KryoException}s for encode and decode failures. Kept in a nested class so
-     * the only bytecode reference to the Kryo exception type is resolved lazily, at the moment of
-     * such a failure: a {@code throw new KryoException(...)} in {@link #encode(Object)} or
-     * {@link #decode(CachedData)} itself would make the verifier load the Kryo class when linking
-     * this class, replacing the actionable {@link IllegalStateException} raised when Kryo is absent
-     * with a bare {@code NoClassDefFoundError}.
+     * Keep references to the optional exception type out of the verifier's path when loading
+     * this transcoder. Without Kryo, construction can then report the missing dependency.
      */
     private static final class KryoFailures {
         private KryoFailures() {
@@ -682,18 +643,13 @@ public class KryoTranscoder<T> implements Transcoder<T> {
         static RuntimeException ofUnsupportedFlags(final int flags) {
             return new KryoException("Cannot decode CachedData with unsupported flags (" + flags + "): KryoTranscoder only decodes entries with flags == 0");
         }
-
-        static RuntimeException ofDecode(final LinkageError e) {
-            return new KryoException("Cannot decode the cached bytes as a Kryo payload (" + e.getMessage()
-                    + "): either the entry was not written by a compatible KryoTranscoder (e.g. an incr/decr counter), or a class used while decoding"
-                    + " is missing or binary-incompatible with the code that uses it", e);
-        }
     }
 
     /**
      * Returns the maximum allowed size, in bytes, for cached objects.
-     * Objects whose serialized size exceeds this value will fail to cache with an
-     * {@link IllegalArgumentException} during {@link #encode(Object)}.
+     * Both {@link #encode(Object)} and {@link #decode(CachedData)} reject payloads larger
+     * than this limit with an {@link IllegalArgumentException}.
+     * This limit applies to encoded bytes. It does not bound the size of the decoded object graph.
      *
      * <p>The returned value is fixed at construction time. It lets callers query the size limit
      * and decide whether to attempt caching particular objects.

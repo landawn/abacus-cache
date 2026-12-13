@@ -4,6 +4,7 @@
 
 package com.landawn.abacus.cache;
 
+import static org.junit.jupiter.api.Assertions.assertArrayEquals;
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertNotNull;
@@ -18,6 +19,7 @@ import java.util.Iterator;
 import java.util.List;
 import java.util.Map;
 import java.util.concurrent.Future;
+import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicInteger;
 
 import org.junit.jupiter.api.AfterAll;
@@ -233,6 +235,15 @@ class SpyMemcachedIT {
         assertEquals(-1L, cache.incr("no-such-counter"));
     }
 
+    @Test
+    void unsignedOverflowAppliesTheDeltaOnceAndLeavesTheConnectionUsable() {
+        assertEquals(Long.MAX_VALUE, cache.incr("unsigned-counter", 1, Long.MAX_VALUE, 60_000));
+        assertThrows(ArithmeticException.class, () -> cache.incr("unsigned-counter", 1, 0));
+        assertEquals(Long.MAX_VALUE, cache.decr("unsigned-counter", 1));
+        assertTrue(cache.put("after-overflow", "ok", 60_000));
+        assertEquals("ok", cache.get("after-overflow"));
+    }
+
     /**
      * Regression test for the Kryo-transcoder counter-poisoning bug.
      *
@@ -281,6 +292,16 @@ class SpyMemcachedIT {
     }
 
     @Test
+    void largeReplacementWithAbsoluteExpirationRoundTrips() {
+        // The encoded size has seven decimal digits and still fits Memcached's default 1 MiB item limit.
+        final byte[] value = new byte[1_000_000];
+        value[value.length - 1] = 42;
+        assertTrue(cache.put("large", "old", 60_000));
+        assertTrue(cache.replace("large", value, TimeUnit.DAYS.toMillis(31)));
+        assertArrayEquals(value, (byte[]) cache.get("large"));
+    }
+
+    @Test
     void setLongTtlIsStoredAndRetrievable() {
         // A TTL beyond 30 days is converted to an absolute Unix expiration timestamp. The value must be
         // immediately retrievable (i.e. NOT stored already-expired, which is what a botched conversion
@@ -291,8 +312,21 @@ class SpyMemcachedIT {
     }
 
     @Test
+    void containsKeyHandlesSerializedNullsAndNativeCounters() {
+        assertFalse(cache.containsKey("maybe-null"));
+        assertTrue(cache.put("maybe-null", null, 60_000));
+        assertTrue(cache.containsKey("maybe-null"));
+        assertNull(cache.get("maybe-null"));
+        assertEquals(42L, cache.incr("counter", 1, 42L, 60_000L));
+        assertTrue(cache.containsKey("counter"));
+        assertEquals(43L, cache.incr("counter"));
+        assertTrue(cache.remove("counter"));
+        assertFalse(cache.containsKey("counter"));
+    }
+
+    @Test
     void setNullValueIsStoredAndReadsBackNull() {
-        // A null value is accepted (memcached stores the empty Kryo payload); get maps it back to null.
+        // Memcached stores Kryo's encoded null marker, which get decodes back to null.
         assertTrue(cache.put("maybe-null", null, 60_000));
         assertNull(cache.get("maybe-null"));
     }

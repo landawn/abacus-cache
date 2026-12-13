@@ -1,0 +1,187 @@
+/*
+ * Copyright (c) 2026, Haiyang Li. All rights reserved.
+ */
+
+package com.landawn.abacus.cache;
+
+import static org.junit.jupiter.api.Assertions.assertArrayEquals;
+import static org.junit.jupiter.api.Assertions.assertAll;
+import static org.junit.jupiter.api.Assertions.assertEquals;
+import static org.junit.jupiter.api.Assertions.assertThrows;
+import static org.junit.jupiter.api.Assertions.assertTrue;
+
+import java.io.ByteArrayInputStream;
+import java.io.ByteArrayOutputStream;
+import java.sql.Timestamp;
+import java.time.Instant;
+import java.util.Arrays;
+import java.util.HexFormat;
+import java.util.UUID;
+
+import org.junit.jupiter.api.Test;
+import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.ValueSource;
+
+import com.esotericsoftware.kryo.Kryo;
+import com.esotericsoftware.kryo.KryoException;
+import com.esotericsoftware.kryo.Serializer;
+import com.esotericsoftware.kryo.io.Input;
+import com.esotericsoftware.kryo.io.Output;
+import com.esotericsoftware.kryo.serializers.DefaultSerializers;
+import com.landawn.abacus.parser.KryoParser;
+import com.landawn.abacus.parser.ParserFactory;
+
+class CacheKryoTest {
+    private final KryoParser cache = CacheKryo.createParser();
+
+    @Test
+    void globalClassRegistrationsPreserveUserCodecsAndExistingUuidPayloads() throws ReflectiveOperationException {
+        // ParserFactory has no unregister operation. The test must not change any other reader.
+        final Class<?> checks = Class.forName(RegistrationChecks.class.getName(), true, new IsolatedCacheClassLoader(true));
+        ((Runnable) checks.getConstructor().newInstance()).run();
+    }
+
+    public static final class RegistrationChecks implements Runnable {
+        @Override
+        public void run() {
+            final UUID id = new UUID(1, 2);
+            final KryoParser original = CacheKryo.createParser();
+            final byte[] cachedId = original.encode(id);
+            // The next implicit ID in abacus-common used to collide with the cache's UUID ID.
+            ParserFactory.registerKryo(AdditionalValue.class);
+            final KryoParser later = CacheKryo.createParser();
+            assertAll(() -> assertEquals(id, original.decode(cachedId)), () -> assertEquals(id, later.decode(cachedId)),
+                    () -> assertArrayEquals(cachedId, later.encode(id)), () -> checkCustomRegistrations(id));
+        }
+
+        private static void checkCustomRegistrations(final UUID id) {
+            // An application may already own the preferred cache ID. It must keep both
+            // its registration and the ability to use UUIDs with an independent reader.
+            ParserFactory.registerKryo(AdditionalValue.class, 16_381);
+            final KryoParser withCollision = CacheKryo.createParser();
+            final AdditionalValue valueAtPreferredId = new AdditionalValue();
+            valueAtPreferredId.value = 42;
+            final AdditionalValue read = withCollision.decode(ParserFactory.createKryoParser().encode(valueAtPreferredId));
+            assertEquals(42, read.value);
+            assertEquals(id, CacheKryo.createParser().decode(withCollision.encode(id)));
+
+            ParserFactory.registerKryo(UUID.class, new DefaultSerializers.UUIDSerializer(), 13_000);
+            ParserFactory.registerKryo(Timestamp.class, new Serializer<Timestamp>() {
+                @Override
+                public void write(final Kryo kryo, final Output output, final Timestamp value) {
+                    output.writeLong(value.getTime());
+                    output.writeInt(value.getNanos());
+                }
+
+                @Override
+                public Timestamp read(final Kryo kryo, final Input input, final Class<? extends Timestamp> type) {
+                    final Timestamp result = new Timestamp(input.readLong());
+                    result.setNanos(input.readInt());
+                    return result;
+                }
+            });
+            final KryoParser application = ParserFactory.createKryoParser();
+            final Timestamp precise = Timestamp.from(Instant.ofEpochSecond(-2, 999_999_999));
+            final KryoParser reader = CacheKryo.sharedParser();
+            for (final Object value : new Object[] { id, precise }) {
+                final byte[] legacy = application.encode(value);
+                assertEquals(value, reader.decode(legacy));
+                assertArrayEquals(legacy, reader.encode(value));
+                assertEquals(value, application.decode(reader.encode(value)));
+            }
+        }
+    }
+
+    public static final class AdditionalValue {
+        public int value;
+    }
+
+    @Test
+    void millisecondTimestampsKeepTheExistingWireFormatAndDoNotConsumeTheNextField() {
+        final KryoParser legacy = ParserFactory.createKryoParser();
+        final Timestamp[] values = { new Timestamp(0), new Timestamp(128), new Timestamp(-1), null, new Timestamp(Long.MIN_VALUE),
+                new Timestamp(Long.MAX_VALUE), new Timestamp(0) };
+        final byte[] legacyBytes = legacy.encode(values);
+
+        assertArrayEquals(legacyBytes, cache.encode(values));
+        assertArrayEquals(values, cache.<Timestamp[]> decode(legacyBytes));
+        assertArrayEquals(values, legacy.<Timestamp[]> decode(cache.encode(values)));
+    }
+
+    @Test
+    void mixedPrecisionAndPreEpochTimestampsRoundTripAcrossIndependentParsers() {
+        final Timestamp beforeEpoch = Timestamp.from(Instant.ofEpochSecond(-1, 999_999_999));
+        final Timestamp afterEpoch = Timestamp.from(Instant.ofEpochSecond(1, 1));
+        final Timestamp[] values = { beforeEpoch, new Timestamp(0), afterEpoch, new Timestamp(128), null, beforeEpoch };
+        final UUID id = UUID.fromString("ba5a53b0-1d6f-4767-98f4-fce35f6b7877");
+        final Object[] payload = { values, id, new UUID[] { id, null }, "end" };
+
+        assertArrayEquals(payload, CacheKryo.createParser().<Object[]> decode(cache.encode(payload)));
+    }
+
+    @Test
+    void legacyUuidWrittenWithReflectiveAccessKeepsBothHalves() {
+        // Produced by the unmodified abacus-common 8.3.6 parser with java.util open to Kryo.
+        final byte[] legacy = HexFormat.of().parseHex("01006a6176612e7574696c2e555549c4f5f2f68fc28caa9af1c28caaf6909eabb424");
+        assertEquals(UUID.fromString("12345678-8765-4321-8765-abcdef012345"), cache.<UUID> decode(legacy));
+    }
+
+    @ParameterizedTest
+    @ValueSource(ints = { -1, 1_000_000_000 })
+    void malformedTimestampFractionIsRejected(final int nanos) {
+        final byte[] original = cache.encode(Timestamp.from(Instant.ofEpochSecond(0, 1)));
+        // Replace the final one-byte fraction, retaining the parser's type ID and marker.
+        try (Output output = new Output(original.length + 5)) {
+            output.write(original, 0, original.length - 1);
+            output.writeVarInt(nanos, true);
+            final byte[] damaged = output.toBytes();
+            final KryoException failure = assertThrows(KryoException.class, () -> cache.decode(damaged));
+            assertTrue(failure.getMessage().contains("nanoseconds"), failure::getMessage);
+        }
+    }
+
+    @Test
+    void preciseTimestampRejectsAnInvalidSecondAnchor() {
+        final byte[] encoded = cache.encode(Timestamp.from(Instant.ofEpochSecond(0, 1)));
+        // A one-byte nanos field follows the two-byte varint for 500 ms.
+        encoded[encoded.length - 3] ^= 1;
+        final KryoException failure = assertThrows(KryoException.class, () -> cache.decode(encoded));
+        assertTrue(failure.getMessage().contains("midpoint"), failure::getMessage);
+    }
+
+    @Test
+    void preciseTimestampMarkerSurvivesStreamRefillsBetweenBytes() {
+        final Timestamp precise = Timestamp.from(Instant.ofEpochSecond(-1, 123_456_789));
+        final Timestamp[] values = { new Timestamp(0), precise, new Timestamp(0), precise };
+        final ByteArrayOutputStream out = new ByteArrayOutputStream();
+        cache.serialize(values, out);
+        final ByteArrayInputStream oneBytePerRead = new ByteArrayInputStream(out.toByteArray()) {
+            @Override
+            public int read(final byte[] bytes, final int offset, final int length) {
+                return super.read(bytes, offset, Math.min(length, 1));
+            }
+        };
+
+        assertArrayEquals(values, cache.deserialize(oneBytePerRead, Timestamp[].class));
+    }
+
+    @Test
+    void timestampNanosCanCrossEitherBoundaryOfTheMillisecondRange() {
+        for (final long millis : new long[] { Long.MIN_VALUE, Long.MAX_VALUE }) {
+            for (final int nanos : new int[] { 0, 1, 192_000_000, 807_000_000, 999_000_000, 999_999_999 }) {
+                final Timestamp value = new Timestamp(millis);
+                value.setNanos(nanos);
+                final Timestamp result = cache.decode(cache.encode(value));
+                assertEquals(value.getTime(), result.getTime());
+                assertEquals(value.getNanos(), result.getNanos());
+            }
+        }
+    }
+
+    @Test
+    void truncatedPreciseTimestampDoesNotDecodeAsTheEpoch() {
+        final byte[] encoded = cache.encode(Timestamp.from(Instant.ofEpochSecond(-1, 123_456_789)));
+        final byte[] truncated = Arrays.copyOf(encoded, encoded.length - 1);
+        assertThrows(KryoException.class, () -> cache.decode(truncated));
+    }
+}

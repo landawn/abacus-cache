@@ -50,6 +50,10 @@ class ChronicleMapTest {
         final ChronicleMap<String, Integer> map = new ChronicleMap<>(64, 0L);
 
         try {
+            // The compatibility constructor delegates directly to LocalCache's two-argument overload.
+            assertEquals(64, map.stats().capacity());
+            assertEquals(Cache.DEFAULT_LIVE_TIME, map.defaultLiveTime);
+            assertEquals(Cache.DEFAULT_MAX_IDLE_TIME, map.defaultMaxIdleTime);
             assertTrue(map.put("count", 42));
             assertEquals(Integer.valueOf(42), map.getOrNull("count"));
         } finally {

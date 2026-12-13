@@ -622,7 +622,7 @@ class OffHeapCacheTest {
 
             @Override
             public boolean remove(final String key) {
-                return memStore.remove(key) != null;
+                throw new AssertionError("A confirmed store miss must not trigger a redundant deletion");
             }
         };
 

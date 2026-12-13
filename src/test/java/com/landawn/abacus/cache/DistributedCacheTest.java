@@ -12,6 +12,7 @@ import static org.junit.jupiter.api.Assertions.assertNull;
 import static org.junit.jupiter.api.Assertions.assertSame;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
+import static org.mockito.Mockito.doAnswer;
 import static org.mockito.Mockito.doThrow;
 import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.times;
@@ -21,6 +22,7 @@ import static org.mockito.Mockito.verifyNoMoreInteractions;
 import static org.mockito.Mockito.when;
 
 import java.nio.charset.StandardCharsets;
+import java.time.Duration;
 import java.util.Base64;
 import java.util.List;
 import java.util.Optional;
@@ -226,6 +228,29 @@ class DistributedCacheTest {
         }
     }
 
+    @Test
+    void operationsRespectTheSameCustomKeyWithoutReencodingIt() {
+        final DistributedCacheClient<String> client = newClient();
+        final DistributedCache<String, String> cache = new DistributedCache<>(client, "unused:") {
+            @Override
+            protected String generateKey(final String key) {
+                return "custom:" + key;
+            }
+        };
+        try {
+            when(client.put("custom:key", "value", 1234)).thenReturn(true);
+            when(client.get("custom:key")).thenReturn("value");
+            assertTrue(cache.put("key", "value", 1234, 0));
+            assertEquals("value", cache.getOrNull("key"));
+            assertTrue(cache.containsKey("key"));
+            cache.remove("key");
+            verify(client, times(2)).get("custom:key");
+            verify(client).remove("custom:key");
+        } finally {
+            cache.close();
+        }
+    }
+
     @ParameterizedTest
     @ValueSource(strings = { "", "tenant:" })
     void operationsUseTheSameEncodedKeyAndOnlyTheTtl(final String prefix) {
@@ -337,6 +362,60 @@ class DistributedCacheTest {
     }
 
     @Test
+    void disconnectCanWaitForACompletionCallbackThatAlsoClosesTheWrapper() {
+        final DistributedCacheClient<String> client = newClient();
+        final DistributedCache<String, String> cache = new DistributedCache<>(client);
+        doAnswer(_ -> {
+            assertTrue(cache.isClosed());
+            final Thread callback = Thread.startVirtualThread(cache::close);
+            assertTrue(callback.join(Duration.ofSeconds(5)), "disconnect must not hold the wrapper lock while waiting for callbacks");
+            return null;
+        }).when(client).disconnect();
+
+        cache.close();
+        verify(client, times(1)).disconnect();
+    }
+
+    @Test
+    void closeRestoresADirectInterruptionReportedDuringDisconnect() {
+        final DistributedCacheClient<String> client = newClient();
+        final DistributedCache<String, String> cache = new DistributedCache<>(client);
+        doAnswer(_ -> {
+            throw new InterruptedException("disconnect interrupted");
+        }).when(client).disconnect();
+
+        try {
+            cache.close();
+            assertTrue(Thread.currentThread().isInterrupted());
+            cache.close();
+            assertTrue(cache.isClosed());
+            verify(client).disconnect();
+        } finally {
+            Thread.interrupted();
+        }
+    }
+
+    @Test
+    void closePreservesAnExistingInterruptEvenWhenAClientConsumesItAndFails() {
+        final DistributedCacheClient<String> client = newClient();
+        final DistributedCache<String, String> cache = new DistributedCache<>(client);
+        doAnswer(_ -> {
+            Thread.interrupted();
+            throw new IllegalStateException("closing client");
+        }).when(client).disconnect();
+
+        Thread.currentThread().interrupt();
+        try {
+            cache.close();
+            assertTrue(Thread.currentThread().isInterrupted());
+        } finally {
+            Thread.interrupted();
+        }
+        assertTrue(cache.isClosed());
+        verify(client).disconnect();
+    }
+
+    @Test
     void closeIsIdempotent() {
         final DistributedCacheClient<String> client = newClient();
         final DistributedCache<String, String> cache = new DistributedCache<>(client);
@@ -373,6 +452,32 @@ class DistributedCacheTest {
         assertThrows(IllegalStateException.class, () -> cache.put("k", "v", 0, 0));
         assertThrows(IllegalStateException.class, () -> cache.remove("k"));
         assertThrows(IllegalStateException.class, cache::clear);
+    }
+
+    @ParameterizedTest
+    @ValueSource(strings = { "get", "containsKey", "put", "remove" })
+    void closeDuringKeyConversionPreventsDispatchToTheDisconnectedClient(final String operation) {
+        final DistributedCacheClient<String> client = newClient();
+        final DistributedCache<Object, String> cache = new DistributedCache<>(client);
+        final Object key = new Object() {
+            @Override
+            public String toString() {
+                cache.close();
+                return "key";
+            }
+        };
+
+        assertThrows(IllegalStateException.class, () -> {
+            switch (operation) {
+                case "get" -> cache.getOrNull(key);
+                case "containsKey" -> cache.containsKey(key);
+                case "put" -> cache.put(key, "value");
+                case "remove" -> cache.remove(key);
+                default -> throw new AssertionError(operation);
+            }
+        });
+        verify(client).disconnect();
+        verifyNoMoreInteractions(client);
     }
 
     /**

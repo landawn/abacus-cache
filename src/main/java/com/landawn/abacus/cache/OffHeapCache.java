@@ -59,32 +59,60 @@ import lombok.experimental.Accessors;
  * <p>Important notes:
  * <ul>
  * <li>Not designed for tiny objects (&lt; 128 bytes after serialization)</li>
- * <li>Objects are copied, so modifications don't affect cached values</li>
- * <li>Without Kryo on the classpath (and with no custom serializer), values are serialized as JSON,
- *     which restores a value's runtime class but not its erased type arguments: the elements of a
- *     collection or map value come back in their JSON-native forms. JDK collection and map classes
+ * <li>Objects are copied, so modifications don't affect cached values.</li>
+ * <li>With either default codec, the type registry can map a top-level date subclass to its
+ *     JDK base type. The original subclass and its extra state may be lost. Kryo's default
+ *     date serializer can also truncate a {@link java.sql.Timestamp} subclass to milliseconds,
+ *     even in an array that retains its component type. Supply both serialization callbacks
+ *     when subclass identity, state or precision must be preserved.</li>
+ * <li>The paired Kryo defaults preserve nanoseconds for exact {@link java.sql.Timestamp} values, including in
+ *     arrays and bean properties, and support {@link java.util.UUID} without opening
+ *     {@code java.util} to reflection. An existing global UUID registration or custom timestamp
+ *     serializer takes precedence. Finish global registrations before using any built-in
+ *     cache codec and keep them stable. Configure both serialization callbacks to use
+ *     different codecs or to handle types Kryo cannot instantiate, such as
+ *     {@code Collections.unmodifiableList(...)} wrappers. When exactly one callback is
+ *     supplied, its counterpart uses the ordinary Kryo parser without these cache-specific
+ *     registrations. Its standard timestamp encoding has millisecond precision.</li>
+ * <li>Without Kryo on the classpath, the default callbacks serialize values as JSON,
+ *     which cannot restore erased type arguments. Elements of collections, maps, generic optionals
+ *     and holders come back in their JSON-native forms. JDK collection and map classes
  *     the JSON parser cannot instantiate come back as an instantiable JDK class implementing the
- *     same collection/map interfaces, keeping their iteration order (also as an array's component
- *     type). For example, an {@code EnumSet<TimeUnit>} reads back as a {@code LinkedHashSet<String>}
+ *     same collection/map interfaces, including in arrays. Insertion-ordered stand-ins preserve
+ *     iteration order. Custom comparators are lost, so sorted values may change order or fail
+ *     to deserialize. For example, an {@code EnumSet<TimeUnit>} reads back as a {@code LinkedHashSet<String>}
  *     (a caller expecting an {@code EnumSet} gets a {@link ClassCastException}), an {@code EnumMap}
  *     as a {@code LinkedHashMap} with {@code String} keys, and an {@code EnumSet<?>[]} as a
- *     {@code LinkedHashSet<?>[]}. Other arrays keep their component type and bean properties their
- *     declared generic types</li>
- * <li>{@link java.nio.ByteBuffer} values store bytes from index 0 to the current position. Reads
+ *     {@code LinkedHashSet<?>[]}. Other arrays keep their component type when the parser can
+ *     reconstruct assignable elements. Bean properties keep their declared generic types.
+ *     The paired defaults wrap top-level text and generic optionals in JSON
+ *     arrays to preserve isolated UTF-16 surrogates and distinguish empty strings from absent
+ *     values. They preserve millisecond precision for top-level
+ *     {@link java.util.Date}, {@link java.sql.Date} and {@link java.sql.Time} values, and
+ *     nanosecond precision for top-level {@link java.sql.Timestamp} values and {@code Timestamp[]}
+ *     arrays. These date formats require integer JSON components. A timestamp array can
+ *     contain explicit nulls. Missing elements and fractional fields fail decoding.
+ *     Arrays of date subclasses require custom callbacks. Other nested dates
+ *     follow the JSON parser's formatting rules. When only one callback is customized, the
+ *     other uses the ordinary JSON parser format without the cache's scalar wrappers.</li>
+ * <li>{@code byte[]} and {@link java.nio.ByteBuffer} values bypass serialization. A buffer stores
+ *     bytes from index zero up to, but excluding, its position. A flipped buffer therefore stores
+ *     zero bytes. A multi-block memory put stages direct and read-only buffers one block at a time.
+ *     Disk writes and reads require a heap array large enough for the entire value. Buffer reads
  *     return independent writable, array-backed heap buffers for all inputs, including direct,
  *     read-only, and file-mapped buffers. A returned buffer's position and limit both equal the
  *     number of stored bytes, mirroring how a put reads its value, so call {@code flip()} before
  *     reading from it. Directness, read-only status, and the original file mapping
  *     are not preserved. Use {@code ByteBuffer} as the cache's buffer value type;
  *     {@code V = MappedByteBuffer} is unsupported because that subtype is not preserved</li>
- * <li>Requires a JVM flag for Unsafe memory access on JDK 24+ (see below)</li>
+ * <li>Uses {@code Unsafe} memory access, which can trigger a warning on JDK 24+ (see below)</li>
  * <li>Memory is allocated during construction and normally retained for the application lifetime;
  *     a registered JVM shutdown hook releases it at process shutdown, and {@link #close()} is
  *     available for deliberate early decommissioning</li>
  * </ul>
  *
- * <p>Required JVM flag on JDK 24+ (JEP 498) — permits the {@code sun.misc.Unsafe} memory-access
- * methods this cache is built on. Without it, JDK 24+ (default mode {@code warn}) prints the JVM's
+ * <p>The following JVM flag explicitly permits {@code sun.misc.Unsafe} memory access on JDK 24+
+ * (JEP 498). In {@code warn} mode, the JVM prints its
  * single {@code Unsafe} memory-access warning when this class is initialized (its static initializer
  * is the first {@code Unsafe} memory-access call), unless another library already triggered that
  * one-time warning earlier. Under
@@ -122,6 +150,16 @@ import lombok.experimental.Accessors;
  * System.out.println("Memory utilization: " +
  *     (double) stats.occupiedMemory() / stats.allocatedMemory());
  * }</pre>
+ *
+ * <p><b>Capacity and eviction.</b> Each 1 MiB segment holds slots of one size. A put can run
+ * out of suitable slots even when the total free space exceeds the value's size. If allocation
+ * fails for a value that could fit in an empty cache and disk fallback is unavailable or
+ * declines the write, the put normally returns {@code false}. It may also request asynchronous
+ * eviction, even with periodic maintenance disabled. If the shared executor rejects that
+ * request, the put throws {@link RejectedExecutionException}. A pass removes expired memory
+ * entries first, then selects the least recently accessed memory entries to reach the target.
+ * A pending pass or one completed in the last three seconds suppresses another request.
+ * Oversized values that could never fit and disk-only writes skip pressure eviction.
  *
  * <p><b>Thread Safety:</b> This cache is thread-safe for concurrent reads, writes, removals, and
  * statistics queries. {@link #close()} coordinates with in-flight operations and cannot be called
@@ -208,7 +246,7 @@ public class OffHeapCache<K, V> extends AbstractOffHeapCache<K, V> {
      * <p><b>Memory Management:</b>
      * Memory is allocated immediately from native (off-heap) memory. The eviction process runs
      * periodically at the specified interval to remove expired entries and reclaim memory from
-     * empty segments. Setting evictDelay to 0 or negative disables automatic eviction, but
+     * empty segments. Setting evictDelay to 0 or negative disables periodic maintenance, but
      * expired entries will still be removed lazily on access.
      *
      * <p><b>Usage Examples:</b>
@@ -224,7 +262,7 @@ public class OffHeapCache<K, V> extends AbstractOffHeapCache<K, V> {
      *
      * @param capacityInMB the total off-heap memory to allocate in megabytes. Must be positive.
      *                     The actual capacity will be {@code capacityInMB * 1048576L} bytes.
-     * @param evictDelay the delay between eviction runs in milliseconds. Use 0 or negative to disable automatic eviction.
+     * @param evictDelay the delay between eviction runs in milliseconds. Use 0 or negative to disable periodic maintenance.
      * @throws IllegalArgumentException if {@code capacityInMB} is not positive
      * @throws OutOfMemoryError if native memory allocation fails, or if the Java heap cannot hold the
      *         per-megabyte segment bookkeeping
@@ -260,7 +298,7 @@ public class OffHeapCache<K, V> extends AbstractOffHeapCache<K, V> {
      *
      * @param capacityInMB the total off-heap memory to allocate in megabytes. Must be positive.
      *                     The actual capacity will be {@code capacityInMB * 1048576L} bytes.
-     * @param evictDelay the delay between eviction runs in milliseconds. Use 0 or negative to disable automatic eviction.
+     * @param evictDelay the delay between eviction runs in milliseconds. Use 0 or negative to disable periodic maintenance.
      * @param defaultLiveTime default time-to-live for entries in milliseconds. Use 0 or negative for no TTL expiration.
      * @param defaultMaxIdleTime default maximum idle time for entries in milliseconds. Use 0 or negative for no idle timeout.
      * @throws IllegalArgumentException if {@code capacityInMB} is not positive
@@ -299,14 +337,12 @@ public class OffHeapCache<K, V> extends AbstractOffHeapCache<K, V> {
      *                     will be split across multiple blocks. Unlike {@link Builder#build()}, this
      *                     constructor performs no {@code 0}-to-default substitution; pass 8192 for the
      *                     conventional block size.
-     * @param evictDelay the delay between eviction runs in milliseconds. Use 0 or negative to disable automatic eviction.
+     * @param evictDelay the delay between eviction runs in milliseconds. Use 0 or negative to disable periodic maintenance.
      * @param defaultLiveTime default time-to-live for entries in milliseconds. Use 0 or negative for no TTL expiration.
      * @param defaultMaxIdleTime default maximum idle time for entries in milliseconds. Use 0 or negative for no idle timeout.
-     * @param vacatingFactor factor (0.0-1.0) controlling how aggressive a vacate is. Vacate is triggered when
-     *                       off-heap memory cannot satisfy a put and no disk store absorbs the value; this
-     *                       fraction of the memory-resident entries is then evicted (LRU first) to free space. It does
-     *                       NOT control when vacating starts. Use 0.0 to apply the DEFAULT_VACATING_FACTOR
-     *                       (0.2). Typical values range from 0.1 to 0.3.
+     * @param vacatingFactor target fraction of memory entries to reclaim in a pressure eviction
+     *                       pass, in {@code [0.0, 1.0]}. Expired entries count toward the target.
+     *                       A value of {@code 0.0} selects the default ({@code 0.2}).
      * @param serializer custom serializer for converting values to byte streams, or null for default serialization
      *                   (Kryo if available, otherwise JSON). The serializer should write the complete serialized
      *                   form to the provided ByteArrayOutputStream.
@@ -338,7 +374,7 @@ public class OffHeapCache<K, V> extends AbstractOffHeapCache<K, V> {
             final BiFunction<byte[], Type<V>, ? extends V> deserializer, final OffHeapStore<K> offHeapStore, final boolean statsTimeOnDisk,
             final TriPredicate<ActivityPrint, Integer, Long> testerForLoadingItemFromDiskToMemory, final TriFunction<K, V, Integer, Integer> storeSelector)
             throws IllegalArgumentException, OutOfMemoryError, RejectedExecutionException, IllegalStateException {
-        super(capacityInMB, maxBlockSize, evictDelay, defaultLiveTime, defaultMaxIdleTime, vacatingFactor, 0, serializer, deserializer, offHeapStore,
+        super(capacityInMB, maxBlockSize, evictDelay, defaultLiveTime, defaultMaxIdleTime, vacatingFactor, serializer, deserializer, offHeapStore,
                 statsTimeOnDisk, testerForLoadingItemFromDiskToMemory, storeSelector, logger);
     }
 
@@ -544,7 +580,7 @@ public class OffHeapCache<K, V> extends AbstractOffHeapCache<K, V> {
      * eviction policies, serialization, and disk spillover options. All setters
      * return the builder instance for method chaining.
      *
-     * <p>The fluent setters are written out so that each can validate its argument; Lombok's
+     * <p>Callback setters reject null immediately. Numeric options are validated by {@link #build()}. Lombok's
      * {@code @Data} and {@code @Accessors(fluent = true)} generate only the fluent getters (and
      * {@code equals}/{@code hashCode}/{@code toString}). All fields have sensible defaults (except
      * {@code capacityInMB}, which is required) and can be overridden as needed before calling
@@ -570,7 +606,7 @@ public class OffHeapCache<K, V> extends AbstractOffHeapCache<K, V> {
      * <ul>
      * <li>capacityInMB: required (must be set to a positive value)</li>
      * <li>maxBlockSizeInBytes: 8192 (8KB)</li>
-     * <li>evictDelay: 0 (automatic eviction disabled)</li>
+     * <li>evictDelay: 0 (periodic maintenance disabled, lazy expiry and pressure eviction still active)</li>
      * <li>defaultLiveTime: 0 (no TTL expiration)</li>
      * <li>defaultMaxIdleTime: 0 (no idle timeout)</li>
      * <li>vacatingFactor: 0.2 (20%)</li>
@@ -667,9 +703,9 @@ public class OffHeapCache<K, V> extends AbstractOffHeapCache<K, V> {
         /**
          * Delay between eviction runs in milliseconds.
          * Controls how frequently the cache scans for expired entries and reclaims empty segments.
-         * Use 0 or negative to disable automatic eviction (expired entries are still removed lazily on access).
+         * Use 0 or negative to disable periodic maintenance (expired entries are still removed lazily on access).
          *
-         * <p>Default: 0 (automatic eviction disabled)
+         * <p>Default: 0 (periodic maintenance disabled)
          */
         private long evictDelay;
 
@@ -694,12 +730,9 @@ public class OffHeapCache<K, V> extends AbstractOffHeapCache<K, V> {
         private long defaultMaxIdleTime;
 
         /**
-         * Factor (0.0-1.0) controlling how aggressive a vacate is. Vacate is triggered when off-heap
-         * memory cannot satisfy a put and no disk store absorbs the value; this fraction of the
-         * memory-resident entries (at least one) is then evicted (LRU first) to free space. It does NOT
-         * control when vacating starts. A value of {@code 0.0} selects the default (0.2).
-         * Typical values 0.1-0.3. Higher values free more space per vacate but evict more of the
-         * working set at once.
+         * Target fraction of memory entries reclaimed by a pressure eviction pass. The pass
+         * counts expired entries toward the target before choosing live entries by access time.
+         * A value of {@code 0.0} selects the default ({@code 0.2}).
          *
          * <p>Default: 0.2 (20%)
          */
@@ -812,7 +845,8 @@ public class OffHeapCache<K, V> extends AbstractOffHeapCache<K, V> {
 
         /**
          * Sets the delay in milliseconds between background expiration sweeps and empty-segment reclamation passes.
-         * Use {@code 0} or negative to disable background maintenance (lazy expiration on access still applies).
+         * A non-positive value disables periodic maintenance. Expiration on access and
+         * asynchronous eviction under memory pressure remain active.
          *
          * @param evictDelay the maintenance delay in milliseconds
          * @return this builder
@@ -847,8 +881,10 @@ public class OffHeapCache<K, V> extends AbstractOffHeapCache<K, V> {
         }
 
         /**
-         * Sets the fraction in {@code [0.0, 1.0]} of memory-resident entries evicted (LRU first) when a
-         * memory-pressure vacate pass runs; {@code 0.0f} selects the default ({@code 0.2f}).
+         * Sets the target fraction of memory-resident entries to reclaim under memory pressure.
+         * Expired entries count toward the target. The pass then chooses the least recently
+         * accessed entries, sparing any read or replaced since selection. A value of
+         * {@code 0.0f} selects the default ({@code 0.2f}).
          *
          * @param vacatingFactor the vacating fraction in {@code [0.0, 1.0]}
          * @return this builder
@@ -882,6 +918,11 @@ public class OffHeapCache<K, V> extends AbstractOffHeapCache<K, V> {
 
         /**
          * Sets the serializer used to convert values to byte streams.
+         * Write the full payload to the supplied stream. Do not retain the stream or its
+         * backing array, which the cache recycles after the put. Raw {@code byte[]} and
+         * {@link java.nio.ByteBuffer} values bypass this callback.
+         * If you leave the deserializer unset, write the ordinary Kryo parser format when
+         * Kryo is available, or the ordinary JSON parser format otherwise.
          *
          * @param serializer the serializer to use
          * @return this builder
@@ -896,6 +937,10 @@ public class OffHeapCache<K, V> extends AbstractOffHeapCache<K, V> {
 
         /**
          * Sets the deserializer used to reconstruct values from byte arrays.
+         * The callback may decode the supplied bytes in place and must return a non-null value.
+         * Raw {@code byte[]} and {@link java.nio.ByteBuffer} values bypass this callback.
+         * If you leave the serializer unset, this callback receives the ordinary Kryo parser
+         * format when Kryo is available, or the ordinary JSON parser format otherwise.
          *
          * @param deserializer the deserializer to use
          * @return this builder
@@ -910,6 +955,9 @@ public class OffHeapCache<K, V> extends AbstractOffHeapCache<K, V> {
 
         /**
          * Sets the predicate used to decide whether an item should be loaded from disk to memory.
+         * The arguments are the entry's live {@link ActivityPrint} (treat as read-only), its
+         * serialized size in bytes, and the elapsed store read time in whole milliseconds.
+         * Returning {@code true} requests promotion if the value still fits and has not expired.
          * It is never consulted for values the {@link #storeSelector(TriFunction)} routed disk-only ({@code 2}):
          * those always stay on disk.
          *
@@ -927,6 +975,11 @@ public class OffHeapCache<K, V> extends AbstractOffHeapCache<K, V> {
 
         /**
          * Sets the function used to choose the storage location for a put operation.
+         * The selector receives the key, the original value and the serialized size in bytes.
+         * Leave the value unchanged. Return {@code 0} to try memory with disk fallback,
+         * {@code 1} for memory only or {@code 2} for disk only. A disk-only put without
+         * a store returns {@code false}. Any other result, including {@code null}, causes
+         * the put to throw {@link IllegalArgumentException}.
          *
          * @param storeSelector the storage selector to use
          * @return this builder

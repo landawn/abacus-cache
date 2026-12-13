@@ -88,6 +88,8 @@ class MemcachedLockTest {
 
         when(delegate.get("valueless")).thenReturn(new byte[0]);
         when(delegate.get("valued")).thenReturn("holder");
+        when(delegate.containsKey("valueless")).thenReturn(true);
+        when(delegate.containsKey("valued")).thenReturn(true);
 
         assertTrue(lock.isLocked("valueless"));
         assertNull(lock.get("valueless"));
@@ -95,6 +97,27 @@ class MemcachedLockTest {
         assertEquals("holder", lock.get("valued"));
         assertFalse(lock.isLocked("absent"));
         assertNull(lock.get("absent"));
+    }
+
+    @Test
+    void unreadableMetadataStillCountsAsAHeldLease() {
+        try (MemcachedLock<String, String> lock = new MemcachedLock<>(SERVER_URL)) {
+            when(lock.client().containsKey("key")).thenReturn(true);
+            when(lock.client().get("key")).thenThrow(new IllegalStateException("incompatible metadata"));
+            assertTrue(lock.isLocked("key"));
+            verify(lock.client(), never()).get(any());
+            assertThrows(IllegalStateException.class, () -> lock.get("key"));
+        }
+    }
+
+    @Test
+    void failedPresenceCheckCannotReportAnAvailableLease() {
+        try (MemcachedLock<String, String> lock = new MemcachedLock<>(SERVER_URL)) {
+            final RuntimeException unavailable = new IllegalStateException("temporary read failure");
+            when(lock.client().containsKey("key")).thenThrow(unavailable);
+            assertSame(unavailable, assertThrows(RuntimeException.class, () -> lock.isLocked("key")));
+            verify(lock.client(), never()).get(any());
+        }
     }
 
     @Test
@@ -322,6 +345,32 @@ class MemcachedLockTest {
     }
 
     @Test
+    void closeDuringKeyDerivationPreventsTheOperationFromReachingTheClient() {
+        class ClosingLock extends MemcachedLock<String, String> {
+            ClosingLock() {
+                super(SERVER_URL);
+            }
+
+            @Override
+            protected String toKey(final String target) {
+                close();
+                return target;
+            }
+        }
+
+        assertThrows(IllegalStateException.class, () -> new ClosingLock().tryLock("key", 1_000));
+        assertThrows(IllegalStateException.class, () -> new ClosingLock().isLocked("key"));
+        assertThrows(IllegalStateException.class, () -> new ClosingLock().get("key"));
+        assertThrows(IllegalStateException.class, () -> new ClosingLock().tryUnlock("key"));
+        assertFalse(new ClosingLock().unlockQuietly("key"));
+
+        for (final SpyMemcached<?> client : construction.constructed()) {
+            verify(client).disconnect();
+            Mockito.verifyNoMoreInteractions(client);
+        }
+    }
+
+    @Test
     void ordinaryOperationsCheckClosedStateBeforeArguments() {
         final MemcachedLock<String, String> lock = new MemcachedLock<>(SERVER_URL);
         lock.close();
@@ -493,7 +542,61 @@ class MemcachedLockTest {
         }
     }
 
+    @Test
+    void nullTargetNeverReachesCustomKeyMapping() {
+        try (MemcachedLock<String, String> lock = new MemcachedLock<>(SERVER_URL) {
+            @Override
+            protected String toKey(final String target) {
+                throw new AssertionError("Null target reached toKey");
+            }
+        }) {
+            assertThrows(IllegalArgumentException.class, () -> lock.tryLock(null, 1_000L));
+            assertThrows(IllegalArgumentException.class, () -> lock.isLocked(null));
+            assertThrows(IllegalArgumentException.class, () -> lock.get(null));
+            assertThrows(IllegalArgumentException.class, () -> lock.tryUnlock(null));
+            assertThrows(IllegalArgumentException.class, () -> lock.unlockQuietly(null));
+        }
+    }
+
     // Diagnostics and failures
+
+    @Test
+    void acquisitionPreservesAnUndeclaredInterruption() {
+        final InterruptedException interruption = new InterruptedException("interrupted acquiring lease");
+        try (MemcachedLock<String, String> lock = new MemcachedLock<>(SERVER_URL)) {
+            when(lock.client().add("key", "holder", 1_000L)).thenAnswer(invocation -> {
+                throw interruption;
+            });
+            assertSame(interruption, assertThrows(RuntimeException.class, () -> lock.tryLock("key", "holder", 1_000L)).getCause());
+            assertTrue(Thread.interrupted());
+        } finally {
+            Thread.interrupted();
+        }
+    }
+
+    @Test
+    @SuppressWarnings("unchecked")
+    void releaseHandlesUndeclaredClientFailuresAndPreservesInterruption() throws Exception {
+        final SpyMemcached<String> delegate = mock(SpyMemcached.class);
+        final java.io.IOException failure = new java.io.IOException("disconnected");
+        when(delegate.remove("io")).thenAnswer(invocation -> {
+            throw failure;
+        });
+        when(delegate.remove("interrupted")).thenAnswer(invocation -> {
+            throw new InterruptedException();
+        });
+
+        try (MemcachedLock<String, String> lock = lockWithDelegate(delegate)) {
+            assertFalse(lock.unlockQuietly("io"));
+            assertSame(failure, assertThrows(RuntimeException.class, () -> lock.tryUnlock("io")).getCause());
+            assertFalse(lock.unlockQuietly("interrupted"));
+            assertTrue(Thread.interrupted());
+            assertTrue(assertThrows(RuntimeException.class, () -> lock.tryUnlock("interrupted")).getCause() instanceof InterruptedException);
+            assertTrue(Thread.interrupted());
+        } finally {
+            Thread.interrupted();
+        }
+    }
 
     /** Client failures: IAE propagates unchanged, others are wrapped (tryLock/tryUnlock) or swallowed (unlockQuietly). */
     @Test
@@ -539,6 +642,20 @@ class MemcachedLockTest {
             throw shuttingDown;
         });
         assertSame(shuttingDown, assertThrows(IllegalStateException.class, () -> lockClosingOnRemove.tryUnlock("k")));
+    }
+
+    @Test
+    @SuppressWarnings("unchecked")
+    void concurrentCloseDoesNotReclassifyAnUnlockTimeoutAsAClosedLock() throws Exception {
+        final SpyMemcached<String> delegate = mock(SpyMemcached.class);
+        final MemcachedLock<String, String> lock = lockWithDelegate(delegate);
+        final RuntimeException timeout = new RuntimeException("response timed out");
+        when(delegate.remove("k")).thenAnswer(invocation -> {
+            lock.close();
+            throw timeout;
+        });
+
+        assertSame(timeout, assertThrows(RuntimeException.class, () -> lock.tryUnlock("k")).getCause());
     }
 
     @ParameterizedTest

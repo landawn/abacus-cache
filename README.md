@@ -33,7 +33,7 @@ abacus-cache is a Java caching library with a common `Cache<K, V>` API for on-he
 
 Use JDK 25 or later. The artifact is compiled for Java 25, including when using only the local cache or the foreign-memory implementation.
 
-The POM declares **all runtime libraries, including `abacus-common`, with `provided` scope**. Consumers must declare `abacus-common` and the dependencies required by their chosen backend; they are not automatically supplied as runtime dependencies by abacus-cache.
+The POM declares **all runtime libraries, including `abacus-common`, with `provided` scope**. Declare `abacus-common` and the dependencies required by your backend in the application. The examples use the versions in this checkout. Run `mvn -Dgpg.skip=true install` first to use a local build.
 
 ### Maven
 
@@ -44,7 +44,12 @@ The minimum dependencies for `LocalCache` are:
     <dependency>
         <groupId>com.landawn.abacus</groupId>
         <artifactId>abacus-cache</artifactId>
-        <version>2.9.3</version>
+        <version>2.9.4</version>
+    </dependency>
+    <dependency>
+        <groupId>com.landawn.abacus</groupId>
+        <artifactId>abacus-common</artifactId>
+        <version>8.3.6</version>
     </dependency>
 </dependencies>
 ```
@@ -53,7 +58,8 @@ The minimum dependencies for `LocalCache` are:
 
 ```groovy
 dependencies {
-    implementation 'com.landawn.abacus:abacus-cache:2.9.3'
+    implementation 'com.landawn.abacus:abacus-cache:2.9.4'
+    implementation 'com.landawn.abacus:abacus-common:8.3.6'
 }
 ```
 
@@ -244,7 +250,11 @@ try {
 }
 ```
 
-Handle or declare `InterruptedException`, `ExecutionException`, and `TimeoutException` in the enclosing method. Independently submitted calls can execute out of order. Validation and backend failures inside the task normally surface through the future (`ExecutionException` from `get()`); submission itself can fail with `RejectedExecutionException`. A timeout while waiting does not prove a write was never applied. Bound outstanding work and finish it before closing a shared cache.
+Handle or declare `InterruptedException`, `ExecutionException`, and `TimeoutException` in the enclosing method. Independently submitted calls can execute out of order. Validation and backend failures inside the task normally surface through the future (`ExecutionException` from `get()`). A timeout while waiting does not prove a write was never applied.
+
+The shared executor runs up to eight workers per processor, with a minimum of 64 and a maximum of 256. It queues up to 1,024 additional tasks across all caches, including off-heap pressure eviction. When saturated or shutting down, it can throw `RejectedExecutionException` at submission. Limit outstanding work according to your values' memory footprint and finish it before closing a shared cache. Workers do not inherit request data from `InheritableThreadLocal`.
+
+Keep the original future when attaching a callback. By default, `thenRunAsync` submits a separate task to the same executor. If the executor rejects the callback, the original write can still succeed. Check its future before retrying.
 
 `SpyMemcached` also exposes client-specific async methods that wrap the underlying client's futures. Those validate arguments at submission time and differ from `Cache`'s executor-based wrappers.
 
@@ -371,7 +381,7 @@ try {
 }
 ```
 
-For the Unsafe implementation, use `OffHeapCache.<K, V>builder()` with the same settings. `CacheFactory.createOffHeapCache(64)` creates an **Unsafe** cache with a 3,000 ms maintenance interval, 3-hour TTL, and 30-minute idle timeout. There is no `CacheFactory` method for the foreign-memory implementation; use its builder.
+For the Unsafe implementation, use `OffHeapCache.<K, V>builder()` with the same settings. For a 64 MiB cache with a 3,000 ms maintenance interval, 3-hour TTL, and 30-minute idle timeout, use `CacheFactory.createForeignMemoryOffHeapCache(64)` for the foreign-memory API or `CacheFactory.createOffHeapCache(64)` for Unsafe.
 
 ### Builder reference
 
@@ -392,11 +402,19 @@ Both builders expose these fluent settings:
 | `storeSelector(TriFunction)` | `null` | Selects storage per put using `(key, value, serializedSize)`. A value routed disk-only (`2`) stays on disk for its lifetime and is never promoted. |
 | `testerForLoadingItemFromDiskToMemory(TriPredicate)` | `null` | Decides whether a disk read should attempt promotion using `(activityPrint, size, readMillis)`. Not consulted for values the `storeSelector` routed disk-only. |
 
-The allocator uses 1 MiB segments and 64-byte minimum slots. Slot rounding, segments dedicated to different slot sizes, and fragmentation mean serialized data size can be below configured capacity while allocation fails. An unsuccessful memory write may schedule eviction and return `false`; the triggering write is not automatically retried. Check admission results. `maxBlockSizeInBytes` is not a maximum value size.
+The allocator uses 1 MiB segments and 64-byte minimum slots. Slot rounding, segments dedicated to different slot sizes, and fragmentation mean serialized data size can be below configured capacity while allocation fails. An unsuccessful memory write may schedule eviction and return `false`. If the shared executor rejects that task, even a synchronous `put` throws `RejectedExecutionException`. The caller must retry the write after space becomes available. `maxBlockSizeInBytes` controls the size of each block and a value can span several blocks.
 
 ### Serialization
 
-The default object serializer uses Kryo if its parser is available and JSON otherwise. `byte[]` and `ByteBuffer` values bypass custom serializers/deserializers and use raw-byte handling. For other values, supply matching, thread-safe callbacks when a specific format is needed:
+When both callbacks use their defaults, the cache uses Kryo if available and JSON otherwise. The JSON fallback preserves nanoseconds in top-level `java.sql.Timestamp` and `Timestamp[]` values. It frames text and optional values as JSON arrays to preserve unpaired surrogates and distinguish empty strings from absent values. This framing adds four bytes to a plain string, plus any escaping. A value near a slot boundary may need a larger allocation. Generic wrapper contents use JSON-native types because Java erases type arguments. For nested values or custom types, test your exact object graph with the serializer available in production.
+
+If you supply only a serializer or only a deserializer, the other side uses the ordinary abacus-common parser format for compatibility with existing callbacks. Cache-specific JSON framing and Kryo registrations are disabled for that pair. For a custom format or precise timestamp handling, supply matching callbacks for both directions.
+
+**Upgrading shared Kryo data.** The default off-heap, Redis and Memcached codecs share a parser. They read the previous default formats, preserve `java.sql.Timestamp` nanoseconds and handle `java.util.UUID` without reflective field access. Older readers can misread new sub-millisecond timestamps or fail on new UUID payloads. Upgrade all readers before writing these values, or use a fresh key prefix.
+
+An existing global UUID registration or custom timestamp serializer takes precedence. Complete the same `ParserFactory.registerKryo` calls on every node before creating caches and keep those registrations stable. The default UUID serializer uses the first free ID starting at 16,381. If registrations or serializers change, use a fresh key prefix or evict incompatible entries before reading them. Caller-supplied parsers and paired serialization callbacks keep their own configuration.
+
+`byte[]` and `ByteBuffer` values in off-heap caches use raw bytes and bypass custom serializers and deserializers. For other values you can supply matching, thread-safe callbacks, as in this example.
 
 ```java
 import java.nio.charset.StandardCharsets;
@@ -436,6 +454,8 @@ Implement [OffHeapStore<K>](src/main/java/com/landawn/abacus/cache/OffHeapStore.
 | `close()` | Release store resources; default implementation is a no-op. The owning cache calls it during shutdown. |
 
 Stores must support concurrent access and exact byte round trips. Compression/encryption must be reversed before returning bytes. A stored-length mismatch fails the read. Give each cache its own store or isolated namespace; direct writes under a cache-owned key can invalidate its metadata.
+
+If a store throws an exception during removal, the cache logs the failure and retires the mapping. While open, it keeps the key so `clear()` or `close()` can retry without deleting a newer disk mapping. Use immutable keys so the cache can still identify the same record during a retry. Persistent removal failures can increase heap use until cleanup succeeds or the cache closes.
 
 `storeSelector` returns `0` for memory first with spillover, `1` for memory only, or `2` for disk only. A disk-only decision is recorded with the entry when it is put: that value stays on disk for its lifetime and is never promoted into memory (the selector is not called again on reads). Disk-only puts without a store return `false`. Other results, including `null`, throw `IllegalArgumentException`. Default routing spills incoming values when they cannot be placed in memory; it does not automatically move every evicted memory entry to disk.
 
@@ -502,9 +522,9 @@ Use stable, unique key strings, preferably with an explicit type/version namespa
 `createDistributedCache(client, prefix, maxFailuresBeforeCircuitOpen, retryDelay)` configures the read path. Defaults are **100 consecutive failures** and a **1,000 ms retry delay**.
 
 1. Reads call the client while the circuit permits access.
-2. Ordinary client exceptions become misses and count toward the threshold. `IllegalArgumentException` propagates and does not count; `Error` is not swallowed.
+2. Ordinary client exceptions become misses and count toward the threshold. `IllegalArgumentException` and `Error` propagate. A shutdown failure or caller interruption leaves the breaker unchanged. A direct `InterruptedException` from a custom client restores the thread's interrupt flag. A wrapped interruption only counts as a caller interruption if the flag is still set.
 3. After the threshold, reads return `null` without contacting the client until the retry delay has elapsed since the most recent failure.
-4. A subsequent successful client read, including a legitimate miss, resets the failure sequence. A failed retry starts another delay.
+4. A successful client read, including a legitimate miss, clears failures recorded before that read began. Failures recorded while it was in progress still count. A failed retry starts another delay.
 
 `get`, `getOrNull`, and `containsKey` use this behavior. A miss cannot distinguish absence, expiration, decoding failure, an unavailable backend, or an open circuit. Use source-of-truth fallback and backend/log monitoring accordingly. Opening is logged at warning level; individual read failures at debug level.
 
@@ -532,25 +552,35 @@ Use a client directly for bulk retrieval, counters, or Memcached-specific operat
 
 `SpyMemcached<T>` accepts one or more `host:port` addresses separated by whitespace or commas in its constructor. Timeout defaults to 1,000 ms and must be positive. Synchronous operations wait for the underlying future using that operation timeout; timeouts and interruptions propagate as runtime failures.
 
-Raw keys must satisfy Memcached's key rules, including the 250-byte limit and no whitespace/control characters. `SpyMemcached.checkKey(String)` exposes validation. Positive TTLs round up to seconds; values over 30 days convert to absolute expiry timestamps. Non-positive TTL means no expiration; times beyond the supported integer timestamp range are rejected.
+`SpyMemcached.checkKey(String)` requires a nonempty key of at most 250 UTF-8 bytes. It rejects unpaired UTF-16 surrogates, spaces, CR, LF, and NUL. For portability, avoid other whitespace and control characters too. Positive TTLs round up to seconds. Values over 30 days convert to absolute expiry timestamps. Non-positive TTL means no expiration. Times beyond the supported integer timestamp range are rejected.
 
 Additional methods include `add` (store only if absent), `replace` (store only if present), and async counterparts for get, bulk get, put, add, replace, remove, and flush. `flushAll(delay)` accepts milliseconds. `disconnect(timeout)` allows a bounded shutdown wait in milliseconds.
 
-With Kryo available, the client uses `KryoTranscoder`; otherwise it uses SpyMemcached's default transcoder. Keep reader/writer configurations compatible across processes. `KryoTranscoder` also accepts a maximum encoded size, a custom `KryoParser`, or both. Size limits must be positive; oversized encoded payloads fail rather than being truncated.
+A server error or a timeout in the driver queue fails the read, even if another server has already sent data. A subsequent reconnect cannot turn the reported failure into a cache miss. A successful flush requires every targeted server to acknowledge it. Cleanup attempts to cancel every queued command, even if a callback fails. Commands already in transit can take effect.
 
-Counters use the backend's numeric format. Basic `incr`/`decr` returns `-1` for a missing Memcached counter; decrement floors at zero. Overloads accepting `(key, delta, defaultValue[, liveTime])` seed an absent counter with `defaultValue`, returning that initial value without applying the delta on creation. Initialization uses ASCII counter encoding even when ordinary values use Kryo. Do not mix counter keys with serialized object keys or decode counter bytes with a Kryo `get`.
+`SpyMemcached.containsKey(key)` fetches the bytes and skips deserialization. It reports a hit even for a serialized null or a native counter. The constructor accepting a `FailureMode` lets callers select how the client handles an unavailable server. Existing constructors retain the spymemcached default, `Redistribute`.
+
+With Kryo available, the client uses `KryoTranscoder`. Otherwise it uses SpyMemcached's default transcoder. Keep reader and writer configurations compatible across processes. `KryoTranscoder` accepts a positive maximum encoded size, a custom `KryoParser`, or both. Both encoding and direct decoding reject oversized payloads. The limit applies to encoded bytes, so a decoded object can still use more memory.
+
+Counters use the backend's numeric format. Basic `incr`/`decr` returns `-1` for a missing Memcached counter. Decrement floors at zero. Overloads accepting `(key, delta, defaultValue[, liveTime])` seed an absent counter with `defaultValue`, returning that initial value without applying the delta on creation. Counter initialization uses ASCII even when ordinary values use Kryo. Keep counter keys separate from object keys.
+
+If the returned unsigned counter exceeds `Long.MAX_VALUE`, the client throws `ArithmeticException`. **The server has already applied the mutation.** Retrying can apply it a second time.
 
 ### Standalone Redis: JRedis
 
 `JRedis<T>` accepts standalone endpoints and routes keys by **CRC-32 of the UTF-8 key bytes modulo the number of configured servers**. Server order is significant. This is client-side sharding across independent servers, not Redis Cluster routing or consistent hashing; changing the list or order remaps keys without migrating existing data.
 
-Positive TTLs use `SET ... PX` with millisecond precision. Non-positive TTL uses plain `SET`. Kryo is required for object encoding/decoding. Timeout must be positive and at most `Integer.MAX_VALUE` milliseconds; it applies to connection and socket timeouts.
+Positive TTLs use `SET ... PX` with millisecond precision. Non-positive TTL uses plain `SET`. Kryo is required for object encoding/decoding. Timeout must be positive and at most `Integer.MAX_VALUE` milliseconds. It applies separately to waiting for an available pooled connection, connecting, and reading from the socket. A complete operation can take longer.
 
-Bulk reads deduplicate keys and issue individual `GET` commands, so they are not one atomic snapshot or a pipelined batch. Counters use native Redis integer commands: a missing counter starts from zero, and decrement can produce negative results. Counter bytes are not Kryo payloads; keep these keys separate from `put`/`get` object values.
+Bulk reads validate and deduplicate all keys before sending commands. The built-in client retains the distinct strings and encodes UTF-8 bytes as it fills one `MGET` batch of up to 1,000 keys per shard. Different batches can observe different points in time. Redis reports a non-string value as a miss in `MGET`. An unexpected result count raises a `JedisException`.
+
+Counters use native Redis integer commands. A missing counter starts from zero, and decrement can produce negative results. Keep counter keys separate from Kryo-encoded object keys. Some Kryo registrations can encode objects as decimal digits, so a counter operation can silently overwrite a serialized object.
 
 ### Redis Cluster: JRedisCluster
 
-`JRedisCluster<T>` requires servers in Redis Cluster mode. Supply one or more seed nodes; Jedis handles slot routing and redirections. It is not a substitute for `JRedis` against independent standalone servers. TTL, serialization, timeout validation, bulk-read strategy, and counter behavior match the shared Redis implementation.
+`JRedisCluster<T>` requires servers in Redis Cluster mode. Supply one or more seed nodes. Jedis handles slot routing and redirections. TTL, serialization, timeout validation, and counter behavior match `JRedis`. Cluster bulk reads issue one `GET` per distinct key so the keys can span slots. A non-string value can therefore produce a Redis `WRONGTYPE` error.
+
+Both Redis clients require an `OK` reply from `FLUSHALL`. A cluster with no known primaries fails the call. A failed flush can still have cleared some servers.
 
 The bundled Redis constructors accept address lists and a timeout, not a full application-specific Jedis configuration for credentials, TLS, or database selection. For features beyond these constructors, implement `DistributedCacheClient` around a suitably configured client and wrap it with `CacheFactory.createDistributedCache`.
 
@@ -597,7 +627,7 @@ Examples of accepted specifications:
 | `RedisCluster(node1:7000,node2:7000,app:,3000)` | Comma-separated seeds, distinct prefix, timeout. |
 | `RedisCluster(node1:7000 node2:7000,3000)` | Multiple seeds grouped in one argument, timeout only. |
 
-For Redis Cluster, comma-separated tokens shaped like `host:port` can be seed nodes. Endpoint-shaped prefixes are therefore ambiguous. For example, `RedisCluster(node1:7000,node2:7000,3000)` is rejected because the penultimate token could be a seed or prefix. Group seeds with spaces, use a prefix ending in `:` (such as `tenant:1:`), or create the client programmatically.
+For Redis Cluster, comma-separated tokens shaped like `host:port` can be seed nodes. Additional hosts made entirely of digits and dots must be full IPv4 addresses without zero padding. The parser treats `127.1:7000`, `256.1.2.3:7000` and hosts with a punctuation-only label as possible prefixes. A valid endpoint-shaped prefix is ambiguous. For example, `RedisCluster(node1:7000,node2:7000,3000)` is rejected because the penultimate token could be a seed or prefix. Group seeds with spaces, use a prefix ending in `:` (such as `tenant:1:`), or create the client programmatically.
 
 A fully qualified name can instantiate a custom concrete `Cache` through `TypeAttrParser`, for example `com.example.MyCache(option1,option2)` or a no-argument provider. Its constructor/factory must match the parser's supported construction rules. The class must implement `Cache`; abstract and non-cache classes are rejected. Built-in short names for `LocalCache`, Caffeine, or off-heap builders are not provided; use their factories/builders.
 
@@ -613,6 +643,7 @@ All methods are static and infer `<K, V>` from the assignment or explicit type a
 | `createOffHeapCache(capacityInMB)` | Unsafe cache; 3,000 ms maintenance, common TTL/idle defaults. |
 | `createOffHeapCache(capacityInMB, evictDelay)` | Unsafe cache with explicit maintenance interval. |
 | `createOffHeapCache(capacityInMB, evictDelay, defaultLiveTime, defaultMaxIdleTime)` | Unsafe cache with explicit expiration defaults. |
+| `createForeignMemoryOffHeapCache(...)` | The same three overloads and defaults as `createOffHeapCache`, backed by a shared foreign-memory arena. |
 | `createCaffeineCache(delegate)` | Wraps a non-null Caffeine cache. |
 | `createEhcache(delegate)` | Wraps a non-null Ehcache 3 cache. |
 | `createDistributedCache(client)` | Wraps a client without a prefix; default breaker settings. |
@@ -620,7 +651,7 @@ All methods are static and infer `<K, V>` from the assignment or explicit type a
 | `createDistributedCache(client, keyPrefix, maxFailuresBeforeCircuitOpen, retryDelay)` | Explicit read breaker settings; threshold and delay must be non-negative. |
 | `createCache(provider)` | Parses the provider DSL described above. |
 
-Use concrete return types such as `LocalCache<K, V>` for implementation-specific methods like `stats()`. `ForeignMemoryOffHeapCache` is constructed through its builder.
+Use concrete return types such as `LocalCache<K, V>` for implementation-specific methods like `stats()`. Both off-heap builders also support custom serialization and storage.
 
 ## Statistics
 
@@ -660,7 +691,7 @@ Off-heap `capacity()` is the theoretical number of minimum-size slots, capped at
 
 ## Memcached locking
 
-`com.landawn.abacus.util.MemcachedLock<K, V>` provides a **best-effort expiring lease** using Memcached's atomic `add`. Acquisition makes one attempt and returns after that server operation completes; it does not retry, queue contenders, or provide reentrancy/fairness.
+`com.landawn.abacus.util.MemcachedLock<K, V>` provides a **best-effort expiring lease** using Memcached's atomic `add`. Each acquisition submits one add. The client uses `FailureMode.Retry` to keep operations on the key's primary server while it connects or reconnects. A caller can time out if that server is unavailable. All contenders must use the same ordered server list. The lease offers no fairness or reentrancy guarantee.
 
 ```java
 import com.landawn.abacus.util.MemcachedLock;
@@ -685,7 +716,7 @@ try (MemcachedLock<String, String> lock = new MemcachedLock<>("localhost:11211")
 | --- | --- |
 | `tryLock(target, liveTime)` | Acquires without user metadata; TTL must be positive. |
 | `tryLock(target, value, liveTime)` | Acquires with optional diagnostic metadata. |
-| `isLocked(target)` | Tests current presence; not ownership. |
+| `isLocked(target)` | Checks presence without decoding lease metadata. It cannot identify the owner. |
 | `get(target)` | Reads metadata; no-value and absent leases both return `null`. |
 | `tryUnlock(target)` | Deletes the lease key; returns whether it was removed. |
 | `unlockQuietly(target)` | Logs operational release failures and returns `false`; invalid targets/keys still throw. |
@@ -712,21 +743,21 @@ Create and share cache instances at an appropriate application scope. Built-in i
 
 Closing built-in instances is idempotent, and closed instances cannot reopen. Ordinary data operations after closure generally throw `IllegalStateException`; unsupported methods remain unsupported, and some metadata/statistics accessors have different post-close behavior. Do not use `isClosed()` as synchronization: another thread can close immediately after the check. Stop new work and finish outstanding work before shutdown.
 
-Closing a distributed wrapper disconnects the supplied client. Avoid sharing it with owners that expect it to remain active. Off-heap close can propagate cleanup failures after attempting remaining cleanup steps; distributed close logs ordinary disconnect failures while leaving the wrapper closed.
+Closing a distributed wrapper disconnects the supplied client. Avoid sharing it with owners that expect it to remain active. The wrapper logs ordinary disconnect failures and stays closed. A concurrent or reentrant second `close()` or `disconnect()` can return while cleanup is still running. Redis clients reject new commands immediately and let the last command in flight close the pools. Finish outstanding work before disconnecting if cleanup must be complete on return. Off-heap close can propagate cleanup failures after attempting the remaining steps.
 
 ## Troubleshooting
 
 | Symptom | Check |
 | --- | --- |
 | `NoClassDefFoundError` for an abacus or backend class | Add `abacus-common` and selected backend dependencies explicitly; the POM uses `provided` scope. |
-| Redis reports Kryo unavailable | Add Kryo and ensure its parser initializes with needed module access. Redis has no JSON fallback. |
+| Redis reports Kryo unavailable | Check the Kryo dependency and the `--add-opens` flags under [JVM options](#jvm-options). On JDK 25, Kryo initialization can fail even with the dependency present. Redis has no JSON fallback. |
 | `InaccessibleObjectException` during serialization | Compare runtime JVM options with the tested options above and inspect the package named in the exception. |
 | Entry expires despite repeated `containsKey` calls | Local/off-heap membership probes do not refresh idle time. |
 | Off-heap builder entries never expire | Builder TTL/idle defaults are zero; set them explicitly. |
 | Expired entries appear in `size()` or `keySet()` | Reclamation can lag expiration; enable maintenance or inspect values with reads. |
 | Off-heap `put` returns `false` below nominal capacity | Check serialized size, slot fragmentation, allocation pressure, store admission, and `storeSelector`. |
 | Distributed reads all look like misses | Check reachability, read-failure logs, circuit opening, prefix/encoding, and serializer compatibility. |
-| Redis `get` fails to decode a counter | Native counter bytes are not Kryo payloads; separate counter and object keys. |
+| Redis `get` fails to decode a counter | Keep counter and object keys separate. Use `incr(key, 0)` to read a counter, bearing in mind that this creates a missing key without expiration. |
 | Memcached rejects a seemingly short key | Count the final Base64 key plus prefix; direct clients validate raw keys. |
 | `keySet()` or `size()` throws | Consult the implementation matrix; several adapters deliberately do not support them. |
 | Per-entry TTL has no effect with Caffeine/Ehcache | Configure expiration on the delegate. |
@@ -761,7 +792,9 @@ For integration tests, explicitly configure a **dedicated disposable Memcached i
 mvn -Pintegration-tests "-Dcache.memcached.serverUrl=127.0.0.1:11212" test-compile failsafe:integration-test failsafe:verify
 ```
 
-The current RocksDB test dependency uses a `win64` classifier, so its integration cases require Windows with this POM. A small performance run can be selected separately:
+Set `cache.redis.serverUrl` for the optional standalone Redis test and `cache.redis.cluster.serverUrl` for the optional Redis Cluster test. Each test uses randomly named keys and deletes its own entries. [Testing instructions](docs/TESTING.md#integration-tests) include a Redis-only command.
+
+The current RocksDB test dependency uses a `win64` classifier, so its integration cases require Windows with this POM. A small performance run can be selected separately.
 
 ```shell
 mvn -Pperformance "-Dtest=OffHeapCachePerformance" -Dcache.performance.iterations=10 -Dcache.performance.threads=2 test

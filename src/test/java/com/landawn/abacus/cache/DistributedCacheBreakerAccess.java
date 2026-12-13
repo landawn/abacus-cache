@@ -15,14 +15,19 @@ final class DistributedCacheBreakerAccess {
      * last-failure timestamp.
      */
     static void setBreakerState(final DistributedCache<?, ?> cache, final int failedCount, final long lastFailedTime) throws ReflectiveOperationException {
+        setBreakerState(cache, failedCount, lastFailedTime, longField(breakerState(cache), "failureSequence") + 1);
+    }
+
+    static void setBreakerState(final DistributedCache<?, ?> cache, final int failedCount, final long lastFailedTime, final long failureSequence)
+            throws ReflectiveOperationException {
         final Field field = DistributedCache.class.getDeclaredField("circuitBreaker");
         field.setAccessible(true);
         @SuppressWarnings("unchecked")
         final AtomicReference<Object> stateRef = (AtomicReference<Object>) field.get(cache);
         final Class<?> stateType = Class.forName(DistributedCache.class.getName() + "$CircuitBreakerState");
-        final Constructor<?> constructor = stateType.getDeclaredConstructor(int.class, long.class, boolean.class);
+        final Constructor<?> constructor = stateType.getDeclaredConstructor(int.class, long.class, long.class);
         constructor.setAccessible(true);
-        stateRef.set(constructor.newInstance(failedCount, lastFailedTime, true));
+        stateRef.set(constructor.newInstance(failedCount, lastFailedTime, failureSequence));
     }
 
     /** Returns the currently published breaker state record. */
@@ -47,11 +52,5 @@ final class DistributedCacheBreakerAccess {
         final Field field = target.getClass().getDeclaredField(name);
         field.setAccessible(true);
         return field.getLong(target);
-    }
-
-    static boolean booleanField(final Object target, final String name) throws ReflectiveOperationException {
-        final Field field = target.getClass().getDeclaredField(name);
-        field.setAccessible(true);
-        return field.getBoolean(target);
     }
 }

@@ -23,13 +23,12 @@ import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.CsvSource;
 import org.junit.jupiter.params.provider.NullAndEmptySource;
 import org.junit.jupiter.params.provider.ValueSource;
-import org.mockito.Mockito;
 
 class AbstractDistributedCacheClientTest {
 
     private static final String SERVER_URL = "localhost:11211";
 
-    private final TestClient<Object> client = new TestClient<>(SERVER_URL);
+    private final MissingWriteNamesClient<Object> client = new MissingWriteNamesClient<>(SERVER_URL);
 
     // Construction
 
@@ -37,7 +36,7 @@ class AbstractDistributedCacheClientTest {
     @NullAndEmptySource
     @ValueSource(strings = { " ", "\t", "\n" })
     void constructorRejectsMissingServerUrls(final String serverUrl) {
-        assertThrows(IllegalArgumentException.class, () -> new TestClient<String>(serverUrl));
+        assertThrows(IllegalArgumentException.class, () -> new MissingWriteNamesClient<String>(serverUrl));
     }
 
     @Test
@@ -75,50 +74,16 @@ class AbstractDistributedCacheClientTest {
      */
     @Test
     void compatibilityDefaultsNestedDifferentKeyDelegationFailsFast() {
-        final class IndexWritingLegacyClient extends AbstractDistributedCacheClient<String> {
-            private final Map<String, String> values = new HashMap<>();
-
-            IndexWritingLegacyClient() {
-                super("nested.test:1");
-            }
-
-            @Override
-            public String get(final String key) {
-                return values.get(key);
-            }
+        final class IndexWritingLegacyClient extends LegacyNamingClient<String> {
 
             @Deprecated
             @Override
             public boolean set(final String key, final String value, final long liveTime) {
-                values.put(key, value);
+                super.set(key, value, liveTime);
                 if (!key.startsWith("index:")) {
                     put("index:" + key, value, liveTime); // nested bridged call, different key
                 }
                 return true;
-            }
-
-            @Override
-            public long incr(final String key) {
-                throw new UnsupportedOperationException();
-            }
-
-            @Override
-            public long incr(final String key, final long delta) {
-                throw new UnsupportedOperationException();
-            }
-
-            @Override
-            public long decr(final String key) {
-                throw new UnsupportedOperationException();
-            }
-
-            @Override
-            public long decr(final String key, final long delta) {
-                throw new UnsupportedOperationException();
-            }
-
-            @Override
-            public void disconnect() {
             }
         }
 
@@ -184,46 +149,83 @@ class AbstractDistributedCacheClientTest {
         assertEquals(removeFailure.getMessage(), deleteFailure.getMessage());
     }
 
+    @SuppressWarnings("unchecked")
     @Test
-    void compatibilityGuardsTrackOverlappingPairsIndependently() {
-        try {
-            assertTrue(DistributedCacheClientCompatibilitySupport.tryEnter(client, DistributedCacheClientCompatibilitySupport.WRITE_PAIR));
-            assertTrue(DistributedCacheClientCompatibilitySupport.tryEnter(client, DistributedCacheClientCompatibilitySupport.REMOVE_PAIR));
-            DistributedCacheClientCompatibilitySupport.exit(client, DistributedCacheClientCompatibilitySupport.REMOVE_PAIR);
-            assertFalse(DistributedCacheClientCompatibilitySupport.tryEnter(client, DistributedCacheClientCompatibilitySupport.WRITE_PAIR));
-            assertTrue(DistributedCacheClientCompatibilitySupport.tryEnter(client, DistributedCacheClientCompatibilitySupport.REMOVE_PAIR));
-            DistributedCacheClientCompatibilitySupport.exit(client, DistributedCacheClientCompatibilitySupport.WRITE_PAIR);
-            assertFalse(DistributedCacheClientCompatibilitySupport.tryEnter(client, DistributedCacheClientCompatibilitySupport.REMOVE_PAIR));
-        } finally {
-            DistributedCacheClientCompatibilitySupport.exit(client, DistributedCacheClientCompatibilitySupport.WRITE_PAIR);
-            DistributedCacheClientCompatibilitySupport.exit(client, DistributedCacheClientCompatibilitySupport.REMOVE_PAIR);
-            DistributedCacheClientCompatibilitySupport.exit(client, DistributedCacheClientCompatibilitySupport.REMOVE_PAIR);
-        }
-        assertTrue(DistributedCacheClientCompatibilitySupport.tryEnter(client, DistributedCacheClientCompatibilitySupport.WRITE_PAIR));
-        DistributedCacheClientCompatibilitySupport.exit(client, DistributedCacheClientCompatibilitySupport.WRITE_PAIR);
+    void compatibilityGuardsTrackNestedClientsAndMethodPairsByIdentity() {
+        final LegacyNamingClient<String> inner = new LegacyNamingClient<>();
+        final DistributedCacheClient<String> outer = newProxy((proxy, method, args) -> {
+            final DistributedCacheClient<String> self = (DistributedCacheClient<String>) proxy;
+            return switch (method.getName()) {
+                case "set" -> {
+                    assertTrue(inner.put("key", "value", 0));
+                    assertTrue(self.remove("key"));
+                    assertThrows(UnsupportedOperationException.class, () -> self.put("recursive", "value", 0));
+                    yield true;
+                }
+                case "delete" -> {
+                    // The active write is below the remove in the call stack.
+                    assertThrows(UnsupportedOperationException.class, () -> self.put("recursive", "value", 0));
+                    yield inner.remove("key");
+                }
+                default -> InvocationHandler.invokeDefault(proxy, method, args);
+            };
+        });
+
+        assertTrue(outer.put("key", "value", 0));
+        assertTrue(outer.put("key", "again", 0), "each nested call must release its own guard");
     }
 
     @Test
-    void compatibilityGuardsClearThreadLocalWhenEmptyAndAvoidAllocatingOnUnmatchedExit() throws Exception {
-        final java.lang.reflect.Field field = DistributedCacheClientCompatibilitySupport.class.getDeclaredField("ACTIVE_BRIDGES");
-        field.setAccessible(true);
-        @SuppressWarnings("unchecked")
-        final ThreadLocal<Object> activeBridges = (ThreadLocal<Object>) field.get(null);
+    void compatibilityGuardsAreReleasedAfterAnOverrideThrows() {
+        final AtomicInteger calls = new AtomicInteger();
+        final DistributedCacheClient<String> legacy = newProxy((proxy, method, args) -> {
+            if ("set".equals(method.getName())) {
+                if (calls.incrementAndGet() == 1) {
+                    throw new IllegalStateException("offline");
+                }
+                return true;
+            }
+            return InvocationHandler.invokeDefault(proxy, method, args);
+        });
 
-        assertNull(activeBridges.get());
-        DistributedCacheClientCompatibilitySupport.exit(client, DistributedCacheClientCompatibilitySupport.WRITE_PAIR);
-        assertNull(activeBridges.get(), "exit without active bridge must not allocate a ThreadLocal map");
-
-        assertTrue(DistributedCacheClientCompatibilitySupport.tryEnter(client, DistributedCacheClientCompatibilitySupport.WRITE_PAIR));
-        org.junit.jupiter.api.Assertions.assertNotNull(activeBridges.get());
-        DistributedCacheClientCompatibilitySupport.exit(client, DistributedCacheClientCompatibilitySupport.WRITE_PAIR);
-        assertNull(activeBridges.get(), "last exit must clear the ThreadLocal entry");
+        assertThrows(IllegalStateException.class, () -> legacy.put("key", "value", 0));
+        assertTrue(legacy.put("key", "value", 0));
+        assertEquals(2, calls.get());
     }
 
+    @SuppressWarnings("unchecked")
     @Test
-    void compatibilityOverrideLookupRejectsUnknownAndMissingMethods() {
-        assertFalse(DistributedCacheClientCompatibilitySupport.isOverridden(DistributedCacheClient.class, "unknown"));
-        assertFalse(DistributedCacheClientCompatibilitySupport.isOverridden(Object.class, "put"));
+    void legacyClientMayReferenceAnUnavailableTypeInAnUnrelatedMethod() throws Exception {
+        // Load just the fixture in a child loader. Reflection on all of its method signatures
+        // would try to resolve the optional return type, although neither cache operation needs it.
+        final Class<?> fixture = LegacyNamingClient.class;
+        final Class<?> isolated = new ClassLoader(fixture.getClassLoader()) {
+            @Override
+            protected Class<?> loadClass(final String name, final boolean resolve) throws ClassNotFoundException {
+                if (name.equals(OptionalApi.class.getName())) {
+                    throw new ClassNotFoundException(name);
+                }
+                return super.loadClass(name, resolve);
+            }
+
+            Class<?> loadFixture() throws java.io.IOException {
+                try (var in = fixture.getResourceAsStream("/" + fixture.getName().replace('.', '/') + ".class")) {
+                    final byte[] bytes = in.readAllBytes();
+                    return defineClass(fixture.getName(), bytes, 0, bytes.length);
+                }
+            }
+        }.loadFixture();
+
+        final var constructor = isolated.getDeclaredConstructor();
+        constructor.setAccessible(true);
+        final DistributedCacheClient<String> legacy = (DistributedCacheClient<String>) constructor.newInstance();
+        assertTrue(legacy.put("key", "value", 0));
+        assertEquals("value", legacy.get("key"));
+        assertTrue(legacy.remove("key"));
+        assertFalse(legacy.remove("key"));
+    }
+
+    private static final class OptionalApi {
     }
 
     @Test
@@ -263,13 +265,13 @@ class AbstractDistributedCacheClientTest {
     @Test
     void toSecondsOverflow() {
         // (Integer.MAX_VALUE + 1) * 1000 milliseconds -> seconds exceeds Integer.MAX_VALUE.
-        assertThrows(IllegalArgumentException.class, () -> client.callToSeconds((Integer.MAX_VALUE + 1L) * 1000L));
+        assertThrows(IllegalArgumentException.class, () -> client.toSeconds((Integer.MAX_VALUE + 1L) * 1000L));
     }
 
     @ParameterizedTest
     @CsvSource({ "0, 0", "1, 1", "999, 1", "1000, 1", "1500, 2", "2000, 2", "-1, 0", "-1000, 0", "-9223372036854775808, 0", "2147483647000, 2147483647" })
     void toSecondsWithSupportedDurationReturnsRoundedSeconds(final long millis, final int seconds) {
-        assertEquals(seconds, client.callToSeconds(millis));
+        assertEquals(seconds, client.toSeconds(millis));
     }
 
     @Test
@@ -289,14 +291,26 @@ class AbstractDistributedCacheClientTest {
     }
 
     @Test
-    void abstractRedeclarationOfLegacyCounterpartsIsNotTreatedAsConcreteOverride() {
-        assertFalse(DistributedCacheClientCompatibilitySupport.isOverridden(AbstractLegacyRedeclaringClient.class, "set"));
-        assertFalse(DistributedCacheClientCompatibilitySupport.isOverridden(AbstractLegacyRedeclaringClient.class, "delete"));
-        assertTrue(DistributedCacheClientCompatibilitySupport.isOverridden(LegacyNamingClient.class, "set"));
-        assertTrue(DistributedCacheClientCompatibilitySupport.isOverridden(LegacyNamingClient.class, "delete"));
+    void legacyImplementationInheritedThroughAnAbstractRedeclarationStillDispatches() {
+        final AbstractLegacyRedeclaringClient<String> legacy = new AbstractLegacyRedeclaringClient<>() {
+            @Deprecated
+            @Override
+            public boolean set(final String key, final String value, final long liveTime) {
+                return key.equals("k") && value.equals("v") && liveTime == 42;
+            }
+
+            @Deprecated
+            @Override
+            public boolean delete(final String key) {
+                return key.equals("k");
+            }
+        };
+        assertTrue(legacy.put("k", "v", 42));
+        assertTrue(legacy.remove("k"));
+        assertFalse(legacy.remove("other"));
     }
 
-    private abstract static class AbstractLegacyRedeclaringClient<T> extends AbstractDistributedCacheClient<T> {
+    private abstract static class AbstractLegacyRedeclaringClient<T> extends MissingWriteNamesClient<T> {
         AbstractLegacyRedeclaringClient() {
             super("redeclared.test:1");
         }
@@ -308,99 +322,18 @@ class AbstractDistributedCacheClientTest {
         @Deprecated
         @Override
         public abstract boolean delete(String key);
-
-        @Override
-        public T get(final String key) {
-            return null;
-        }
-
-        @Override
-        public long incr(final String key) {
-            throw new UnsupportedOperationException();
-        }
-
-        @Override
-        public long incr(final String key, final long delta) {
-            throw new UnsupportedOperationException();
-        }
-
-        @Override
-        public long decr(final String key) {
-            throw new UnsupportedOperationException();
-        }
-
-        @Override
-        public long decr(final String key, final long delta) {
-            throw new UnsupportedOperationException();
-        }
-
-        @Override
-        public void disconnect() {
-        }
-    }
-
-    /** Concrete base-class fixture whose delegate never opens a connection. */
-    private static final class TestClient<T> extends AbstractDistributedCacheClient<T> {
-        private final DistributedCacheClient<T> delegate;
-
-        TestClient(final String url) {
-            // super(url) validates the URL and throws on null/empty/blank BEFORE any connection is opened.
-            super(url);
-            delegate = Mockito.mock(DistributedCacheClient.class);
-        }
-
-        @Override
-        public T get(final String key) {
-            return delegate.get(key);
-        }
-
-        @Override
-        public boolean put(final String key, final T value, final long liveTime) {
-            return delegate.put(key, value, liveTime);
-        }
-
-        @Override
-        public boolean remove(final String key) {
-            return delegate.remove(key);
-        }
-
-        @Override
-        public long incr(final String key) {
-            return delegate.incr(key);
-        }
-
-        @Override
-        public long incr(final String key, final long delta) {
-            return delegate.incr(key, delta);
-        }
-
-        @Override
-        public long decr(final String key) {
-            return delegate.decr(key);
-        }
-
-        @Override
-        public long decr(final String key, final long delta) {
-            return delegate.decr(key, delta);
-        }
-
-        @Override
-        public void disconnect() {
-            delegate.disconnect();
-        }
-
-        // Test-only access to the protected toSeconds helper.
-        int callToSeconds(final long liveTime) {
-            return toSeconds(liveTime);
-        }
     }
 
     /** Client shaped like a binary/source implementation from 2.8.4: only legacy write names. */
-    private static final class LegacyNamingClient<T> extends AbstractDistributedCacheClient<T> {
+    private static class LegacyNamingClient<T> extends AbstractDistributedCacheClient<T> {
         private final Map<String, T> values = new HashMap<>();
 
         LegacyNamingClient() {
             super("legacy.test:1");
+        }
+
+        public OptionalApi diagnostics() {
+            return null;
         }
 
         @Override
@@ -447,9 +380,13 @@ class AbstractDistributedCacheClientTest {
     }
 
     /** Deliberately omits both members of each current/legacy compatibility pair. */
-    private static final class MissingWriteNamesClient<T> extends AbstractDistributedCacheClient<T> {
+    private static class MissingWriteNamesClient<T> extends AbstractDistributedCacheClient<T> {
         MissingWriteNamesClient() {
-            super("missing.test:1");
+            this("missing.test:1");
+        }
+
+        MissingWriteNamesClient(final String url) {
+            super(url);
         }
 
         @Override

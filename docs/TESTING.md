@@ -7,14 +7,14 @@ Use JDK 25 and Maven. Run commands from the repository root.
 | Category | Naming and location | Command | Requirements |
 | --- | --- | --- | --- |
 | Unit | `*Test.java`, matching the production package | `mvn test` | No running services |
-| Integration | `*IT.java` | `integration-tests` profile | Dedicated Memcached server; RocksDB native library |
+| Integration | `*IT.java` | `integration-tests` profile | Dedicated Memcached server, RocksDB native library, optional Redis servers |
 | Performance | `*Performance.java` | `performance` profile | Explicit opt-in; configurable workloads |
 
 Surefire discovers unit tests by filename. No suite registration or base class is needed. Test failures and empty test selections fail the build. Unit tests use fresh, small caches and mocked network clients; they do not need Memcached, Redis, or a RocksDB database. Redis unit tests cover the shared client contract and implementation-specific routing with mocked Jedis clients.
 
 ## Unit tests and coverage
 
-See [the coverage results](COVERAGE.md) for the measured improvement, remaining gaps, and the optional assertions-disabled allocator check.
+See the [coverage results from the earlier suite cleanup](COVERAGE.md) for the historical comparison and the optional assertions-disabled allocator check. Generate a fresh report for the current checkout.
 
 ```shell
 mvn test
@@ -63,7 +63,7 @@ For a direct IDE JUnit run, use JDK 25 and add these VM options to the launch co
 
 ## Integration tests
 
-Memcached integration tests flush server data. Always provide a dedicated disposable instance explicitly through `cache.memcached.serverUrl`. Missing configuration fails immediately instead of silently skipping tests.
+Memcached integration tests flush server data. Always provide a dedicated disposable instance explicitly through `cache.memcached.serverUrl`. Missing configuration fails immediately instead of silently skipping tests. Keep the default 1 MiB item limit or higher for the large-value replacement test.
 
 For example, start a test container, run the integration tests, then stop that container:
 
@@ -86,6 +86,12 @@ mvn -Pintegration-tests "-Dit.test=RocksDbIT,OffHeapCacheRocksDbIT" test-compile
 ```
 
 RocksDB tests own temporary databases and close all native handles before cleanup. The existing dependency uses the `win64` classifier, so these cases currently require Windows. The off-heap integration cases run against both Unsafe and foreign-memory backends.
+
+`JRedisIT` runs the cases for each configured topology. Supply `cache.redis.serverUrl` for standalone shards or `cache.redis.cluster.serverUrl` for an existing Redis Cluster. Omit either property to skip its cases. Use disposable servers with all advertised cluster endpoints reachable from the test JVM. The tests create and delete randomly named keys and never issue `FLUSHALL`. This example runs only the Redis tests.
+
+```shell
+mvn -Pintegration-tests "-Dit.test=JRedisIT" "-Dcache.redis.serverUrl=127.0.0.1:6379,127.0.0.1:6380" "-Dcache.redis.cluster.serverUrl=127.0.0.1:7000,127.0.0.1:7001" test-compile failsafe:integration-test failsafe:verify
+```
 
 ## Performance workloads
 
@@ -114,14 +120,14 @@ See [the implemented cleanup plan](TEST_CLEANUP_PLAN.md) for validation results 
 | --- | --- |
 | Common off-heap behavior and allocation boundaries | `OffHeapCacheContractTest`, parameterized over both backends |
 | Shared off-heap serialization, disk-store, promotion, expiry, and lifecycle regressions | Behavior groups in `AbstractOffHeapCacheTest` |
-| Optional-dependency startup and background-task submission failures | `OffHeapCacheInitializationTest`, with isolated static state |
+| Optional-dependency startup, JSON fallback, one-sided callbacks, and background-task rejection | `OffHeapCacheInitializationTest`, with isolated static state |
 | Native backend details and allocator regressions | `OffHeapCacheTest`, `ForeignMemoryOffHeapCacheTest`, `OffHeapAllocatorTest` |
-| Shared Redis operations and bulk-memory regressions | `AbstractJedisCacheClientTest`; routing and construction stay in `JRedisTest` and `JRedisClusterTest` |
+| Redis operations, batching, and routing | `AbstractJedisCacheClientTest`, `JRedisTest`, and `JRedisClusterTest`, plus live server checks in `JRedisIT` |
 | Distributed cache operations and argument validation | `DistributedCacheTest`; breaker transitions and recovery races in `DistributedCacheCircuitBreakerTest` |
 | Provider-independent factory validation | `CacheFactoryTest.ProviderValidation`, with shared invalid-timeout and parameter-count matrices |
-| Memcached protocol versus future handling | `SpyMemcachedTest` and `SpyMemcachedFutureTest`; live server cases in `SpyMemcachedIT` |
+| Memcached protocol, queueing, and futures | `SpyMemcachedTest`, `SpyMemcachedBatchTest`, and `SpyMemcachedFutureTest`, plus live server cases in `SpyMemcachedIT` |
 | Lock key validation, Unicode, and lifecycle | `com.landawn.abacus.util.MemcachedLockTest`; live leases in `MemcachedLockIT` |
-| Kryo encoding, decoding, limits, and failures | Behavior groups in `KryoTranscoderTest` |
+| Kryo registration compatibility, precision, and size limits | `CacheKryoTest` and `KryoTranscoderTest`. Tests that change application-wide registrations use `IsolatedCacheClassLoader` to keep other readers independent. |
 | Real disk persistence and promotion | `RocksDbIT` and `OffHeapCacheRocksDbIT` |
 
 The optional suite launcher selects unit classes by name, so tests do not need to extend `TestBase`. Duplicate `*UnitTest` classes and the print-only RocksDB example have been replaced by the consolidated suites and explicit integration tests above.

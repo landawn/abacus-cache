@@ -148,6 +148,33 @@ class CacheFactoryTest {
         }
 
         @Test
+        void foreignMemoryFactoriesRejectNonPositiveCapacity() {
+            assertThrows(IllegalArgumentException.class, () -> CacheFactory.createForeignMemoryOffHeapCache(0));
+            assertThrows(IllegalArgumentException.class, () -> CacheFactory.createForeignMemoryOffHeapCache(-1, 0));
+            assertThrows(IllegalArgumentException.class, () -> CacheFactory.createForeignMemoryOffHeapCache(0, 0, 0, 0));
+        }
+
+        @ParameterizedTest
+        @ValueSource(ints = { 1, 2, 4 })
+        void foreignMemoryFactoriesMatchOffHeapExpirationDefaults(final int arguments) {
+            final ForeignMemoryOffHeapCache<String, byte[]> cache = switch (arguments) {
+                case 1 -> CacheFactory.createForeignMemoryOffHeapCache(1);
+                case 2 -> CacheFactory.createForeignMemoryOffHeapCache(1, 0);
+                default -> CacheFactory.createForeignMemoryOffHeapCache(1, 0, 60_000, 30_000);
+            };
+            try {
+                assertEquals(arguments == 4 ? 60_000 : Cache.DEFAULT_LIVE_TIME, cache.defaultLiveTime);
+                assertEquals(arguments == 4 ? 30_000 : Cache.DEFAULT_MAX_IDLE_TIME, cache.defaultMaxIdleTime);
+                final byte[] data = { 1, 2, 3 };
+                assertTrue(cache.put("key", data));
+                assertArrayEquals(data, cache.getOrNull("key"));
+            } finally {
+                cache.close();
+            }
+            assertTrue(cache.isClosed());
+        }
+
+        @Test
         void ehcacheFactoryUsesTheSuppliedDelegate() {
             final org.ehcache.Cache<String, String> delegate = Mockito.mock(org.ehcache.Cache.class);
             Mockito.when(delegate.get("key")).thenReturn("value");
@@ -657,6 +684,8 @@ class CacheFactoryTest {
                 // Non-ASCII host-like or zone-ID token must not be misclassified as a seed node; DistributedCache rejects it as a non-ASCII prefix.
                 assertThrows(IllegalArgumentException.class, () -> CacheFactory.createCache("RedisCluster(10.0.0.1:7000, caf\u00e9:7000)"));
                 assertThrows(IllegalArgumentException.class, () -> CacheFactory.createCache("RedisCluster(10.0.0.1:7000, [fe80::1%caf\u00e9]:7000)"));
+                // Whitespace makes this both an invalid zone and an invalid prefix.
+                assertThrows(IllegalArgumentException.class, () -> CacheFactory.createCache("RedisCluster(10.0.0.1:7000, \"[fe80::1%eth 0]:7000\")"));
             }
         }
 
@@ -733,8 +762,14 @@ class CacheFactoryTest {
         @CsvSource(delimiter = '|', value = { "host:7001 | true", "host.name-_1:65535 | true", "[::1]:7002 | true", "[a,b]:7002 | false", "[a[b]:7002 | false",
                 "[a]b]:7002 | false", "[]:7002 | false", "[a:7002 | false", "a]:7002 | false", "abc]:7002 | false", "[abc:7002 | false", "host:0 | false",
                 "host:65536 | false", "host:9a | false", "host:/ | false", "a::1 | false", "a!:1 | false", "'' | false", "+ | false", "- | false",
-                "[::1%]:7002 | false" })
+                "[::1%]:7002 | false", "[fe80::1%a/b]:7002 | false", "[fe80::1%a,b]:7002 | false", "[fe80::1%a[b]:7002 | false", "[fe80::1%a]b]:7002 | false",
+                "[fe80::1%eth0]:7002 | true", "127:7000 | false", "127.1:7000 | false", "127.0.1:7000 | false", "1.2.3.4.5:7000 | false",
+                "4294967296:7000 | false", "123.example:7000 | true", ".:7000 | false", "MY-CLUSTER.Example.:7000 | true" })
         void distinguishesAdditionalSeedNodesFromPrefixes(final String token, final boolean isSeed) throws Exception {
+            assertClusterToken(token, isSeed);
+        }
+
+        private void assertClusterToken(final String token, final boolean isSeed) {
             final AtomicReference<List<?>> arguments = new AtomicReference<>();
             try (MockedConstruction<JRedisCluster> clients = Mockito.mockConstruction(JRedisCluster.class,
                     (client, context) -> arguments.set(context.arguments()))) {
@@ -748,6 +783,31 @@ class CacheFactoryTest {
                 }
                 Mockito.verify(clients.constructed().get(0)).disconnect();
             }
+        }
+
+        @Test
+        void clusterPrefixesAreNotDiscardedForMalformedIpv4AddressesOrEmptyHostLabels() {
+            assertClusterToken("192.0.2.255:7000", true);
+            assertClusterToken("10.1.2.3.:7000", false);
+            assertClusterToken("10.1.2.3:7000", true);
+            assertClusterToken("10.1.2.example.:7000", true);
+            assertClusterToken("192.00.2.1:7000", false);
+            assertClusterToken("256.0.0.1:7000", false);
+            assertClusterToken("1.2.3.999:7000", false);
+            assertClusterToken("host.___.example:7000", false);
+            assertClusterToken("host._2.example.:7000", true);
+            assertClusterToken("10.1.2.example:7000", true);
+        }
+
+        @Test
+        void redisClusterUsesDnsLengthLimitsWhenDistinguishingAHostFromAPrefix() throws Exception {
+            final String label = "a".repeat(63);
+            final String fullName = (label + ".").repeat(3) + "b".repeat(61);
+            assertClusterToken(label + ":7000", true);
+            assertClusterToken(label + "a:7000", false);
+            assertClusterToken(fullName + ".:7000", true);
+            assertClusterToken(fullName + "b:7000", false);
+            assertClusterToken(fullName + "b.:7000", false);
         }
 
         @Test
@@ -886,6 +946,21 @@ class CacheFactoryTest {
             }
         }
 
+        @ParameterizedTest
+        @ValueSource(strings = { "Redis", "RedisCluster" })
+        void rejectsOverflowingRedisTimeoutBeforeConstructingAClient(final String provider) {
+            try (MockedConstruction<JRedis> redis = Mockito.mockConstruction(JRedis.class);
+                 MockedConstruction<JRedisCluster> cluster = Mockito.mockConstruction(JRedisCluster.class)) {
+                for (final String options : List.of("2147483648", "prefix:," + Long.MAX_VALUE)) {
+                    final IllegalArgumentException failure = assertThrows(IllegalArgumentException.class,
+                            () -> CacheFactory.createCache(provider + "(127.0.0.1:7000," + options + ")"));
+                    assertTrue(failure.getMessage().contains("timeout"), failure.getMessage());
+                }
+                assertTrue(redis.constructed().isEmpty());
+                assertTrue(cluster.constructed().isEmpty());
+            }
+        }
+
         @Test
         void parserFailuresAreReportedAsProviderConfigurationErrors() {
             final IndexOutOfBoundsException parserFailure = new IndexOutOfBoundsException("parser failed");
@@ -950,6 +1025,23 @@ class CacheFactoryTest {
                     AbstractProviderCache.class.getName() + "()", Cache.class.getName() + "()", Cache.class.getName() + "(localhost:9999)" }) {
                 final IllegalArgumentException ex = assertThrows(IllegalArgumentException.class, () -> CacheFactory.createCache(provider), provider);
                 assertTrue(ex.getMessage().contains("must be a concrete class"), provider + ": " + ex.getMessage());
+            }
+        }
+
+        @Test
+        void createCacheRejectsLocalAndAnonymousClassesBeforeReflectiveConstruction() {
+            class LocalProvider extends DummyProviderCache<String, Object> {
+            }
+            final DummyProviderCache<String, Object> anonymous = new DummyProviderCache<>() {
+            };
+            try {
+                for (final Class<?> type : List.of(LocalProvider.class, anonymous.getClass())) {
+                    final IllegalArgumentException failure = assertThrows(IllegalArgumentException.class,
+                            () -> CacheFactory.createCache(type.getName() + "()"));
+                    assertTrue(failure.getMessage().contains("must be a concrete class"), failure::getMessage);
+                }
+            } finally {
+                anonymous.close();
             }
         }
 

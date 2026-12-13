@@ -34,7 +34,9 @@ import com.landawn.abacus.util.N;
  *
  * <p><b>&#9888;&#65039; Independently sampled fields:</b> The cache gathers these components from
  * several concurrent counters and data structures. Relationships described below are
- * conceptual and may be transiently inconsistent while operations are in flight.
+ * conceptual and may be transiently inconsistent while operations are in flight. For example,
+ * a maintenance pass can decrement {@link #size()} before incrementing {@link #evictionCount()}.
+ * Use the counters for monitoring and avoid treating changes in one field as a completion signal.
  *
  * <p>Understanding the metrics:
  * <ul>
@@ -107,9 +109,10 @@ import com.landawn.abacus.util.N;
  *             {@link Integer#MAX_VALUE} (unlike the {@code long} {@code sizeOnDisk}). To compute
  *             the memory-only entry count safely under concurrent updates, use
  *             {@code Math.max(0L, stats.size() - stats.sizeOnDisk())}.
- * @param sizeOnDisk the current number of mapped entries whose value bytes are stored on disk via the configured
- *                   {@link OffHeapStore} (including expired entries not yet removed). These entries are still
- *                   counted in {@code size}; only their payloads live on disk.
+ * @param sizeOnDisk the number of disk-backed mappings, including expired entries awaiting
+ *                   removal and entries whose missing bytes the cache has yet to discover.
+ *                   These mappings count toward {@code size}. Unmapped keys awaiting a store
+ *                   cleanup retry count toward neither gauge.
  * @param putCount the total number of successful put operations since cache creation, counting values
  *                 stored in off-heap memory and values written to the disk store. A put that throws
  *                 after its value was already mapped is counted. A put that fails (e.g., memory-only
@@ -131,15 +134,14 @@ import com.landawn.abacus.util.N;
  *                 from {@code hitCount}. A get that found live bytes but then threw during deserialization
  *                 remains counted here because exceptional reconstruction is not tracked separately.
  * @param hitCountFromDisk the number of get operations whose value was successfully reconstructed from
- *                       bytes read from the configured {@link OffHeapStore}. It normally forms a subset of
- *                       {@code hitCount}, but independently sampled counters can be transiently inconsistent.
+ *                       bytes read from the configured {@link OffHeapStore}. A later promotion failure
+ *                       does not reverse the hit. This normally forms a subset of {@code hitCount},
+ *                       but independently sampled counters can be transiently inconsistent.
  * @param missCount the number of failed get operations where the entry was not found in either memory or
  *                  disk. This can occur when the key never existed, was explicitly removed, has expired, or
- *                  still had a cache mapping whose backing-store bytes were missing. A lookup that finds an
- *                  entry just as a concurrent operation removes it also counts as a miss. One racing a
- *                  same-key replacement or promotion is not a miss: it returns either the value it found
- *                  (if it copied that value's bytes before the replacement) or the replacement, and both
- *                  count as hits.
+ *                  still had a cache mapping whose backing-store bytes were missing. A lookup that copied
+ *                  live bytes before a concurrent removal counts as a hit. If the removal won the race,
+ *                  the lookup checks for a successor and records a miss only if it finds no live value.
  * @param evictionCount the total number of entries removed because they expired (lazily on access or by
  *                      the periodic maintenance sweep) or were reclaimed by the memory-pressure vacate
  *                      pass. Explicit {@code remove()} / {@code clear()} calls and {@code put()}
@@ -158,9 +160,9 @@ import com.landawn.abacus.util.N;
  *                 the off-heap memory pool and the disk store, excluding any slot-allocation padding or
  *                 internal overhead. To isolate the in-memory portion, subtract {@code dataSizeOnDisk}
  *                 from {@code dataSize}.
- * @param dataSizeOnDisk the total size of serialized data currently stored on disk in bytes. This is a
- *                       subset of {@code dataSize} and counts only entries that have been persisted to
- *                       disk storage.
+ * @param dataSizeOnDisk serialized bytes attributed to the current disk-backed mappings. A store
+ *                       may compress the bytes or add metadata. Orphaned bytes awaiting cleanup
+ *                       are excluded, and missing bytes still count until a read retires the mapping.
  * @param writeToDiskTimeStats statistics for successful disk-spilled put operations, tracking the minimum, maximum, and
  *                             average time in milliseconds. The measured window is the store write
  *                             ({@code OffHeapStore.put()}) itself, excluding serialization, the preceding
@@ -189,8 +191,9 @@ import com.landawn.abacus.util.N;
  *                      is the slot size in bytes - any multiple of the 64-byte minimum block size up to
  *                      {@code maxBlockSize} (e.g., 64, 128, 192, 256, 320, ...), not only powers of two - and
  *                      the inner map contains segment index as key and the number of occupied slots in
- *                      that segment as value. This provides granular visibility into memory fragmentation
- *                      and utilization patterns.
+ *                      that segment as value. Dedicated segments can remain visible with a count of
+ *                      zero until reclamation. In-flight writes and promotions can occupy slots
+ *                      before their entries contribute to {@code occupiedMemory}.
  * @see OffHeapCache#stats()
  * @see ForeignMemoryOffHeapCache#stats()
  * @see MinMaxAvg
@@ -283,7 +286,8 @@ public record OffHeapCacheStats(int capacity, int size, long sizeOnDisk, long pu
     /**
      * Returns the cache hit rate as a fraction in {@code [0.0, 1.0]}.
      * The rate is computed as {@code hitCount / (hitCount + missCount)} and includes hits served
-     * from disk (see {@link #hitCountFromDisk()} for the disk-only subset). See {@link #hitCount()}
+     * from disk (see {@link #hitCountFromDisk()} for successful disk reads, including those that
+     * promote the entry to memory). See {@link #hitCount()}
      * for the treatment of exceptional reconstruction failures.
      *
      * @return the ratio of hits to total get requests, or {@code 0.0} when no get requests have been
@@ -374,15 +378,15 @@ public record OffHeapCacheStats(int capacity, int size, long sizeOnDisk, long pu
         for (final Map.Entry<Integer, Map<Integer, Integer>> entry : occupiedSlots.entrySet()) {
             final Integer sizeOfSlot = Objects.requireNonNull(entry.getKey(), "occupiedSlots contains a null key");
             final Map<Integer, Integer> segmentSlots = Objects.requireNonNull(entry.getValue(),
-                    "occupiedSlots contains a null nested map for slot size: " + sizeOfSlot);
+                    () -> "occupiedSlots contains a null nested map for slot size: " + sizeOfSlot);
             N.checkArgument(sizeOfSlot > 0, () -> "occupiedSlots contains a non-positive slot size: " + sizeOfSlot);
 
             final Map<Integer, Integer> segmentCopy = LinkedHashMap.newLinkedHashMap(segmentSlots.size());
             for (final Map.Entry<Integer, Integer> segmentEntry : segmentSlots.entrySet()) {
                 final Integer segmentIndex = Objects.requireNonNull(segmentEntry.getKey(),
-                        "occupiedSlots contains a null segment index for slot size: " + sizeOfSlot);
+                        () -> "occupiedSlots contains a null segment index for slot size: " + sizeOfSlot);
                 final Integer occupiedCount = Objects.requireNonNull(segmentEntry.getValue(),
-                        "occupiedSlots contains a null occupied count for slot size: " + sizeOfSlot + ", segment: " + segmentIndex);
+                        () -> "occupiedSlots contains a null occupied count for slot size: " + sizeOfSlot + ", segment: " + segmentIndex);
 
                 N.checkArgument(segmentIndex >= 0 && occupiedCount >= 0,
                         () -> "occupiedSlots contains a negative segment index/count for slot size " + sizeOfSlot + ": " + segmentIndex + "=" + occupiedCount);

@@ -1,0 +1,192 @@
+/*
+ * Copyright (C) 2015 HaiYang Li
+ *
+ * Licensed under the Apache License, Version 2.0 (the "License"); you may not use this file except
+ * in compliance with the License. You may obtain a copy of the License at
+ *
+ * https://www.apache.org/licenses/LICENSE-2.0
+ *
+ * Unless required by applicable law or agreed to in writing, software distributed under the License
+ * is distributed on an "AS IS" BASIS, WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express
+ * or implied. See the License for the specific language governing permissions and limitations under
+ * the License.
+ */
+
+package com.landawn.abacus.cache;
+
+import java.sql.Timestamp;
+import java.util.UUID;
+
+import com.esotericsoftware.kryo.ClassResolver;
+import com.esotericsoftware.kryo.Kryo;
+import com.esotericsoftware.kryo.KryoException;
+import com.esotericsoftware.kryo.KryoSerializable;
+import com.esotericsoftware.kryo.Registration;
+import com.esotericsoftware.kryo.Serializer;
+import com.esotericsoftware.kryo.io.Input;
+import com.esotericsoftware.kryo.io.Output;
+import com.esotericsoftware.kryo.serializers.DefaultSerializers;
+import com.esotericsoftware.kryo.serializers.ImmutableSerializer;
+import com.landawn.abacus.parser.KryoParser;
+import com.landawn.abacus.parser.ParserFactory;
+
+/** Shared cache wire conventions. Load only after checking that the optional Kryo dependency is available. */
+final class CacheKryo {
+    private static volatile KryoParser shared;
+
+    private CacheKryo() {
+    }
+
+    /**
+     * Each parser retains its own pool of Kryo instances and their class registrations. Reuse
+     * one pool for all built-in codecs. Keep initialization lazy so a caller-supplied parser
+     * can use {@link #decode} independently, and check Kryo availability before calling this.
+     */
+    static KryoParser sharedParser() {
+        KryoParser parser = shared;
+        if (parser == null) {
+            // Registration validation can fail. Keep that exception visible and allow a
+            // corrected configuration to retry instead of poisoning a static initializer.
+            synchronized (CacheKryo.class) {
+                parser = shared;
+                if (parser == null) {
+                    parser = createParser();
+                    shared = parser;
+                }
+            }
+        }
+        return parser;
+    }
+
+    static KryoParser createParser() {
+        final KryoParser parser = ParserFactory.createKryoParser();
+        final Registrations existing = new Registrations();
+        parser.encode(existing);
+        if (existing.defaultTimestamp) {
+            parser.register(Timestamp.class, new CacheTimestampSerializer());
+        }
+        if (existing.uuidId >= 0) {
+            // FieldSerializer cannot access UUID's private fields on a modular JDK.
+            parser.register(UUID.class, new CacheUuidSerializer(), existing.uuidId);
+        }
+        return parser;
+    }
+
+    /**
+     * A local Kryo registration can silently replace an application's serializer at the same
+     * wire ID. KryoParser has no registry accessor, so inspect the configured resolver once,
+     * via Kryo's serialization callback, before installing defaults. The bytes are discarded.
+     * Looking up the class on the resolver avoids implicitly registering it.
+     */
+    private static final class Registrations implements KryoSerializable {
+        private boolean defaultTimestamp;
+        private int uuidId = -1;
+
+        @Override
+        public void write(final Kryo kryo, final Output output) {
+            final ClassResolver resolver = kryo.getClassResolver();
+            final Registration timestamp = resolver.getRegistration(Timestamp.class);
+            defaultTimestamp = timestamp == null || timestamp.getSerializer().getClass() == DefaultSerializers.DateSerializer.class;
+            if (resolver.getRegistration(UUID.class) == null) {
+                // An automatic ID moves whenever an unrelated class is registered globally.
+                // Start at the last two-byte class tag (Kryo adds two), skipping IDs the
+                // application already owns. No global registrations are changed.
+                uuidId = 16_381;
+                while (resolver.getRegistration(uuidId) != null) {
+                    uuidId++;
+                }
+            }
+        }
+
+        @Override
+        public void read(final Kryo kryo, final Input input) {
+            throw new KryoException("Cache registration metadata cannot be read as a cache value");
+        }
+    }
+
+    static <T> T decode(final KryoParser parser, final byte[] bytes, final String encoding) {
+        try {
+            return parser.decode(bytes);
+        } catch (final NoClassDefFoundError | IncompatibleClassChangeError e) {
+            // A foreign payload can name a missing class or make ReflectASM construct an abstract
+            // class (e.g. the digits of a native counter). Other linkage failures such as missing
+            // methods or fields indicate application incompatibilities and must remain visible.
+            if (e instanceof IncompatibleClassChangeError && e.getClass() != IncompatibleClassChangeError.class && !(e instanceof InstantiationError)) {
+                throw e;
+            }
+
+            throw new KryoException(
+                    "Cannot decode the cached bytes as a Kryo payload (" + e.getMessage() + "): either the entry was not written by " + encoding
+                            + " (e.g. an incr/decr counter), or a class used while decoding" + " is missing or binary-incompatible with the code that uses it",
+                    e);
+        }
+    }
+
+    /**
+     * Kryo's default DateSerializer writes only a variable-length millisecond count. A two-byte
+     * encoding of zero (80 00 in hex) is never emitted by writeVarLong, even for negative dates.
+     * It introduces a precise timestamp without consuming a byte from the next field when reading
+     * an old payload. Input.total() tracks the position across stream buffer refills.
+     */
+    private static final class CacheTimestampSerializer extends Serializer<Timestamp> {
+        @Override
+        public void write(final Kryo kryo, final Output output, final Timestamp value) {
+            final long millis = value.getTime();
+            final int nanos = value.getNanos();
+            final int fractionMillis = nanos / 1_000_000;
+            if (nanos % 1_000_000 == 0 && Math.floorMod(millis, 1000) == fractionMillis) {
+                output.writeVarLong(millis, true);
+                return;
+            }
+
+            output.writeByte(0x80);
+            output.writeByte(0);
+            // setNanos can move getTime() past Long.MAX_VALUE or Long.MIN_VALUE. The middle
+            // of either boundary second is representable, so restore that second first.
+            output.writeVarLong(millis - fractionMillis + 500, true);
+            output.writeVarInt(nanos, true);
+        }
+
+        @Override
+        public Timestamp read(final Kryo kryo, final Input input, final Class<? extends Timestamp> type) {
+            final long start = input.total();
+            final long millis = input.readVarLong(true);
+            if (millis != 0 || input.total() - start != 2) {
+                return new Timestamp(millis);
+            }
+
+            // Marker payloads always use the midpoint, including at both long boundaries.
+            // Accepting arbitrary milliseconds here can silently shift a damaged value.
+            final long midpoint = input.readVarLong(true);
+            if (Math.floorMod(midpoint, 1000) != 500) {
+                throw new KryoException("Invalid timestamp midpoint: " + midpoint);
+            }
+            final int nanos = input.readVarInt(true);
+            if (nanos < 0 || nanos > 999_999_999) {
+                throw new KryoException("Invalid timestamp nanoseconds: " + nanos);
+            }
+            final Timestamp value = new Timestamp(midpoint);
+            value.setNanos(nanos);
+            return value;
+        }
+    }
+
+    /**
+     * Legacy writers with reflective access used Kryo's FieldSerializer. It writes the fields
+     * in alphabetical order as signed varints. Kryo's UUIDSerializer reverses that order and
+     * reads fixed-width longs, silently corrupting UUIDs in existing name-based payloads.
+     */
+    private static final class CacheUuidSerializer extends ImmutableSerializer<UUID> {
+        @Override
+        public void write(final Kryo kryo, final Output output, final UUID value) {
+            output.writeVarLong(value.getLeastSignificantBits(), false);
+            output.writeVarLong(value.getMostSignificantBits(), false);
+        }
+
+        @Override
+        public UUID read(final Kryo kryo, final Input input, final Class<? extends UUID> type) {
+            final long least = input.readVarLong(false);
+            return new UUID(input.readVarLong(false), least);
+        }
+    }
+}

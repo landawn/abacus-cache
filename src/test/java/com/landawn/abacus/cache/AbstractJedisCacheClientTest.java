@@ -22,7 +22,6 @@ import static org.mockito.Mockito.when;
 import static org.mockito.Mockito.withSettings;
 
 import java.lang.management.ManagementFactory;
-import java.lang.reflect.Field;
 import java.net.InetAddress;
 import java.net.ServerSocket;
 import java.nio.charset.StandardCharsets;
@@ -52,7 +51,8 @@ import org.mockito.MockedStatic;
 import org.mockito.Mockito;
 
 import com.esotericsoftware.kryo.Kryo;
-import com.esotericsoftware.kryo.Serializer;
+import com.esotericsoftware.kryo.KryoException;
+import com.esotericsoftware.kryo.KryoSerializable;
 import com.esotericsoftware.kryo.io.Input;
 import com.esotericsoftware.kryo.io.Output;
 import com.landawn.abacus.parser.KryoParser;
@@ -120,31 +120,11 @@ class AbstractJedisCacheClientTest {
     }
 
     @Test
-    void decodeWrapsNoClassDefFoundErrorInKryoException() throws Exception {
-        final Field holder = Class.forName(AbstractJedisCacheClient.class.getName() + "$KryoParserHolder").getDeclaredField("KRYO_PARSER");
-        holder.setAccessible(true);
-        final KryoParser shared = (KryoParser) holder.get(null);
-        final NoClassDefFoundError missingClass = new NoClassDefFoundError("missing/CachedValue");
-        shared.register(MissingDependencyValue.class, new Serializer<MissingDependencyValue>() {
-            @Override
-            public void write(final Kryo kryo, final Output output, final MissingDependencyValue object) {
-                output.writeByte(1);
-            }
+    void decodeWrapsNoClassDefFoundErrorInKryoException() {
+        when(mockJedis.get(utf8("missing-dep"))).thenReturn(KRYO.encode(new LinkageFailingValue(true)));
 
-            @Override
-            public MissingDependencyValue read(final Kryo kryo, final Input input, final Class<? extends MissingDependencyValue> type) {
-                input.readByte();
-                throw missingClass;
-            }
-        }, 50_102);
-
-        when(mockJedis.get(utf8("missing-dep"))).thenReturn(shared.encode(new MissingDependencyValue()));
-
-        final com.esotericsoftware.kryo.KryoException thrown = assertThrows(com.esotericsoftware.kryo.KryoException.class, () -> cache.get("missing-dep"));
-        assertSame(missingClass, thrown.getCause());
-    }
-
-    private static final class MissingDependencyValue {
+        final KryoException thrown = assertThrows(KryoException.class, () -> cache.get("missing-dep"));
+        assertSame(LinkageFailingValue.MISSING_CLASS, thrown.getCause());
     }
 
     @Test
@@ -160,12 +140,11 @@ class AbstractJedisCacheClientTest {
     // Reads
 
     /**
-     * Regression test: counter values (raw ASCII digits written by INCR/DECR) are not Kryo payloads.
-     * About one in eight such values (every value starting with '6' or '9') made Kryo's generated
+     * These counter values fail to decode with the default registrations.
+     * Values starting with '6' or '9' made Kryo's generated
      * constructor accessor instantiate an abstract class, so {@code get}/{@code getBulk} leaked a
      * {@link InstantiationError} instead of the documented runtime (Kryo) exception — escaping
-     * {@code catch (Exception)} handlers. Every counter-shaped payload must now fail with a
-     * {@code KryoException}.
+     * {@code catch (Exception)} handlers.
      */
     @ParameterizedTest
     @ValueSource(strings = { "6", "9", "64", "99", "9223372036854775807", "1", "-5", "42" })
@@ -200,30 +179,35 @@ class AbstractJedisCacheClientTest {
      * propagate unchanged rather than be reported as "not written by this client's Kryo encoding".
      */
     @Test
-    void getPropagatesABinaryIncompatibilityOfTheApplicationsOwnClasses() throws Exception {
-        final Field holder = Class.forName(AbstractJedisCacheClient.class.getName() + "$KryoParserHolder").getDeclaredField("KRYO_PARSER");
-        holder.setAccessible(true);
-        final KryoParser shared = (KryoParser) holder.get(null);
-        final NoSuchMethodError linkage = new NoSuchMethodError("'void LinkageFailingValue.migrate()'");
-        shared.register(LinkageFailingValue.class, new Serializer<LinkageFailingValue>() {
-            @Override
-            public void write(final Kryo kryo, final Output output, final LinkageFailingValue object) {
-                output.writeByte(1);
-            }
+    void getPropagatesABinaryIncompatibilityOfTheApplicationsOwnClasses() {
+        when(mockJedis.get(utf8("linkage"))).thenReturn(KRYO.encode(new LinkageFailingValue(false)));
 
-            @Override
-            public LinkageFailingValue read(final Kryo kryo, final Input input, final Class<? extends LinkageFailingValue> type) {
-                input.readByte();
-                throw linkage;
-            }
-        }, 50_101);
-
-        when(mockJedis.get(utf8("linkage"))).thenReturn(shared.encode(new LinkageFailingValue()));
-
-        assertSame(linkage, assertThrows(NoSuchMethodError.class, () -> cache.get("linkage")));
+        assertSame(LinkageFailingValue.MISSING_METHOD, assertThrows(NoSuchMethodError.class, () -> cache.get("linkage")));
     }
 
-    private static final class LinkageFailingValue {
+    // Exercise failures during a real decode without mutating a shared parser's registrations.
+    private static final class LinkageFailingValue implements KryoSerializable {
+        static final NoClassDefFoundError MISSING_CLASS = new NoClassDefFoundError("missing/CachedValue");
+        static final NoSuchMethodError MISSING_METHOD = new NoSuchMethodError("'void LinkageFailingValue.migrate()'");
+        private final boolean missingClass;
+
+        private LinkageFailingValue() {
+            this(false);
+        }
+
+        LinkageFailingValue(final boolean missingClass) {
+            this.missingClass = missingClass;
+        }
+
+        @Override
+        public void write(final Kryo kryo, final Output output) {
+            output.writeBoolean(missingClass);
+        }
+
+        @Override
+        public void read(final Kryo kryo, final Input input) {
+            throw input.readBoolean() ? MISSING_CLASS : MISSING_METHOD;
+        }
     }
 
     @ParameterizedTest
@@ -319,6 +303,32 @@ class AbstractJedisCacheClientTest {
 
         assertEquals("value-a", cache.getBulk(changingView).get("a"));
         assertEquals(1, iteratorCalls.get(), "the caller's collection must be consumed exactly once");
+    }
+
+    @Test
+    void getBulkDoesNotRequestAnExtraTraversalToEstimateTheKeyCount() {
+        final AtomicInteger iteratorCalls = new AtomicInteger();
+        final Collection<String> view = new AbstractCollection<>() {
+            @Override
+            public Iterator<String> iterator() {
+                iteratorCalls.incrementAndGet();
+                return List.of("a", "b", "a").iterator();
+            }
+
+            @Override
+            public int size() {
+                int size = 0;
+                for (final String ignored : this) {
+                    size++;
+                }
+                return size;
+            }
+        };
+
+        assertTrue(cache.getBulk(view).isEmpty());
+        assertEquals(1, iteratorCalls.get());
+        verify(mockJedis).get(utf8("a"));
+        verify(mockJedis).get(utf8("b"));
     }
 
     @Test
@@ -690,6 +700,21 @@ class AbstractJedisCacheClientTest {
 
     // Interruption
 
+    @ParameterizedTest
+    @ValueSource(strings = { "get", "incr" })
+    void commandFailurePreservesAnExistingInterrupt(final String operation) {
+        final JedisException failure = new JedisConnectionException("connection refused");
+        stubCommandFailure(operation, failure);
+
+        try {
+            Thread.currentThread().interrupt();
+            assertSame(failure, assertThrows(JedisException.class, () -> invokeCommand(operation)));
+            assertTrue(Thread.currentThread().isInterrupted());
+        } finally {
+            Thread.interrupted();
+        }
+    }
+
     /**
      * Jedis wraps an interrupted connection-pool wait in a JedisException and leaves the interrupt
      * status cleared. Every command must re-assert it, and rethrow the same exception unchanged.
@@ -737,7 +762,7 @@ class AbstractJedisCacheClientTest {
     void disconnectOnAnInterruptedThreadKeepsTheStatusWhenClosingARealPool() throws Exception {
         final int unusedPort;
 
-        try (ServerSocket reserved = new ServerSocket(0, 1, InetAddress.getLoopbackAddress())) {
+        try (ServerSocket reserved = new ServerSocket(0, 1, InetAddress.getByName("127.0.0.1"))) {
             unusedPort = reserved.getLocalPort();
         }
 

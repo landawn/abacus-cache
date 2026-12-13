@@ -17,16 +17,14 @@ package com.landawn.abacus.cache;
 import com.landawn.abacus.annotation.Internal;
 
 /**
- * Internal constants container providing the standardized parameter-name string literals used by
- * argument-validation calls (e.g., {@code N.checkArgNotNull(key, cs.key)}) throughout the cache module
- * (including {@code com.landawn.abacus.util.MemcachedLock}).
+ * Parameter names used in argument checks throughout this module, including
+ * {@link com.landawn.abacus.util.MemcachedLock}. For example, {@code N.checkArgNotNull(key, cs.key)}
+ * reports the parameter name {@code key}.
  *
- * <p><b>Contract:</b> each constant's name and its string value are identical, and both must equal the
- * declared name of the method parameter it validates. Renaming a method parameter therefore requires
- * renaming the corresponding constant (and its value) in the same change.</p>
+ * <p>Keep each constant's name and value identical. When a parameter changes name, update
+ * the validation call to use the matching constant. Other methods may still use the old name.
  *
- * <p>This class is public only so that other packages of this module can reference it; it is not part
- * of the supported API.</p>
+ * <p>This class is public for cross-package access within this module and is outside the supported API.
  */
 @Internal
 public final class cs { // NOSONAR
@@ -57,6 +55,8 @@ public final class cs { // NOSONAR
     public static final String entries = "entries";
     /** Parameter name {@code "evictDelay"}. */
     public static final String evictDelay = "evictDelay";
+    /** Parameter name {@code "failureMode"}. */
+    public static final String failureMode = "failureMode";
     /** Parameter name {@code "function"}. */
     public static final String function = "function";
     /** Parameter name {@code "future"}. */

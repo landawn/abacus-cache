@@ -44,9 +44,9 @@
  *
  * <p><b>Off-heap</b>
  * <ul>
- * <li>{@code AbstractOffHeapCache} — package-private shared machinery for caches that
- *     serialize values into native memory divided into 1 MB segments of equally sized slots,
- *     keeping large data sets out of reach of the garbage collector.</li>
+ * <li>{@code AbstractOffHeapCache} — shared implementation that stores serialized values in
+ *     native memory divided into 1 MiB segments of equally sized slots. Keys, indexing metadata,
+ *     and temporary serialization buffers still consume heap memory.</li>
  * <li>{@link com.landawn.abacus.cache.OffHeapCache} — {@code sun.misc.Unsafe}-based implementation; on
  *     JDK 24+ run it with {@code --sun-misc-unsafe-memory-access=allow} (by default the JVM warns, and
  *     with {@code --sun-misc-unsafe-memory-access=deny} the class fails to initialize).</li>
@@ -63,13 +63,17 @@
  * <ul>
  * <li>{@link com.landawn.abacus.cache.CaffeineCache} and {@link com.landawn.abacus.cache.Ehcache} —
  *     adapt a pre-configured Caffeine or Ehcache 3.x instance. The wrapper ignores the
- *     {@code liveTime}/{@code maxIdleTime} arguments and uses the delegate's expiration policy.</li>
+ *     {@code liveTime}/{@code maxIdleTime} arguments and uses the delegate's expiration policy.
+ *     Closing a Caffeine wrapper invalidates all entries in the supplied cache. Closing an
+ *     Ehcache wrapper leaves the supplied cache intact.</li>
  * </ul>
  *
  * <p><b>Distributed</b>
  * <ul>
  * <li>{@link com.landawn.abacus.cache.DistributedCache} — adapts any client to {@code Cache},
- *     adding key prefixing, Base64 key encoding, and a circuit breaker on reads.</li>
+ *     adding key prefixing, Base64 key encoding, and a circuit breaker on reads.
+ *     Its {@link com.landawn.abacus.cache.DistributedCache#clear() clear()} requests a
+ *     backend-wide flush even when the cache uses a prefix. Some clients reject the operation.</li>
  * <li>{@link com.landawn.abacus.cache.DistributedCacheClient} and
  *     {@link com.landawn.abacus.cache.AbstractDistributedCacheClient} — the client-side contract and
  *     its base class.</li>
@@ -82,8 +86,9 @@
  *
  * <p><b>Statistics</b>
  * <ul>
- * <li>{@link com.landawn.abacus.cache.CacheStats} — immutable snapshot of hits, misses, evictions,
- *     and memory use, returned by {@code LocalCache.stats()} and {@code CaffeineCache.stats()}.</li>
+ * <li>{@link com.landawn.abacus.cache.CacheStats} — snapshot returned by {@code LocalCache.stats()}
+ *     and {@code CaffeineCache.stats()}. Memory measurements are optional. Caffeine reports
+ *     hit, miss, and eviction counts only when statistics recording is enabled.</li>
  * <li>{@link com.landawn.abacus.cache.OffHeapCacheStats} — the off-heap caches' separate snapshot
  *     record (not a {@code CacheStats} subtype), with off-heap specifics such as segment allocation
  *     and disk I/O timings.</li>
@@ -104,7 +109,8 @@
  *             CacheFactory.createLocalCache(1000, 60_000, 3_600_000, 1_800_000);
  *
  *     User load(String id) {
- *         Optional<User> cached = cache.get("user:" + id);
+ *         String key = "user:" + id;
+ *         Optional<User> cached = cache.get(key);
  *
  *         if (cached.isPresent()) {
  *             return cached.get();
@@ -112,14 +118,14 @@
  *
  *         User user = readFromDatabase(id);
  *         if (user != null) {
- *             cache.put("user:" + id, user);        // the cache's default TTL and idle timeout
+ *             cache.put(key, user);        // the cache's default TTL and idle timeout
  *         }
  *         return user;
  *     }
  *
  *     void preload(String id, User user) {
  *         if (user != null) {
- *             cache.put("temp:" + id, user, 5000, 2000);   // per-entry: 5s TTL, 2s idle timeout
+ *             cache.put("user:" + id, user, 5000, 2000);   // load(id) can use this entry for up to 5s
  *         }
  *     }
  *
@@ -143,16 +149,20 @@
  *
  * <p>The built-in cache implementations support concurrent use. Custom pools, stores, serializers,
  * callbacks, and client implementations must satisfy the thread-safety contracts of their adapters.
+ * Asynchronous operations on {@link com.landawn.abacus.cache.AbstractCache} share a bounded
+ * executor. Saturation can reject a submission immediately. Accepted operations report
+ * exceptions through the returned future. A callback submission can fail independently,
+ * so keep the original future to check the outcome. Wait for a write before submitting a
+ * dependent read. Independent operations may run out of order.
  *
- * <p>{@code Cache} deliberately does <em>not</em> extend {@link java.lang.AutoCloseable}: a cache is
- * a long-lived, owner-managed resource rather than a block-scoped one, and
- * {@link com.landawn.abacus.cache.Cache#close() close()} exists to retire an instance early — when
- * the owning component stops, or when a dynamically configured cache is replaced. The call is
- * idempotent, and a cache cannot be reopened once closed; all built-in implementations reject
- * subsequent data operations with {@link java.lang.IllegalStateException} (a custom implementation may
- * instead behave as if the cache were empty). An operation an implementation does not support at all,
- * such as {@code keySet()} or {@code size()} on {@code Ehcache}, keeps throwing
- * {@link java.lang.UnsupportedOperationException} after close as before it.
+ * <p>The cache owner should finish outstanding work and call
+ * {@link com.landawn.abacus.cache.Cache#close() close()} when retiring a cache. For example,
+ * the default local pool's shutdown hook keeps the pool reachable until it closes, even
+ * with periodic eviction disabled. {@code Cache} does not extend {@link java.lang.AutoCloseable}.
+ * Repeated close calls are safe, and a closed cache cannot be reopened. Built-in caches reject
+ * subsequent data operations with {@link java.lang.IllegalStateException}. Unsupported operations,
+ * such as {@code keySet()} or {@code size()} on {@code Ehcache}, continue to throw
+ * {@link java.lang.UnsupportedOperationException}.
  *
  * @see com.landawn.abacus.cache.Cache
  * @see com.landawn.abacus.cache.CacheFactory

@@ -24,6 +24,8 @@ import com.landawn.abacus.exception.UncheckedIOException;
 import com.landawn.abacus.logging.Logger;
 import com.landawn.abacus.logging.LoggerFactory;
 
+import net.spy.memcached.FailureMode;
+
 /**
  * A distributed lock implementation using Memcached as the coordination service.
  * This class provides a simple distributed locking mechanism that can be used to coordinate
@@ -37,16 +39,18 @@ import com.landawn.abacus.logging.LoggerFactory;
  * <li>Best-effort lease exclusion across multiple processes while the lock key remains present</li>
  * <li>Automatic lock expiration to prevent deadlocks</li>
  * <li>Optional value storage with the lock</li>
- * <li>Non-retrying lock acquisition (one atomic server attempt; no polling or contention wait)</li>
+ * <li>One atomic add per acquisition attempt, without polling for the current holder to release</li>
  * </ul>
  *
- * <p>Implementation notes:
- * <ul>
- * <li>Uses Memcached's atomic add operation for lock acquisition</li>
- * <li>Lock expiration prevents permanent deadlocks if the holder crashes</li>
- * <li>Not reentrant - the same client cannot acquire the same lock twice</li>
- * <li>No queue or fairness guarantees - it is a simple expiring lease</li>
- * </ul>
+ * <p>Leases are non-reentrant and provide no queue or fairness guarantee. An empty byte array
+ * represents a lease without metadata. {@link #get(Object)} returns {@code null} both for that
+ * marker and for an absent lease. Use {@link #isLocked(Object)} for a snapshot of key presence
+ * and {@link #tryLock(Object, long)} to compete for the lease.
+ *
+ * <p>Reserve a distinct namespace for leases, for example by adding a prefix in
+ * {@link #toKey(Object)}. Any cache entry or native counter under the same key can block
+ * acquisition and be deleted on release. Some serialized metadata can also be interpreted and
+ * modified as a decimal counter. Readers of lease metadata must use compatible transcoders.
  *
  * <p><b>&#9888;&#65039; Lease safety limitation:</b> this is a best-effort, expiring lease rather than a
  * correctness-grade distributed lock. The classic memcached text protocol used by the underlying
@@ -56,19 +60,18 @@ import com.landawn.abacus.logging.LoggerFactory;
  * proving ownership. If a holder pauses longer than
  * the TTL, another client can acquire the expired key and the original holder can subsequently
  * delete that newer lease. Memcached eviction, restart, failover, or a global flush may also remove
- * the key before its TTL, allowing overlapping holders even without a pause. With several servers,
- * the client's default failure mode also redirects an operation whose key maps to a server it
- * considers disconnected (including one still connecting just after construction) to another
- * server, where the lease key is absent, so an outage or a partition between one client and that
- * server can admit a second holder, and a release can miss the key. Memcached also checks
+ * the key before its TTL, allowing overlapping holders even without a pause. Lease operations
+ * stay on the target's primary server when it disconnects. All participants must use the same
+ * server list in the same order and the same key mapping. Changing either while leases are
+ * outstanding can put the same lease on two different servers. Memcached also checks
  * expiry against a clock with one-second resolution, so a lease can end up to about a second before
  * its rounded-up TTL elapses; leave that margin when choosing a TTL. Do not use this class
  * where overlapping critical sections could corrupt data; prefer a coordination system with
  * ownership tokens/fencing and atomic conditional release.
  *
- * <p><b>No ownership-safe renewal:</b> this class intentionally has no lease-renewal method. Calling
- * {@code touch} or {@code replace} through {@link #client()} cannot atomically prove that the lease
- * still belongs to the caller; after expiry and reacquisition it could extend or overwrite another
+ * <p><b>No ownership-safe renewal.</b> This class intentionally has no lease-renewal method. Calling
+ * {@link SpyMemcached#replace(String, Object, long)} through {@link #client()} cannot atomically prove that
+ * the lease still belongs to the caller. After expiry and reacquisition it could overwrite another
  * holder's lease. Choose a TTL that covers the critical section, or use a lock service with atomic
  * token-checked renewal and fencing.
  *
@@ -106,8 +109,8 @@ import com.landawn.abacus.logging.LoggerFactory;
  * operations begun after close starts fail with {@link IllegalStateException}
  * ({@link #unlockQuietly(Object)} instead reports {@code false}); an already in-flight operation
  * may still surface the underlying client's shutdown exception. Ordinary operations check this
- * terminal state before validating arguments or deriving a key, so a closed instance fails
- * consistently and does not invoke a subclass's {@link #toKey(Object)} override. The quiet-release
+ * terminal state before validating arguments or deriving a key, then check again before contacting
+ * the client in case {@link #toKey(Object)} overlapped with shutdown. The quiet-release
  * method deliberately validates its target and derived key first, then maps a closed state to
  * {@code false}; deterministic programming errors are not swallowed as transient release failures.
  * All derived keys must contain well-formed UTF-16. Unpaired surrogates are rejected because
@@ -129,8 +132,8 @@ public class MemcachedLock<K, V> implements AutoCloseable {
     /**
      * Creates a new MemcachedLock instance backed by the specified Memcached server(s).
      * Multiple {@code host:port} addresses may be separated by commas, whitespace, or both. Each
-     * lock key lives on one of them; see the class-level lease-safety note for how a multi-server
-     * client redirects operations while a server is unreachable.
+     * lock key lives on one of them. If that server is unavailable, the client queues the request
+     * for it until reconnection or timeout. It never redirects a lease to another server.
      *
      * <p><b>Usage Examples:</b>
      * <pre>{@code
@@ -154,7 +157,9 @@ public class MemcachedLock<K, V> implements AutoCloseable {
     public MemcachedLock(final String serverUrl) throws IllegalArgumentException, UncheckedIOException {
         N.checkArgNotBlank(serverUrl, cs.serverUrl);
 
-        mc = new SpyMemcached<>(serverUrl);
+        // The default Redistribute policy could send an add to another server where this
+        // lease is absent, even while the primary is just finishing its initial connection.
+        mc = new SpyMemcached<>(serverUrl, SpyMemcached.DEFAULT_TIMEOUT, FailureMode.Retry);
     }
 
     /**
@@ -163,9 +168,9 @@ public class MemcachedLock<K, V> implements AutoCloseable {
      * The lock will be automatically released after the specified live time expires, ensuring that
      * locks don't persist indefinitely if a holder crashes or fails to release them.
      *
-     * <p>This is a non-spinning operation: it makes a single atomic attempt and never retries
-     * or busy-waits. It does, however, block the calling thread for that one Memcached round-trip:
-     * the response wait is bounded by the client's operation timeout (one second for the client this
+     * <p>This method submits one atomic add and never polls for the lease. It blocks the
+     * calling thread for the Memcached round-trip, which may include reconnecting to the primary.
+     * The response wait is bounded by the client's operation timeout (one second for the client this
      * class creates), and enqueueing the command can additionally block, for up to spymemcached's
      * 10-second default queue block time, while the client's operation queue is full. If the lock
      * is already held by another client, this method returns {@code false} without retrying. The requested
@@ -212,7 +217,8 @@ public class MemcachedLock<K, V> implements AutoCloseable {
      *                 to whole seconds for Memcached, with fractional seconds rounded up (leave at least a
      *                 one-second margin for Memcached's whole-second clock resolution); values whose
      *                 absolute expiration exceeds Memcached's signed 32-bit field are rejected.
-     * @return {@code true} if the lock was successfully acquired, {@code false} if it's already held
+     * @return {@code true} if the lock was acquired or {@code false} if Memcached replied {@code NOT_STORED}.
+     *         An unexpected reply raises an exception because the acquisition outcome is unknown.
      * @throws IllegalStateException if this lock client has been closed or is being closed
      * @throws IllegalArgumentException if {@code target} is {@code null}; if the key derived from
      *         {@code target} (via {@code toKey}) is {@code null}, contains an unpaired UTF-16 surrogate, or
@@ -242,9 +248,9 @@ public class MemcachedLock<K, V> implements AutoCloseable {
      * Memcached's atomic add operation (via mc.add) which only succeeds if the key
      * doesn't already exist, providing mutual exclusion while the lease key remains present.
      *
-     * <p>The value can be retrieved using {@link #get(Object)} while the lock is held.
-     * This is useful for debugging or for implementing more complex locking protocols
-     * where knowing the lock holder is important.
+     * <p>Use {@link #get(Object)} to inspect the stored metadata while the lease exists.
+     * The value is diagnostic only. Another client can acquire the lease between that read
+     * and a subsequent action.
      *
      * <p>Common use cases for the value parameter:
      * <ul>
@@ -293,13 +299,14 @@ public class MemcachedLock<K, V> implements AutoCloseable {
      * }</pre>
      *
      * @param target the target resource on which to acquire the lock (must not be null)
-     * @param value the value to associate with the lock (may be {@code null}; a {@code null}
-     *              value is stored as the same value-less marker used by {@link #tryLock(Object, long)})
+     * @param value diagnostic metadata for the lease. Both {@code null} and an empty byte array
+     *              represent a lease without metadata and read back as {@code null}.
      * @param liveTime the time-to-live in milliseconds before the lock automatically expires (must be positive;
      *                 converted to whole seconds for Memcached, with fractional seconds rounded up — leave at least
      *                 a one-second margin for Memcached's whole-second clock resolution;
      *                 rejected if its absolute expiration exceeds Memcached's signed 32-bit field)
-     * @return {@code true} if the lock was successfully acquired, {@code false} if it's already held
+     * @return {@code true} if the lock was acquired or {@code false} if Memcached replied {@code NOT_STORED}.
+     *         An unexpected reply raises an exception because the acquisition outcome is unknown.
      * @throws IllegalStateException if this lock client has been closed or is being closed
      * @throws IllegalArgumentException if {@code target} is {@code null}; if the key derived from
      *         {@code target} (via {@code toKey}) is {@code null}, contains an unpaired UTF-16 surrogate, or
@@ -327,9 +334,7 @@ public class MemcachedLock<K, V> implements AutoCloseable {
     @SuppressWarnings("unchecked")
     public boolean tryLock(final K target, final V value, final long liveTime)
             throws IllegalStateException, IllegalArgumentException, RuntimeException, StackOverflowError {
-        assertOpen();
-        N.checkArgNotNull(target, cs.target);
-        final String key = validatedKey(target);
+        final String key = keyWhileOpen(target);
         N.checkArgPositive(liveTime, cs.liveTime);
 
         final V lockValue = value == null ? (V) N.EMPTY_BYTE_ARRAY : value;
@@ -345,6 +350,11 @@ public class MemcachedLock<K, V> implements AutoCloseable {
         } catch (final IllegalArgumentException e) {
             throw e;
         } catch (final Exception e) {
+            // A custom client can propagate a checked interruption just as it can on release.
+            if (e instanceof InterruptedException) {
+                Thread.currentThread().interrupt();
+            }
+
             // Propagate IllegalStateException unwrapped when close() raced with this in-flight operation.
             if (isClosed && e instanceof final IllegalStateException ise) {
                 throw ise;
@@ -361,9 +371,9 @@ public class MemcachedLock<K, V> implements AutoCloseable {
 
     /**
      * Checks whether a lock is currently held on the specified target.
-     * This method performs a read operation (mc.get) to determine lock status without
-     * attempting to acquire or modify the lock. Returns {@code true} if a value exists for the
-     * lock key, {@code false} otherwise.
+     * This method checks the presence of the key without deserializing lock metadata.
+     * Even an unreadable value or a stored {@code null} blocks an atomic add and counts as held.
+     * A temporary server error fails the check without reporting the lease as available.
      *
      * <p><b>&#9888;&#65039; Point-in-time observation:</b> Due to the distributed nature and timing, a lock could expire or be
      * acquired between checking and subsequent operations. This is a point-in-time check
@@ -416,15 +426,12 @@ public class MemcachedLock<K, V> implements AutoCloseable {
      *         {@code target} (via {@code toKey}) is {@code null}, contains an unpaired UTF-16 surrogate, or
      *         is rejected by the memcached client (empty, longer than 250 bytes, or containing a space,
      *         CR, LF, or NUL byte)
-     * @throws RuntimeException if key conversion fails, or if the Memcached read or value decoding fails
+     * @throws RuntimeException if key conversion or the Memcached read fails
      * @see #tryLock(Object, long)
      * @see #tryLock(Object, Object, long)
      */
     public boolean isLocked(final K target) throws IllegalStateException, IllegalArgumentException, RuntimeException {
-        assertOpen();
-        N.checkArgNotNull(target, cs.target);
-
-        return mc.get(validatedKey(target)) != null;
+        return mc.containsKey(keyWhileOpen(target));
     }
 
     /**
@@ -432,7 +439,8 @@ public class MemcachedLock<K, V> implements AutoCloseable {
      * If no lock exists (key not found), this method returns {@code null}.
      * If the lock stores an empty byte array (the default when using {@link #tryLock(Object, long)}),
      * that value-less marker is normalized to {@code null}, so a value-less lock reads the same as
-     * no lock.
+     * no lock. The fallback Java serialization transcoder can also return {@code null} for
+     * unreadable metadata. Use {@link #isLocked(Object)} to check presence without decoding it.
      *
      * <p>This method is useful for:
      * <ul>
@@ -442,11 +450,10 @@ public class MemcachedLock<K, V> implements AutoCloseable {
      * <li>Debugging distributed locking issues</li>
      * </ul>
      *
-     * <p><b>&#9888;&#65039; Typed-value caveats:</b>
+     * <p><b>Typed-value caveats</b></p>
      * <ul>
-     * <li>This method performs an unchecked cast from Object to {@code V}. Ensure the type parameter
-     * {@code V} matches the actual type of the stored value to avoid ClassCastException at runtime;
-     * because of generic type erasure it is thrown at the call site, not inside this method.</li>
+     * <li>Ensure the type parameter {@code V} matches the stored value. Because of type erasure,
+     * retrieving incompatible metadata can cause a {@link ClassCastException} at the call site.</li>
      * <li>The returned value represents a snapshot at the time of the call. The lock could
      * expire or be released immediately after retrieval.</li>
      * <li>Returns {@code null} if the lock doesn't exist or if it stores an empty byte array</li>
@@ -488,8 +495,8 @@ public class MemcachedLock<K, V> implements AutoCloseable {
      * }</pre>
      *
      * @param target the target resource whose associated lock value is to be retrieved (must not be null)
-     * @return the value associated with the lock, or {@code null} if the target is not locked
-     *         or if the lock stores an empty byte array
+     * @return the value associated with the lock, or {@code null} for a missing lease,
+     *         an empty byte array or metadata that the transcoder decodes as {@code null}
      * @throws IllegalStateException if this lock client has been closed or is being closed, or if the
      *         underlying {@link SpyMemcached} client refuses the read because its operation queue is
      *         full or the calling thread is already interrupted on entry
@@ -501,15 +508,10 @@ public class MemcachedLock<K, V> implements AutoCloseable {
      * @see #tryLock(Object, Object, long)
      * @see #isLocked(Object)
      */
-    @SuppressWarnings("unchecked")
     @MayReturnNull
     public V get(final K target) throws IllegalStateException, IllegalArgumentException, RuntimeException {
-        assertOpen();
-        N.checkArgNotNull(target, cs.target);
-
-        final Object value = mc.get(validatedKey(target));
-
-        return (V) (value instanceof byte[] && ((byte[]) value).length == 0 ? null : value);
+        final V value = mc.get(keyWhileOpen(target));
+        return value instanceof final byte[] bytes && bytes.length == 0 ? null : value;
     }
 
     /**
@@ -536,7 +538,8 @@ public class MemcachedLock<K, V> implements AutoCloseable {
      * attempted even if the calling thread's interrupt status is already set (for example, in the
      * {@code finally} block of a cancelled task). The status is cleared only for this call's Memcached
      * operation and is restored before the method returns or throws. An interrupt that arrives while
-     * waiting for the server's response still ends that wait and is reported as a release failure.
+     * waiting for the server's response still ends that wait and is reported as a release failure
+     * with the thread's interrupt status restored.
      *
      * <p>Best practices:
      * <ul>
@@ -574,7 +577,8 @@ public class MemcachedLock<K, V> implements AutoCloseable {
      * @param target the target resource whose lock is to be released (must not be null)
      * @return {@code true} if an entry was deleted from Memcached for this target (regardless of
      *         which client originally acquired the lock), {@code false} if no entry existed
-     *         (e.g., the lock had already expired or was never acquired)
+     *         (e.g., the lock had already expired or was never acquired). Only a {@code NOT_FOUND} reply
+     *         confirms absence. An unexpected reply raises an exception.
      * @throws IllegalStateException if this lock client has been closed or is being closed
      * @throws IllegalArgumentException if {@code target} is {@code null}, or if the key derived from
      *         {@code target} (via {@code toKey}) is {@code null}, contains an unpaired UTF-16 surrogate, or
@@ -586,33 +590,7 @@ public class MemcachedLock<K, V> implements AutoCloseable {
      * @see #tryLock(Object, Object, long)
      */
     public boolean tryUnlock(final K target) throws IllegalStateException, IllegalArgumentException, RuntimeException {
-        assertOpen();
-        N.checkArgNotNull(target, cs.target);
-
-        final String key = validatedKey(target);
-
-        try {
-            final boolean released = removeEvenIfInterrupted(key);
-
-            if (logger.isDebugEnabled()) {
-                logger.debug(released ? "Released lock for key: " + key : "No lock to release for key: " + key);
-            }
-
-            return released;
-        } catch (final IllegalArgumentException e) {
-            throw e;
-        } catch (final Exception e) {
-            // Propagate IllegalStateException unwrapped when close() raced with this in-flight operation.
-            if (isClosed && e instanceof final IllegalStateException ise) {
-                throw ise;
-            }
-
-            if (logger.isWarnEnabled()) {
-                logger.warn("Memcached lock release failed for key: " + key + "; the lock may remain held until its lease expires", e);
-            }
-
-            throw new RuntimeException("Failed to release lock for key: " + key, e);
-        }
+        return release(keyWhileOpen(target), false);
     }
 
     /**
@@ -634,7 +612,8 @@ public class MemcachedLock<K, V> implements AutoCloseable {
      * immutable target and deterministic {@code toKey} implementation, a key accepted by
      * {@code tryLock()} cannot become invalid at release time. As with {@code tryUnlock}, the release
      * is attempted even if the calling thread's interrupt status is already set, and that status is
-     * preserved.
+     * preserved. If the release wait is interrupted, the method restores the interrupt status
+     * and returns {@code false}.
      *
      * <p><b>Usage Examples:</b>
      * <pre>{@code
@@ -671,15 +650,15 @@ public class MemcachedLock<K, V> implements AutoCloseable {
      * @see #tryLock(Object, long)
      */
     public boolean unlockQuietly(final K target) throws IllegalArgumentException, RuntimeException {
-        N.checkArgNotNull(target, cs.target);
+        // Validate first so even a closed client reports a deterministic key error.
+        return release(validatedKey(target), true);
+    }
 
-        // Validate before the quiet closed-state check. Otherwise an invalid key on a closed
-        // instance would be silently downgraded to false with the swallowed IllegalStateException.
-        final String key = validatedKey(target);
-
+    private boolean release(final String key, final boolean quiet) {
         try {
-            assertOpen();
-
+            if (quiet) {
+                assertOpen();
+            }
             final boolean released = removeEvenIfInterrupted(key);
 
             if (logger.isDebugEnabled()) {
@@ -688,17 +667,33 @@ public class MemcachedLock<K, V> implements AutoCloseable {
 
             return released;
         } catch (final IllegalArgumentException e) {
-            // A key the memcached client rejects is a deterministic programming error, not a
-            // transient failure: no lock can exist under such a key (tryLock() would have failed the
-            // same way), so swallowing it here would only disguise the bug as "already expired".
             throw e;
         } catch (final Exception e) {
-            if (logger.isWarnEnabled()) {
-                logger.warn("Quiet Memcached lock release failed for key: " + key + "; returning false and the lock may remain held until its lease expires",
-                        e);
+            // A non-Java client can propagate a checked failure despite remove's signature.
+            // Quiet release in a finally block must preserve both the work failure and interruption.
+            if (e instanceof InterruptedException) {
+                Thread.currentThread().interrupt();
             }
 
-            return false;
+            if (quiet) {
+                if (logger.isWarnEnabled()) {
+                    logger.warn(
+                            "Quiet Memcached lock release failed for key: " + key + "; returning false and the lock may remain held until its lease expires",
+                            e);
+                }
+                return false;
+            }
+
+            // Propagate IllegalStateException unwrapped when close() raced with this in-flight operation.
+            if (isClosed && e instanceof final IllegalStateException ise) {
+                throw ise;
+            }
+
+            if (logger.isWarnEnabled()) {
+                logger.warn("Memcached lock release failed for key: " + key + "; the lock may remain held until its lease expires", e);
+            }
+
+            throw new RuntimeException("Failed to release lock for key: " + key, e);
         }
     }
 
@@ -858,12 +853,16 @@ public class MemcachedLock<K, V> implements AutoCloseable {
      * @throws RuntimeException if converting {@code target} with {@link N#stringOf(Object)} fails
      */
     protected String toKey(final K target) throws IllegalArgumentException, RuntimeException {
-        // Match the Javadoc contract: a null target is a programming error and must be rejected.
-        // Without this check, N.stringOf(null) returns null, and the null key would fail later
-        // inside the memcached client with an unhelpful NPE instead of the documented
-        // IllegalArgumentException.
         N.checkArgNotNull(target, cs.target);
         return N.stringOf(target);
+    }
+
+    private String keyWhileOpen(final K target) {
+        assertOpen();
+        final String key = validatedKey(target);
+        // Both the overridable mapping and the target's toString() can block or even call close().
+        assertOpen();
+        return key;
     }
 
     /**
@@ -874,15 +873,15 @@ public class MemcachedLock<K, V> implements AutoCloseable {
      *
      * @param target the non-null lock target whose key is derived via {@link #toKey(Object)}
      * @return the validated key returned by {@code toKey}
-     * @throws IllegalArgumentException if {@code target} is {@code null} (default {@code toKey}), or if the key
+     * @throws IllegalArgumentException if {@code target} is {@code null}, or if the key
      *         returned by {@code toKey} is {@code null} or is rejected by {@link SpyMemcached#checkKey(String)}
      *         (contains an unpaired UTF-16 surrogate, is empty, exceeds 250 UTF-8 bytes, or contains a space,
      *         CR, LF, or NUL byte)
      * @throws RuntimeException if {@link #toKey(Object)} or conversion of {@code target} to a string fails
      */
     private String validatedKey(final K target) throws IllegalArgumentException, RuntimeException {
-        // N.checkArg* treats a message longer than 9 characters that contains a space as the complete
-        // error message (not an argument name), so the message must be a full sentence.
+        // Reject null even if a subclass would turn it into a valid key such as "lock:null".
+        N.checkArgNotNull(target, cs.target);
         final String key = N.checkArgNotNull(toKey(target), "The key returned by toKey must not be null");
         SpyMemcached.checkKey(key);
         return key;
@@ -919,7 +918,10 @@ public class MemcachedLock<K, V> implements AutoCloseable {
      * Returns the underlying SpyMemcached client used by this lock.
      * This method provides direct access to the Memcached client for advanced
      * operations or diagnostics. Use with caution as direct manipulation of
-     * the client could interfere with lock operations.
+     * the client could interfere with lock operations. Read lock metadata through
+     * {@link #get(Object)}. A direct client read of a lease without metadata returns a
+     * {@code byte[]} marker, which can cause a {@link ClassCastException} when the caller
+     * expects another value type.
      *
      * <p>Common uses include:
      * <ul>
@@ -935,8 +937,8 @@ public class MemcachedLock<K, V> implements AutoCloseable {
      *     publication; close the {@code MemcachedLock} instead</li>
      * <li>Delete lock keys using the client directly (use {@link #tryUnlock(Object)} instead)</li>
      * <li>Modify lock keys in ways that could break the locking protocol</li>
-     * <li>Use {@code touch}/{@code replace} as lease renewal; neither operation proves ownership and
-     *     either can affect a newer holder after this caller's lease expires</li>
+     * <li>Use {@code replace} to renew a lease. It cannot verify ownership and can overwrite
+     *     a newer holder's lease</li>
      * </ul>
      *
      * <p><b>Usage Examples:</b>

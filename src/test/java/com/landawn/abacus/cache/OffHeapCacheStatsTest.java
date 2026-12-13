@@ -150,7 +150,9 @@ class OffHeapCacheStatsTest {
 
         final Map<Integer, Map<Integer, Integer>> nullNested = new HashMap<>();
         nullNested.put(64, null);
-        assertThrows(NullPointerException.class, () -> new OffHeapCacheStats(0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, z, z, 1, nullNested));
+        final NullPointerException missingMap = assertThrows(NullPointerException.class,
+                () -> new OffHeapCacheStats(0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, z, z, 1, nullNested));
+        assertEquals("occupiedSlots contains a null nested map for slot size: 64", missingMap.getMessage());
     }
 
     @Test
@@ -164,11 +166,15 @@ class OffHeapCacheStatsTest {
         slots.clear();
         slots.put(64, perSegment);
         perSegment.put(null, 0);
-        assertThrows(NullPointerException.class, () -> new OffHeapCacheStats(0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, z, z, 1, slots));
+        final NullPointerException missingIndex = assertThrows(NullPointerException.class,
+                () -> new OffHeapCacheStats(0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, z, z, 1, slots));
+        assertEquals("occupiedSlots contains a null segment index for slot size: 64", missingIndex.getMessage());
 
         perSegment.clear();
         perSegment.put(0, null);
-        assertThrows(NullPointerException.class, () -> new OffHeapCacheStats(0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, z, z, 1, slots));
+        final NullPointerException missingCount = assertThrows(NullPointerException.class,
+                () -> new OffHeapCacheStats(0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, z, z, 1, slots));
+        assertEquals("occupiedSlots contains a null occupied count for slot size: 64, segment: 0", missingCount.getMessage());
     }
 
     /**

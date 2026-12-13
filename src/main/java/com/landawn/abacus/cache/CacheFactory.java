@@ -17,8 +17,8 @@ package com.landawn.abacus.cache;
 import static com.landawn.abacus.cache.DistributedCacheClient.DEFAULT_TIMEOUT;
 
 import java.lang.reflect.Modifier;
+import java.util.HexFormat;
 import java.util.concurrent.RejectedExecutionException;
-import java.util.function.LongFunction;
 
 import com.landawn.abacus.exception.UncheckedIOException;
 import com.landawn.abacus.pool.KeyedObjectPool;
@@ -28,43 +28,17 @@ import com.landawn.abacus.util.Strings;
 import com.landawn.abacus.util.TypeAttrParser;
 
 /**
- * Factory class for creating various types of cache implementations.
- * This factory provides convenient methods to create local and distributed caches
- * with different configurations. It supports both programmatic creation and
- * string-based configuration for dynamic cache instantiation.
+ * Creates local, off-heap and distributed caches and adapts configured Caffeine and Ehcache
+ * instances. Use the typed factories to supply objects directly or {@link #createCache(String)}
+ * to read a provider specification from trusted configuration.
  *
- * <p>Supported cache types:
- * <ul>
- * <li>LocalCache - In-memory cache with eviction support</li>
- * <li>OffHeapCache - Off-heap (native memory) cache</li>
- * <li>CaffeineCache / Ehcache - wrappers around a pre-configured Caffeine or Ehcache 3.x instance</li>
- * <li>DistributedCache - Wrapper for distributed cache clients</li>
- * <li>Memcached - Via SpyMemcached client</li>
- * <li>Redis - Via JRedis client (standalone)</li>
- * <li>Redis Cluster - Via JRedisCluster client</li>
- * <li>Custom implementations via class name</li>
- * </ul>
+ * <p>Time arguments are in milliseconds. Native capacities count 1 MiB segments, while
+ * local capacity counts entries. Retain caches for reuse and call {@link Cache#close()}
+ * when their owning component shuts down. See each factory for ownership of supplied resources.
  *
- * <p><b>Usage Examples:</b>
  * <pre>{@code
- * // Create local cache
- * LocalCache<String, User> localCache = CacheFactory.createLocalCache(
- *     1000,     // capacity
- *     60000,    // evict delay (1 minute)
- *     3600000,  // default TTL (1 hour)
- *     1800000   // default idle time (30 minutes)
- * );
- *
- * // Create distributed cache with Memcached. Multiple servers are SPACE-separated:
- * // a comma would make the second address be parsed as the key-prefix parameter.
- * Cache<String, User> memcached = CacheFactory.createCache(
- *     "Memcached(localhost:11211 localhost:11212)"
- * );
- *
- * // Create distributed cache with Redis and key prefix
- * Cache<String, User> redis = CacheFactory.createCache(
- *     "Redis(localhost:6379,myapp:cache:,5000)"
- * );
+ * LocalCache<String, User> local = CacheFactory.createLocalCache(1000, 60_000);
+ * Cache<String, User> remote = CacheFactory.createCache("Redis(localhost:6379,users:,5000)");
  * }</pre>
  *
  * @see LocalCache
@@ -79,9 +53,6 @@ import com.landawn.abacus.util.TypeAttrParser;
  */
 public final class CacheFactory {
 
-    /**
-     * Private constructor to prevent instantiation of this utility class.
-     */
     private CacheFactory() {
     }
 
@@ -93,18 +64,6 @@ public final class CacheFactory {
      * <p>The eviction delay controls how frequently the cache scans for and removes
      * expired entries. A value of 0 disables the periodic eviction scan; entries can
      * still be lazily evicted when accessed.
-     *
-     * <p><b>Usage Examples:</b>
-     * <pre>{@code
-     * // Create cache with 1000 entries capacity, checking for expired entries every minute
-     * LocalCache<String, User> cache = CacheFactory.createLocalCache(1000, 60000); // returns a non-null LocalCache
-     * cache.put("user:123", user);                                                 // returns true (entry stored)
-     * User retrieved = cache.getOrNull("user:123");                                // returns the stored user (null if absent/expired)
-     *
-     * // Edge cases (validated by the underlying constructor):
-     * CacheFactory.createLocalCache(0, 60000);      // throws IllegalArgumentException (capacity must be positive)
-     * CacheFactory.createLocalCache(1000, -1);      // throws IllegalArgumentException (evictDelay must be non-negative)
-     * }</pre>
      *
      * @param <K> the type of keys maintained by the cache
      * @param <V> the type of cached values
@@ -123,27 +82,9 @@ public final class CacheFactory {
     }
 
     /**
-     * Creates a new LocalCache with fully customized parameters.
-     * This method provides complete control over cache capacity, eviction timing, and expiration behavior.
-     *
-     * <p>The defaultLiveTime (TTL) determines how long an entry remains in the cache from the time
-     * it was added, regardless of access. The defaultMaxIdleTime determines how long an entry can
-     * remain in the cache without being accessed before it expires.
-     *
-     * <p><b>Usage Examples:</b>
-     * <pre>{@code
-     * // Create session cache: 500 capacity, check every 30s, expire after 30min or 15min idle
-     * LocalCache<String, Session> cache = CacheFactory.createLocalCache(
-     *     500,                                // capacity: 500 entries max
-     *     30000,                              // evictDelay: check every 30 seconds
-     *     1800000,                            // defaultLiveTime: 30 minutes TTL
-     *     900000                              // defaultMaxIdleTime: 15 minutes idle timeout
-     * );                                      // returns a non-null LocalCache
-     * cache.put("session:abc123", session);   // returns true; uses default TTL and idle time
-     *
-     * // Edge case: capacity must be positive (TTL/idle of 0 are accepted as "no expiration")
-     * CacheFactory.createLocalCache(0, 30000, 1800000, 900000);   // throws IllegalArgumentException (capacity must be positive)
-     * }</pre>
+     * Creates a local cache with configurable expiration and periodic maintenance. An entry
+     * expires when it reaches either its lifetime since insertion or its time since last access.
+     * Both limits can be disabled independently.
      *
      * @param <K> the type of keys maintained by the cache
      * @param <V> the type of cached values
@@ -164,42 +105,8 @@ public final class CacheFactory {
     }
 
     /**
-     * Creates a new LocalCache with a custom KeyedObjectPool.
-     * This method is for advanced use cases requiring custom pool implementations for
-     * fine-grained control over cache entry management, pooling strategies, or integration
-     * with existing pool infrastructure.
-     *
-     * <p>The provided pool must be configured to handle PoolableAdapter objects and will
-     * be used directly by the cache for all entry storage and retrieval operations.
-     * The pool's capacity and eviction settings will override any defaults.
-     *
-     * <p><b>Ownership transfer:</b> The returned cache assumes ownership of {@code pool};
-     * closing the cache closes the supplied pool. Do not share it with a component whose lifetime
-     * extends beyond the cache.
-     *
-     * <p><b>Usage Examples:</b>
-     * <pre>{@code
-     * // Create custom pool with specific configuration
-     * KeyedObjectPool<String, PoolableAdapter<User>> customPool =
-     *     PoolFactory.createKeyedObjectPool(1000, 60000);   // capacity 1000, 60s eviction delay
-     *
-     * // Create cache using the custom pool
-     * LocalCache<String, User> cache = CacheFactory.createLocalCache(
-     *     customPool,              // custom pool implementation (leads, so it cannot be confused
-     *                              //   positionally with the capacity-first overloads)
-     *     3600000,                 // defaultLiveTime: 1 hour
-     *     1800000                  // defaultMaxIdleTime: 30 minutes
-     * );                           // returns a non-null LocalCache backed by customPool
-     * cache.put("user:123", user); // returns true (entry stored in customPool)
-     *
-     * // Edge case: a null pool is rejected
-     * CacheFactory.createLocalCache((KeyedObjectPool<String, PoolableAdapter<User>>) null, 3600000L, 1800000L);
-     *     // throws IllegalArgumentException (pool must not be null)
-     * }</pre>
-     *
-     * <p><b>Parameter order:</b> unlike the {@code (capacity, evictDelay, ...)} overloads, this method
-     * leads with the {@code pool} so the two {@code long} timing parameters cannot be mistaken for
-     * {@code capacity}/{@code evictDelay}.
+     * Uses the supplied pool for all storage, capacity and maintenance decisions.
+     * Closing the returned cache closes this pool. Give it a dedicated pool.
      *
      * @param <K> the type of keys maintained by the cache
      * @param <V> the type of cached values
@@ -222,17 +129,11 @@ public final class CacheFactory {
      * ({@link Cache#DEFAULT_MAX_IDLE_TIME}). The cache stores values in native (off-heap) memory using
      * {@code sun.misc.Unsafe}, so on JDK 24+ run it with {@code --sun-misc-unsafe-memory-access=allow}
      * (see {@link OffHeapCache}); for the {@code java.lang.foreign} (Foreign Function &amp; Memory) backend,
-     * which needs no such flag, use {@link ForeignMemoryOffHeapCache#builder()} directly.
-     *
-     * <p><b>Usage Examples:</b>
-     * <pre>{@code
-     * OffHeapCache<String, byte[]> cache = CacheFactory.createOffHeapCache(64);
-     * cache.put("blob:1", new byte[1024]);
-     * }</pre>
+     * which needs no such flag, use {@link #createForeignMemoryOffHeapCache(int)}.
      *
      * @param <K> the type of keys maintained by the cache
      * @param <V> the type of cached values
-     * @param capacityInMB the total off-heap memory to allocate, in megabytes (must be positive)
+     * @param capacityInMB the number of 1 MiB segments to allocate
      * @return a new OffHeapCache instance with the specified capacity
      * @throws IllegalArgumentException if {@code capacityInMB} is not positive
      * @throws OutOfMemoryError if the native allocation cannot be reserved, or if the Java heap cannot
@@ -254,15 +155,9 @@ public final class CacheFactory {
      * using the framework default TTL ({@link Cache#DEFAULT_LIVE_TIME}) and idle time
      * ({@link Cache#DEFAULT_MAX_IDLE_TIME}).
      *
-     * <p><b>Usage Examples:</b>
-     * <pre>{@code
-     * OffHeapCache<String, byte[]> cache = CacheFactory.createOffHeapCache(64, 60_000L);
-     * cache.put("blob:1", new byte[1024]);
-     * }</pre>
-     *
      * @param <K> the type of keys maintained by the cache
      * @param <V> the type of cached values
-     * @param capacityInMB the total off-heap memory to allocate, in megabytes (must be positive)
+     * @param capacityInMB the number of 1 MiB segments to allocate
      * @param evictDelay the delay in milliseconds between eviction runs; {@code 0} or a negative
      *                   value disables periodic eviction
      * @return a new OffHeapCache instance with the specified configuration
@@ -284,15 +179,9 @@ public final class CacheFactory {
      * Creates a new {@link OffHeapCache} with fully customized off-heap capacity, eviction delay,
      * and default expiration behavior.
      *
-     * <p><b>Usage Examples:</b>
-     * <pre>{@code
-     * OffHeapCache<String, byte[]> cache = CacheFactory.createOffHeapCache(64, 60_000L, 3_600_000L, 1_800_000L);
-     * cache.put("blob:1", new byte[1024]);
-     * }</pre>
-     *
      * @param <K> the type of keys maintained by the cache
      * @param <V> the type of cached values
-     * @param capacityInMB the total off-heap memory to allocate, in megabytes (must be positive)
+     * @param capacityInMB the number of 1 MiB segments to allocate
      * @param evictDelay the delay in milliseconds between eviction runs; {@code 0} or a negative
      *                   value disables periodic eviction
      * @param defaultLiveTime the default time-to-live in milliseconds for entries added without explicit TTL (0 or negative for no expiration)
@@ -310,6 +199,67 @@ public final class CacheFactory {
     public static <K, V> OffHeapCache<K, V> createOffHeapCache(final int capacityInMB, final long evictDelay, final long defaultLiveTime,
             final long defaultMaxIdleTime) throws IllegalArgumentException, OutOfMemoryError, RejectedExecutionException, IllegalStateException {
         return new OffHeapCache<>(capacityInMB, evictDelay, defaultLiveTime, defaultMaxIdleTime);
+    }
+
+    /**
+     * Allocates a shared foreign-memory arena and checks for expired entries every three seconds.
+     * Entries default to a three-hour lifetime and a 30-minute idle timeout, matching
+     * {@link #createOffHeapCache(int)}. The arena is zero-filled at construction.
+     * Use {@link ForeignMemoryOffHeapCache#builder()} to configure serialization or a secondary store.
+     *
+     * @param <K> the key type
+     * @param <V> the value type
+     * @param capacityInMB the number of 1 MiB segments to allocate
+     * @return a cache backed by the Java Foreign Function &amp; Memory API
+     * @throws IllegalArgumentException if {@code capacityInMB} is not positive
+     * @throws OutOfMemoryError if allocation of the arena or its metadata fails
+     * @throws RejectedExecutionException if the maintenance scheduler rejects the task
+     * @throws IllegalStateException if JVM shutdown prevents shutdown hook registration
+     */
+    public static <K, V> ForeignMemoryOffHeapCache<K, V> createForeignMemoryOffHeapCache(final int capacityInMB)
+            throws IllegalArgumentException, OutOfMemoryError, RejectedExecutionException, IllegalStateException {
+        return new ForeignMemoryOffHeapCache<>(capacityInMB);
+    }
+
+    /**
+     * Creates a foreign-memory cache with a custom maintenance interval and the same
+     * expiration defaults as {@link #createForeignMemoryOffHeapCache(int)}.
+     *
+     * @param <K> the key type
+     * @param <V> the value type
+     * @param capacityInMB the number of 1 MiB segments to allocate
+     * @param evictDelay milliseconds between maintenance passes, or a non-positive value to disable them
+     * @return a new foreign-memory cache
+     * @throws IllegalArgumentException if {@code capacityInMB} is not positive
+     * @throws OutOfMemoryError if allocation of the arena or its metadata fails
+     * @throws RejectedExecutionException if enabled maintenance cannot be scheduled
+     * @throws IllegalStateException if JVM shutdown prevents shutdown hook registration
+     */
+    public static <K, V> ForeignMemoryOffHeapCache<K, V> createForeignMemoryOffHeapCache(final int capacityInMB, final long evictDelay)
+            throws IllegalArgumentException, OutOfMemoryError, RejectedExecutionException, IllegalStateException {
+        return new ForeignMemoryOffHeapCache<>(capacityInMB, evictDelay);
+    }
+
+    /**
+     * Creates a foreign-memory cache with explicit maintenance and expiration settings.
+     * Disabling maintenance still allows expiry on access and eviction under memory pressure.
+     *
+     * @param <K> the key type
+     * @param <V> the value type
+     * @param capacityInMB the number of 1 MiB segments to allocate
+     * @param evictDelay milliseconds between maintenance passes, or a non-positive value to disable them
+     * @param defaultLiveTime default lifetime in milliseconds, or a non-positive value for no age limit
+     * @param defaultMaxIdleTime default idle timeout in milliseconds, or a non-positive value for no idle limit
+     * @return a new foreign-memory cache
+     * @throws IllegalArgumentException if {@code capacityInMB} is not positive
+     * @throws OutOfMemoryError if allocation of the arena or its metadata fails
+     * @throws RejectedExecutionException if enabled maintenance cannot be scheduled
+     * @throws IllegalStateException if JVM shutdown prevents shutdown hook registration
+     */
+    public static <K, V> ForeignMemoryOffHeapCache<K, V> createForeignMemoryOffHeapCache(final int capacityInMB, final long evictDelay,
+            final long defaultLiveTime, final long defaultMaxIdleTime)
+            throws IllegalArgumentException, OutOfMemoryError, RejectedExecutionException, IllegalStateException {
+        return new ForeignMemoryOffHeapCache<>(capacityInMB, evictDelay, defaultLiveTime, defaultMaxIdleTime);
     }
 
     /**
@@ -364,33 +314,9 @@ public final class CacheFactory {
     }
 
     /**
-     * Creates a DistributedCache wrapper for a distributed cache client.
-     * The wrapper provides a Cache interface implementation around the distributed cache client,
-     * adding Base64 key encoding (with optional verbatim key prefixing via overloaded factory methods)
-     * and a circuit breaker pattern on read operations for resilience against cascading failures.
-     *
-     * <p><b>&#9888;&#65039; Ownership transfer:</b> The returned {@link DistributedCache} takes ownership
-     * of {@code client}; calling {@link Cache#close()} disconnects it.
-     *
-     * <p>This is the simplest way to create a distributed cache, using default settings:
-     * <ul>
-     * <li>No key prefix (keys are Base64-encoded only)</li>
-     * <li>Default circuit breaker configuration (max 100 consecutive failures, 1000ms retry delay)</li>
-     * </ul>
-     *
-     * <p><b>Usage Examples:</b>
-     * <pre>{@code
-     * // Create Memcached client and wrap it
-     * SpyMemcached<User> memcachedClient = new SpyMemcached<>("localhost:11211", 5000);
-     * DistributedCache<String, User> cache = CacheFactory.createDistributedCache(memcachedClient);   // returns a non-null DistributedCache
-     *
-     * // Use the cache
-     * cache.put("user:123", user, 3600000, 0);      // returns true (sent to the wrapped client)
-     * User retrieved = cache.getOrNull("user:123"); // returns the value, or null if absent/circuit-open
-     *
-     * // Edge case: a null client is rejected
-     * CacheFactory.createDistributedCache((DistributedCacheClient<User>) null);   // throws IllegalArgumentException (client must not be null)
-     * }</pre>
+     * Wraps and takes ownership of a client with no key prefix. Keys use Base64 encoding.
+     * The read circuit opens after 100 consecutive failures with a retry delay of 1,000 ms.
+     * Closing the returned cache disconnects the client.
      *
      * @param <K> the type of keys maintained by the cache
      * @param <V> the type of cached values
@@ -406,42 +332,11 @@ public final class CacheFactory {
     }
 
     /**
-     * Creates a DistributedCache with a key prefix for namespace isolation.
-     * Each cache key is Base64-encoded, then the literal prefix is prepended.
-     * Use distinct prefixes ending in a delimiter outside the Base64 alphabet, such as {@code ':'},
-     * to separate applications or modules sharing the same cache server. Uses default circuit breaker configuration
-     * (max 100 consecutive failures, 1000ms retry delay).
+     * Wraps a client with the default read circuit breaker and a literal key prefix.
+     * Use a distinct prefix ending with a delimiter outside the Base64 alphabet, such as
+     * {@code "users:"}. A prefix does not limit the scope of {@link DistributedCache#clear()}.
      *
-     * <p><b>&#9888;&#65039; Ownership transfer:</b> The returned {@link DistributedCache} takes ownership
-     * of {@code client}; calling {@link Cache#close()} disconnects it. If this method throws (for example,
-     * for a rejected {@code keyPrefix}), {@code client} is left connected and stays owned by the caller.
-     *
-     * <p>Key prefixing is useful for:
-     * <ul>
-     * <li>Multi-tenant applications sharing a cache server</li>
-     * <li>Different environments (dev, staging, prod) using the same cache infrastructure</li>
-     * <li>Logical separation of different cache regions within an application</li>
-     * </ul>
-     *
-     * <p><b>Usage Examples:</b>
-     * <pre>{@code
-     * // Create Redis client
-     * JRedis<Session> redisClient = new JRedis<>("localhost:6379", 3000);
-     *
-     * // Create cache with namespace prefix
-     * DistributedCache<String, Session> cache =
-     *     CacheFactory.createDistributedCache(redisClient, "myapp:sessions:");   // returns a non-null DistributedCache
-     *
-     * // Keys are automatically prefixed and Base64-encoded
-     * cache.put("user123", session, 3600000, 0);    // returns true
-     * // Actual cache key: "myapp:sessions:" + Base64("user123")
-     * Session s = cache.getOrNull("user123");        // returns the value, or null if absent/circuit-open
-     *
-     * // Pass null or an empty string as the second argument when an unprefixed cache is desired.
-     *
-     * // Edge case: a null client is rejected
-     * CacheFactory.createDistributedCache((DistributedCacheClient<Session>) null, "myapp:");   // throws IllegalArgumentException (client must not be null)
-     * }</pre>
+     * <p>Only successful construction transfers ownership. Closing the cache disconnects the client.
      *
      * @param <K> the type of keys maintained by the cache
      * @param <V> the type of cached values
@@ -460,48 +355,15 @@ public final class CacheFactory {
     }
 
     /**
-     * Creates a DistributedCache with custom circuit breaker configuration.
-     * This method allows fine-tuning of the circuit breaker pattern for distributed
-     * cache read operations, which protects against cascading failures when the
-     * distributed cache becomes unavailable.
+     * Wraps a client with a configurable read circuit breaker. See {@link DistributedCache#getOrNull}
+     * for how reads count failures, recover and interact with concurrent operations. Writes always
+     * go to the client.
      *
-     * <p>The circuit breaker pattern works as follows:
-     * <ul>
-     * <li>When consecutive failures reach {@code maxFailuresBeforeCircuitOpen}, the circuit opens
-     *     ({@code 0} means the first recorded failure)
-     *     and read operations return {@code null} immediately without attempting cache access</li>
-     * <li>After {@code retryDelay} milliseconds since the last failure, ALL subsequent reads
-     *     attempt the cache again (there is no half-open single-probe gate; size the delay
-     *     accordingly if the backend is sensitive to retry bursts)</li>
-     * <li>Successful reads reset the failure counter and close the circuit; writes do not alter it</li>
-     * </ul>
+     * <p>Only successful construction transfers ownership. Closing the cache disconnects the client.
      *
-     * <p><b>&#9888;&#65039; Ownership transfer:</b> The returned {@link DistributedCache} takes ownership
-     * of {@code client}; calling {@link Cache#close()} disconnects it. If this method throws (for example,
-     * for a rejected {@code keyPrefix} or a negative circuit-breaker argument), {@code client} is left
-     * connected and stays owned by the caller.
-     *
-     * <p><b>Usage Examples:</b>
      * <pre>{@code
-     * // Create Redis client
-     * JRedis<User> redisClient = new JRedis<>("localhost:6379", 3000);
-     *
-     * // Create cache with custom circuit breaker configuration
-     * DistributedCache<String, User> cache = CacheFactory.createDistributedCache(
-     *     redisClient,
-     *     "app:",    // Key prefix for namespace isolation
-     *     50,        // Open circuit after 50 consecutive failures
-     *     2000       // Wait 2 seconds before attempting retry after circuit opens
-     * );             // returns a non-null DistributedCache
-     *
-     * // Circuit breaker protects against cascading failures on reads
-     * User user = new User();
-     * cache.put("user:123", user, 3600000, 0);         // returns true
-     * User cached = cache.getOrNull("user:123");       // returns the value, or null if absent/circuit-open
-     *
-     * // Edge cases (validated by the underlying constructor):
-     * CacheFactory.createDistributedCache(redisClient, "app:", -1, 2000);   // throws IllegalArgumentException (maxFailuresBeforeCircuitOpen must be non-negative)
-     * CacheFactory.createDistributedCache(redisClient, "app:", 50, -1);     // throws IllegalArgumentException (retryDelay must be non-negative)
+     * DistributedCache<String, User> users = CacheFactory.createDistributedCache(
+     *         new JRedis<User>("localhost:6379"), "users:", 50, 2000);
      * }</pre>
      *
      * @param <K> the type of keys maintained by the cache
@@ -510,7 +372,7 @@ public final class CacheFactory {
      * @param keyPrefix the key prefix to prepend to all keys (can be empty string or null for no prefix)
      * @param maxFailuresBeforeCircuitOpen the maximum number of consecutive failures before the circuit breaker opens
      *                             (must be non-negative); {@code 0} opens it after the first recorded backend failure
-     * @param retryDelay the delay in milliseconds before attempting a retry after the circuit breaker opens (must be non-negative)
+     * @param retryDelay milliseconds before retrying from the most recent failure, or zero to try every read
      * @return a new DistributedCache instance with custom circuit breaker configuration
      * @throws IllegalArgumentException if {@code client} is {@code null}, {@code keyPrefix} contains a
      *         non-printable-ASCII character, a space, or a control character, {@code maxFailuresBeforeCircuitOpen}
@@ -525,123 +387,54 @@ public final class CacheFactory {
     }
 
     /**
-     * Creates a cache instance from a string specification.
-     * This method supports dynamic cache creation based on configuration strings,
-     * making it ideal for configuration-driven cache setup. The method parses the
-     * provider string and instantiates the appropriate cache implementation.
+     * Creates a cache from a trusted configuration string. Built-in provider names are
+     * case-insensitive. Custom providers can run application code when instantiated.
      *
-     * <p>This method is particularly useful for:
-     * <ul>
-     * <li>Loading cache configuration from properties files or environment variables</li>
-     * <li>Runtime cache selection based on deployment environment</li>
-     * <li>Configuring cache settings without code changes</li>
-     * </ul>
+     * <p>Use {@code Memcached}, {@code Redis} (standalone shards) or {@code RedisCluster}
+     * followed by a parenthesized server list, optional key prefix and optional timeout.
+     * Put space-separated {@code host:port} addresses in the first argument. Use brackets
+     * around IPv6 literals. In Memcached and standalone Redis specifications, a comma starts
+     * the next argument, so a second address after a comma becomes the prefix.
      *
-     * <p><b>Supported formats:</b>
-     * <ul>
-     * <li>{@code Memcached(serverUrl)} - Creates SpyMemcached client with default timeout (1000ms)</li>
-     * <li>{@code Memcached(serverUrl,keyPrefix)} - With key prefix for namespace isolation and default timeout</li>
-     * <li>{@code Memcached(serverUrl,keyPrefix,timeout)} - With key prefix and custom timeout in milliseconds</li>
-     * <li>{@code Redis(serverUrl)} - Creates JRedis client (standalone, client-side sharding) with default timeout (1000ms);
-     *     like Memcached, multiple standalone servers are SPACE-separated within the DSL (a comma would make the
-     *     second address be parsed as the key-prefix parameter)</li>
-     * <li>{@code Redis(serverUrl,keyPrefix)} - With key prefix for namespace isolation and default timeout</li>
-     * <li>{@code Redis(serverUrl,keyPrefix,timeout)} - With key prefix and custom timeout in milliseconds</li>
-     * <li>{@code RedisCluster(serverUrl)} - Creates JRedisCluster client (client-side routing to Redis Cluster hash slots) with default timeout (1000ms); serverUrl is a comma- or space-separated list of cluster seed nodes</li>
-     * <li>{@code RedisCluster(serverUrl,keyPrefix)} - With key prefix for namespace isolation and default timeout</li>
-     * <li>{@code RedisCluster(serverUrl,keyPrefix,timeout)} - With key prefix and custom timeout in milliseconds</li>
-     * <li>{@code com.example.CustomCache(params...)} - Custom implementation with fully qualified class name
-     *     (a nested class may be named by its binary name, {@code com.example.Outer$CustomCache}, or its
-     *     canonical name, {@code com.example.Outer.CustomCache}). The class is instantiated through a
-     *     constructor taking one {@code String} per parameter, or else a single {@code String[]}; generic type
-     *     parameters, if given (e.g. {@code CustomCache<String,User>(host)}), are passed as additional leading
-     *     {@code String} arguments, as {@link TypeAttrParser} does</li>
-     * </ul>
-     *
-     * <p><b>Numeric second parameter (Memcached/Redis):</b> in the two-parameter forms, an all-digit
-     * second parameter (an optional sign followed by decimal digits) is interpreted as the timeout
-     * rather than the key prefix: {@code Redis(localhost:6379,5000)} configures a 5-second timeout
-     * with no prefix. An all-digit key prefix must use the explicit three-parameter layout, e.g.
-     * {@code Redis(localhost:6379,123,1000)}. Timeout tokens are strictly decimal, including tokens
-     * with leading zeros: {@code 01000} means 1000 milliseconds. Radix prefixes and a trailing
-     * {@code L} (e.g. {@code 0x1F4}, {@code 5000L}) are rejected.
-     *
-     * <p><b>RedisCluster seed-node vs. key-prefix disambiguation:</b> because the cluster seed list may itself
-     * be comma-separated (e.g. {@code RedisCluster(host1:7000,host2:7000,myPrefix:,3000)}), consecutive
-     * parameters after the first are treated as additional seed nodes while they are syntactically valid
-     * {@code host:port} endpoints. This includes ordinary alphabetic DNS names such as {@code primary:7000},
-     * IPv4/FQDN hosts, and bracketed IPv6 literals. The first non-endpoint parameter is the key prefix, and
-     * a final all-digit token following nothing but seed nodes is the timeout (so
-     * {@code RedisCluster(host1:7000 host2:7000,3000)} - seed nodes space-separated in the first
-     * parameter - configures a timeout with no prefix). A specification whose final token is all-digit
-     * while the token before it is a valid endpoint - e.g. {@code RedisCluster(host1:7000,host2:7000,3000)}
-     * or {@code RedisCluster(host:7000,tenant:1,1000)} - is rejected as ambiguous: the endpoint-shaped
-     * token could be either an additional seed node or the key prefix, and either silent reading would
-     * break the other intent. Put all seed nodes space-separated in the first parameter, or use a key
-     * prefix that is not host:port-shaped (a trailing {@code ':'} suffices, e.g. {@code tenant:1:}).
-     *
-     * <p><b>Usage Examples:</b>
      * <pre>{@code
-     * // Memcached with single server and default timeout; the result is a DistributedCache
-     * Cache<String, User> cache1 = CacheFactory.createCache("Memcached(localhost:11211)");   // returns a non-null DistributedCache
-     *
-     * // Redis with key prefix and custom 5-second timeout
-     * Cache<String, Session> cache2 = CacheFactory.createCache(
-     *     "Redis(localhost:6379,app:cache:,5000)"
-     * );                                            // returns a non-null DistributedCache
-     *
-     * // Multiple Memcached servers (space-separated in serverUrl)
-     * Cache<String, Object> cache3 = CacheFactory.createCache(
-     *     "Memcached(host1:11211 host2:11211,myprefix:,3000)"
-     * );                                            // returns a non-null DistributedCache
-     *
-     * // Provider name matching is case-insensitive
-     * Cache<String, Object> cache4 = CacheFactory.createCache("memcached(localhost:11211)");   // returns a non-null DistributedCache
-     *
-     * // Custom cache implementation (fully qualified class name implementing Cache)
-     * Cache<String, Object> cache5 = CacheFactory.createCache(
-     *     "com.mycompany.CustomCache(param1,param2)"
-     * );                                            // returns an instance of the named Cache class
-     * // Edge cases (all throw IllegalArgumentException):
-     * CacheFactory.createCache(null);                                       // "Provider specification cannot be null, empty, or blank"
-     * CacheFactory.createCache("");                                         // "Provider specification cannot be null, empty, or blank"
-     * CacheFactory.createCache("Memcached()");                              // "missing parameters" (the parser yields an empty parameter list)
-     * CacheFactory.createCache("Memcached(localhost:11211,p:,0)");          // non-positive timeout rejected
-     * CacheFactory.createCache("Memcached(localhost:11211,p:,abc)");        // "Invalid timeout parameter: abc"
-     * CacheFactory.createCache("Memcached(localhost:11211,p:,0x1F4)");      // "Invalid timeout parameter" (decimal digits only)
-     * CacheFactory.createCache("RedisCluster(h1:7000,h2:7000,3000)");       // "Ambiguous RedisCluster parameters" (endpoint-shaped token before the timeout)
-     * CacheFactory.createCache("Memcached(a:11211,b,1000,extra)");          // "Unsupported parameters" (more than 3)
-     * CacheFactory.createCache("Memcached(localhost:11211,app:");           // unbalanced parenthesis -> "Malformed type attribute: missing closing ')'"
-     * CacheFactory.createCache("com.example.NoSuchCache(host)");            // "Cannot find class: com.example.NoSuchCache"
-     * CacheFactory.createCache("java.lang.String(host)");                   // "Custom cache class must implement Cache"
+     * CacheFactory.createCache("Memcached(host1:11211 host2:11211,users:)");
+     * CacheFactory.createCache("Redis(localhost:6379,5000)");
+     * CacheFactory.createCache("Redis(localhost:6379,123,5000)");
+     * CacheFactory.createCache("RedisCluster(host1:7000 host2:7000,3000)");
+     * CacheFactory.createCache("RedisCluster(host1:7000,host2:7000,users:,3000)");
+     * CacheFactory.createCache("com.example.Caches.CustomCache(a,b)");
      * }</pre>
+     *
+     * <p>A lone option containing decimal digits and an optional sign is a timeout in milliseconds.
+     * To use a numeric prefix, supply the timeout explicitly. The default is {@value DistributedCacheClient#DEFAULT_TIMEOUT} ms.
+     * Timeouts must be positive, with a maximum of {@link Integer#MAX_VALUE} for Redis clients.
+     * Redis applies the timeout separately to waiting for a connection, connecting and socket reads.
+     *
+     * <p>Redis Cluster also accepts consecutive comma-separated seed endpoints. The first
+     * non-endpoint ends the seed list. Additional seeds must have a valid port and a hostname,
+     * a dotted-quad IPv4 address without zero padding, or a bracketed IPv6 literal. An additional
+     * host consisting only of digits and dots must be a full IPv4 address without a trailing dot.
+     * Other numeric forms, such as {@code 127.1:7000} or {@code 10.1.2.3.:7000}, are
+     * interpreted as prefixes. Group servers in the first
+     * argument to pass their addresses directly to the client. A final
+     * numeric option immediately after an additional seed is ambiguous. For example, in
+     * {@code RedisCluster(host:7000,tenant:1,1000)} the middle argument could be a seed or a
+     * prefix. Group all seeds in the first argument, or use a prefix such as {@code tenant:1:}.
+     *
+     * <p>For a custom implementation supply its full binary or canonical class name. The class
+     * is loaded without initialization, first by the library loader and then, if necessary, by
+     * the thread context loader. It must be a concrete top-level or static nested {@link Cache}.
+     * {@link TypeAttrParser} passes generic type arguments as leading strings, followed by a
+     * string per constructor argument or one array of argument strings. Use empty parentheses
+     * or a bare class name to invoke a no-argument constructor.
      *
      * @param <K> the type of keys maintained by the cache
      * @param <V> the type of cached values
      * @param provider the cache provider specification string in format "ClassName(param1,param2,...)" (must not be null, empty, or blank)
      * @return a new Cache instance configured according to the specification
-     * @throws IllegalArgumentException if the provider string is null, empty, or blank, cannot be parsed, or has an
-     *         empty class name; for the built-in providers (Memcached/Redis/RedisCluster), also if generic type
-     *         parameters are specified, if it has no
-     *         parameters, has an empty or blank server URL, specifies an unsupported or (for RedisCluster) ambiguous
-     *         parameter layout or an additional RedisCluster seed node that is not a {@code host:port} endpoint,
-     *         specifies a timeout that is not an optional sign followed by decimal digits, does not fit in a
-     *         {@code long}, or is not positive, if the client constructor rejects the server URL (no valid
-     *         server address or, for Memcached, a hostname that cannot be resolved) or the timeout (a Redis/RedisCluster
-     *         timeout above {@link Integer#MAX_VALUE}), or if the key prefix contains a non-printable-ASCII character, a space, or a control character (checked
-     *         before any client is built, so no connection is opened); for custom classes, also if the class cannot
-     *         be found under the given name (checked against this library's classloader, then the thread
-     *         context classloader; this includes a {@link NoClassDefFoundError} raised while loading it,
-     *         e.g. for a name differing only in letter case on a case-insensitive file system, which is kept
-     *         as the cause or as a suppressed exception; any other {@link LinkageError} while loading, such as
-     *         {@link UnsupportedClassVersionError} or {@link ClassFormatError}, means the class exists but
-     *         cannot be used and propagates unchanged), does
-     *         not implement {@link Cache}, is an interface, abstract class, enum, or non-static inner/local/anonymous
-     *         class, or declares no constructor matching
-     *         the specified parameters. A
-     *         candidate class is loaded without running its static initializer until after this type check. A
-     *         custom cache class with a no-arg constructor may be specified without parameters, e.g.
-     *         {@code "com.example.MyCache()"}
+     * @throws IllegalArgumentException if a required argument is missing, malformed, ambiguous
+     *         or out of range, or the custom provider is unavailable, has an unsupported type
+     *         or lacks a matching constructor
      * @throws IllegalStateException for the Redis and RedisCluster providers, if the optional Kryo dependency
      *         (required by the Jedis cache clients) is not on the classpath or cannot be initialized
      * @throws UncheckedIOException if creating the Memcached client's selector or sockets fails
@@ -686,41 +479,27 @@ public final class CacheFactory {
             throw new IllegalArgumentException("Invalid provider specification: class name cannot be empty");
         }
 
-        final String[] parameters = attrResult.getParameters();
+        final boolean memcached = DistributedCacheClient.MEMCACHED.equalsIgnoreCase(className);
+        final boolean redis = DistributedCacheClient.REDIS.equalsIgnoreCase(className);
+        final boolean cluster = DistributedCacheClient.REDIS_CLUSTER.equalsIgnoreCase(className);
 
-        final boolean isBuiltInProvider = DistributedCacheClient.MEMCACHED.equalsIgnoreCase(className)
-                || DistributedCacheClient.REDIS.equalsIgnoreCase(className) || DistributedCacheClient.REDIS_CLUSTER.equalsIgnoreCase(className);
-
-        if (isBuiltInProvider) {
+        if (memcached || redis || cluster) {
             if (N.notEmpty(attrResult.getTypeParameters())) {
                 throw new IllegalArgumentException("Built-in provider does not accept type parameters: " + provider);
             }
 
-            // These validations apply only to the built-in providers; a custom Cache class may
-            // legitimately take no parameters at all (or a first parameter that is not a URL).
-            if (N.isEmpty(parameters)) {
-                throw new IllegalArgumentException("Invalid provider specification: missing parameters");
-            }
+            // Validate all options before a client can start a thread or discover cluster topology.
+            final ProviderParameters options = parseProviderParameters(className, attrResult.getParameters(), cluster);
+            final DistributedCacheClient<V> client;
 
-            final String url = parameters[0];
-
-            if (Strings.isBlank(url)) {
-                throw new IllegalArgumentException("Invalid provider specification: server URL cannot be empty or blank");
-            }
-
-            if (DistributedCacheClient.MEMCACHED.equalsIgnoreCase(className)) {
-                return createMemcachedOrRedisCache("Memcached", parameters, timeout -> new SpyMemcached<>(url, timeout));
-            } else if (DistributedCacheClient.REDIS.equalsIgnoreCase(className)) {
-                return createMemcachedOrRedisCache("Redis", parameters, timeout -> new JRedis<>(url, timeout));
+            if (memcached) {
+                client = new SpyMemcached<>(options.serverUrl(), options.timeout());
             } else {
-                final RedisClusterParameters redisClusterParameters = parseRedisClusterParameters(parameters);
-
-                // A null keyPrefix means "no prefix", so the no-prefix case needs no separate branch.
-                // The prefix is checked before cluster topology discovery starts.
-                final String keyPrefix = DistributedCache.checkKeyPrefix(redisClusterParameters.keyPrefix());
-
-                return newDistributedCacheOrDisconnect(new JRedisCluster<>(redisClusterParameters.serverUrl(), redisClusterParameters.timeout()), keyPrefix);
+                final int timeout = checkRedisTimeout(options.timeout());
+                client = redis ? new JRedis<>(options.serverUrl(), timeout) : new JRedisCluster<>(options.serverUrl(), timeout);
             }
+
+            return newDistributedCacheOrDisconnect(client, options.keyPrefix());
         } else {
             final Class<?> cls = loadCustomCacheClass(className);
 
@@ -899,136 +678,46 @@ public final class CacheFactory {
     }
 
     /**
-     * Shared implementation of the Memcached and Redis provider branches of
-     * {@code createCache(String)}, which differ only in the client they construct and the provider
-     * name in their error messages. The layout is {@code provider(serverUrl[,keyPrefix[,timeout]])}.
-     *
-     * @param provider the provider name used in error messages
-     * @param parameters the parsed provider parameters; {@code parameters[0]} is the server URL
-     * @param clientFactory creates the client for a given timeout in milliseconds
-     * @return the wrapping {@link DistributedCache}
-     * @throws IllegalArgumentException if more than three parameters are given, if the timeout token is
-     *         invalid (see {@link #parseTimeoutParameter(String)}), if {@code clientFactory} rejects the server
-     *         URL or timeout, or if the key prefix is rejected by {@link DistributedCache#checkKeyPrefix(String)}
-     *         (checked, like the timeout token, before {@code clientFactory} runs)
-     * @throws UncheckedIOException if the Memcached client factory cannot create its selector or sockets
-     * @throws RuntimeException if {@code clientFactory} fails to construct the client for any other reason
+     * All built-in providers take a server list followed by an optional prefix and timeout.
+     * Only Redis Cluster accepts additional comma-separated endpoints outside the first argument.
+     * Once a token is classified as a prefix, only a timeout may follow it.
      */
-    private static <K, V> DistributedCache<K, V> createMemcachedOrRedisCache(final String provider, final String[] parameters,
-            final LongFunction<? extends DistributedCacheClient<V>> clientFactory) throws IllegalArgumentException, UncheckedIOException, RuntimeException {
-        if (parameters.length == 1) {
-            return newDistributedCacheOrDisconnect(clientFactory.apply(DEFAULT_TIMEOUT), null);
-        } else if (parameters.length == 2) {
-            // An all-digit second parameter is a timeout, not a key prefix: "(url,5000)"
-            // virtually always means a custom timeout, and silently binding "5000" as the
-            // key namespace would corrupt every generated key. An all-digit key prefix
-            // must use the explicit three-parameter layout, e.g. "(url,123,1000)".
-            if (looksLikeTimeoutParameter(parameters[1])) {
-                return newDistributedCacheOrDisconnect(clientFactory.apply(parseTimeoutParameter(parameters[1])), null);
-            }
-
-            final String keyPrefix = DistributedCache.checkKeyPrefix(parameters[1]);
-
-            return newDistributedCacheOrDisconnect(clientFactory.apply(DEFAULT_TIMEOUT), keyPrefix);
-        } else if (parameters.length == 3) {
-            // Both the prefix and the timeout are checked before the client opens connections.
-            final String keyPrefix = DistributedCache.checkKeyPrefix(parameters[1]);
-            final long timeout = parseTimeoutParameter(parameters[2]);
-
-            return newDistributedCacheOrDisconnect(clientFactory.apply(timeout), keyPrefix);
-        } else {
-            throw new IllegalArgumentException("Unsupported parameters for " + provider + ": " + Strings.join(parameters) + ". Expected " + provider
-                    + "(serverUrl[,keyPrefix[,timeout]])");
+    private static ProviderParameters parseProviderParameters(final String provider, final String[] parameters, final boolean cluster) {
+        if (N.isEmpty(parameters)) {
+            throw new IllegalArgumentException("Invalid provider specification: missing parameters");
         }
-    }
+        if (Strings.isBlank(parameters[0])) {
+            throw new IllegalArgumentException("Invalid provider specification: server URL cannot be empty or blank");
+        }
 
-    /**
-     * RedisCluster serverUrl itself is a comma-separated host:port seed list, so split provider
-     * parameters that still look like Redis cluster nodes are treated as part of serverUrl rather
-     * than as the keyPrefix. A final all-digit token is the timeout; when the token before such a
-     * timeout is itself endpoint-shaped, the specification is rejected as ambiguous (extra seed
-     * node vs. endpoint-shaped prefix) rather than silently resolved either way.
-     *
-     * @param parameters the parsed provider parameters; {@code parameters[0]} is the first seed-node parameter
-     * @return the seed-node server URL, key prefix ({@code null} for none), and timeout
-     * @throws IllegalArgumentException if an all-digit final token follows an endpoint-shaped token (ambiguous),
-     *         if the timeout token is invalid (see {@link #parseTimeoutParameter(String)}), if the key prefix is
-     *         not in the expected position, or if an additional seed-node parameter is not a {@code host:port} endpoint
-     */
-    private static RedisClusterParameters parseRedisClusterParameters(final String[] parameters) throws IllegalArgumentException {
-        final int parameterCount = parameters.length;
-        int keyPrefixIndex = -1;
-        int seedParameterCount = parameterCount;
-        long timeout = DEFAULT_TIMEOUT;
-        boolean hasExplicitTimeout = false;
+        int seeds = 1;
+        while (cluster && seeds < parameters.length && isRedisClusterSeedNodeParameter(parameters[seeds])) {
+            seeds++;
+        }
 
-        if (parameterCount >= 3) {
-            final boolean penultimateIsSeedNode = isRedisClusterSeedNodeParameter(parameters[parameterCount - 2]);
+        final String url = seeds == 1 ? parameters[0] : Strings.join(parameters, 0, seeds, ",");
+        return switch (parameters.length - seeds) {
+            case 0 -> new ProviderParameters(url, null, DEFAULT_TIMEOUT);
+            case 1 -> {
+                final String option = parameters[seeds];
+                if (!looksLikeTimeoutParameter(option)) {
+                    yield new ProviderParameters(url, DistributedCache.checkKeyPrefix(option), DEFAULT_TIMEOUT);
+                }
 
-            // An all-digit final token following an endpoint-shaped token is irreducibly ambiguous:
-            // "(seed, seed, timeout)" and "(seed, endpoint-shaped-prefix, timeout)" are the same
-            // shape with opposite intents, and either silent reading breaks the other silently (a
-            // demoted seed changes the key namespace of every entry; a promoted prefix is quietly
-            // tolerated as one unreachable seed once topology discovery succeeds through the real
-            // ones). Reject it with instructions for expressing both intents unambiguously.
-            if (penultimateIsSeedNode) {
-                if (looksLikeTimeoutParameter(parameters[parameterCount - 1])) {
+                // An endpoint-shaped prefix followed by a timeout looks just like another seed.
+                // Silently choosing either interpretation can change the namespace of every key.
+                if (seeds > 1) {
                     throw new IllegalArgumentException("Ambiguous RedisCluster parameters: " + Strings.join(parameters) + ". The token '"
-                            + parameters[parameterCount - 2] + "' before the numeric timeout is a valid host:port endpoint, so it could be either an additional"
-                            + " seed node or the key prefix. If it is a seed node, put all seed nodes space-separated in the first parameter, e.g."
-                            + " RedisCluster(host1:7000 host2:7000,3000). If it is the key prefix, use a prefix that is not host:port-shaped (a trailing ':'"
-                            + " suffices, e.g. tenant:1:), or build the client programmatically via new JRedisCluster(...) and CacheFactory.createDistributedCache(...)");
+                            + parameters[seeds - 1] + "' before the numeric timeout could be a seed node or a key prefix."
+                            + " Group seeds as RedisCluster(host1:7000 host2:7000,3000) or use a distinct prefix such as tenant:1:.");
                 }
-            } else {
-                // The penultimate token is not an endpoint, so the final token can only be its timeout.
-                keyPrefixIndex = parameterCount - 2;
-                seedParameterCount = keyPrefixIndex;
-                timeout = parseTimeoutParameter(parameters[parameterCount - 1]);
-                hasExplicitTimeout = true;
+                yield new ProviderParameters(url, null, parseTimeoutParameter(option));
             }
-        }
-
-        if (keyPrefixIndex < 0) {
-            for (int i = 1; i < parameterCount; i++) {
-                if (!isRedisClusterSeedNodeParameter(parameters[i])) {
-                    keyPrefixIndex = i;
-                    seedParameterCount = i;
-                    break;
-                }
-            }
-        }
-
-        if (keyPrefixIndex < 0) {
-            return new RedisClusterParameters(joinRedisClusterServerUrl(parameters, parameterCount), null, DEFAULT_TIMEOUT);
-        }
-
-        // A final all-digit token that follows nothing but seed nodes is a timeout, not a key
-        // prefix: "(seeds..., 3000)" configures a custom timeout with no prefix, consistent with
-        // the Memcached/Redis two-parameter forms. An all-digit key prefix must use the explicit
-        // three-parameter layout, e.g. "(seeds,123,3000)".
-        if (keyPrefixIndex == parameterCount - 1 && looksLikeTimeoutParameter(parameters[keyPrefixIndex])) {
-            return new RedisClusterParameters(joinRedisClusterServerUrl(parameters, keyPrefixIndex), null, parseTimeoutParameter(parameters[keyPrefixIndex]));
-        }
-
-        final int expectedLastIndex = hasExplicitTimeout ? parameterCount - 2 : parameterCount - 1;
-
-        if (keyPrefixIndex != expectedLastIndex) {
-            throw new IllegalArgumentException("Unsupported parameters for RedisCluster: " + Strings.join(parameters)
-                    + ". For RedisCluster the layout is (seedNodes...,keyPrefix,timeout): the first parameter that does not look like a host:port endpoint"
-                    + " ends the seed list and is taken as the key prefix. To avoid ambiguity, put all seed nodes space-separated in the first parameter,"
-                    + " e.g. RedisCluster(host1:7000 host2:7000,myPrefix:,3000)");
-        }
-
-        if (hasExplicitTimeout) {
-            for (int i = 1; i < seedParameterCount; i++) {
-                if (!isRedisClusterSeedNodeParameter(parameters[i])) {
-                    throw new IllegalArgumentException(
-                            "Invalid RedisCluster seed node: " + parameters[i] + ". Additional comma-separated seed nodes must use host:port syntax");
-                }
-            }
-        }
-
-        return new RedisClusterParameters(joinRedisClusterServerUrl(parameters, seedParameterCount), parameters[keyPrefixIndex], timeout);
+            case 2 -> new ProviderParameters(url, DistributedCache.checkKeyPrefix(parameters[seeds]), parseTimeoutParameter(parameters[seeds + 1]));
+            default -> throw new IllegalArgumentException("Unsupported parameters for " + provider + ": " + Strings.join(parameters)
+                    + (cluster ? ". Expected (seedNodes...,keyPrefix,timeout). The first non-endpoint ends the seed list."
+                            : ". Expected " + provider + "(serverUrl[,keyPrefix[,timeout]])"));
+        };
     }
 
     /**
@@ -1061,7 +750,7 @@ public final class CacheFactory {
         while (i < len) {
             final int groupStart = i;
 
-            while (i < len && Character.digit(address.charAt(i), 16) >= 0 && address.charAt(i) < 128) {
+            while (i < len && HexFormat.isHexDigit(address.charAt(i))) {
                 i++;
             }
 
@@ -1160,7 +849,7 @@ public final class CacheFactory {
             return false;
         }
 
-        long port = 0;
+        int port = 0;
 
         for (int i = portSeparatorIndex + 1; i < endpoint.length(); i++) {
             final char ch = endpoint.charAt(i);
@@ -1171,8 +860,7 @@ public final class CacheFactory {
 
             port = (port * 10) + ch - '0';
 
-            // Early exit also prevents a pathological digit run from overflowing past 2^64 and
-            // wrapping back into the valid range (e.g. "p:18446744073709551617" wraps to exactly 1).
+            // Check each digit so even an arbitrarily long port cannot overflow.
             if (port > 65535) {
                 return false;
             }
@@ -1195,7 +883,8 @@ public final class CacheFactory {
             final int zoneIndex = literal.indexOf('%');
 
             if (zoneIndex >= 0) {
-                // RFC 6874 zone ID: non-empty, printable ASCII without whitespace, delimiters, or brackets.
+                // Match AddrUtil's IPv6 scope delimiters. A slash in a prefix would otherwise
+                // make the factory pass an unusable extra seed to the client.
                 if (zoneIndex == literal.length() - 1) {
                     return false;
                 }
@@ -1203,7 +892,7 @@ public final class CacheFactory {
                 for (int i = zoneIndex + 1; i < literal.length(); i++) {
                     final char ch = literal.charAt(i);
 
-                    if (ch <= ' ' || ch >= 127 || ch == ',' || ch == '[' || ch == ']' || ch == ':' || ch == '%') {
+                    if (ch <= ' ' || ch >= 127 || ch == ',' || ch == '[' || ch == ']' || ch == ':' || ch == '%' || ch == '/') {
                         return false;
                     }
                 }
@@ -1212,42 +901,43 @@ public final class CacheFactory {
             return isIpv6Address(zoneIndex >= 0 ? literal.substring(0, zoneIndex) : literal);
         }
 
-        // Unbracketed IPv6 is deliberately rejected because its final colon cannot be
-        // distinguished reliably from the host/port separator.
-        if (host.indexOf(':') >= 0) {
+        return isSeedHost(host);
+    }
+
+    private static boolean isSeedHost(final String host) {
+        // An unusable additional seed silently discards a possible key prefix when discovery
+        // succeeds via another server. Only DNS names may have a final root dot.
+        final int end = host.endsWith(".") ? host.length() - 1 : host.length();
+        if (end <= 0 || end > 253) {
             return false;
         }
 
-        // Reject punctuation-only or malformed host tokens (e.g. "---", "___", ".host", "a..b", and,
-        // per DNS label, "a.-bad" or "bad-.a") so key prefixes like "---:1" are not misclassified as
-        // cluster seed nodes. Each dot-separated label must be non-empty and must not start or end
-        // with '-'; a single trailing dot (a fully qualified name) is accepted.
-        boolean hasAlphaNumeric = false;
+        boolean numeric = true;
+        boolean hasLetterOrDigit = false;
         int labelStart = 0;
-
-        for (int i = 0; i <= host.length(); i++) {
-            final char ch = i < host.length() ? host.charAt(i) : '.';
-
+        for (int i = 0; i <= end; i++) {
+            final char ch = i == end ? '.' : host.charAt(i);
             if (ch == '.') {
-                if (i == labelStart) {
-                    // An empty label: leading dot or "..". Only the end-of-host sentinel after a
-                    // trailing dot may close an empty label.
-                    if (i < host.length() || i == 0) {
-                        return false;
-                    }
-                } else if (host.charAt(labelStart) == '-' || host.charAt(i - 1) == '-') {
+                if (!hasLetterOrDigit || i - labelStart > 63 || host.charAt(labelStart) == '-' || host.charAt(i - 1) == '-') {
                     return false;
                 }
-
                 labelStart = i + 1;
-            } else if ((ch >= 'a' && ch <= 'z') || (ch >= 'A' && ch <= 'Z') || (ch >= '0' && ch <= '9')) {
-                hasAlphaNumeric = true;
-            } else if (ch != '-' && ch != '_') {
-                return false;
+                hasLetterOrDigit = false;
+            } else if (ch >= '0' && ch <= '9') {
+                hasLetterOrDigit = true;
+            } else if ((ch >= 'a' && ch <= 'z') || (ch >= 'A' && ch <= 'Z')) {
+                hasLetterOrDigit = true;
+                numeric = false;
+            } else if (ch == '-' || ch == '_') {
+                numeric = false;
+            } else {
+                return false; // Includes unbracketed IPv6.
             }
         }
 
-        return hasAlphaNumeric;
+        // The JDK also accepts abbreviated IPv4 forms such as 127.1. Treating arbitrary
+        // numeric labels as hostnames would consume a prefix and silently switch namespaces.
+        return !numeric || isIpv4Address(host);
     }
 
     private static boolean looksLikeTimeoutParameter(final String parameter) {
@@ -1281,12 +971,18 @@ public final class CacheFactory {
         return true;
     }
 
-    private static String joinRedisClusterServerUrl(final String[] parameters, final int length) {
-        return Strings.join(parameters, 0, length, ",");
+    /** Validated options for a built-in provider, before opening the client. */
+    private record ProviderParameters(String serverUrl, String keyPrefix, long timeout) {
     }
 
-    /** The parsed components of a {@code RedisCluster(...)} provider specification. */
-    private record RedisClusterParameters(String serverUrl, String keyPrefix, long timeout) {
+    // Keep the range check independent of optional Jedis and Kryo classes. A malformed
+    // provider should report its configuration error even when those libraries are absent.
+    static int checkRedisTimeout(final long timeout) {
+        N.checkArgPositive(timeout, cs.timeout);
+        if (timeout > Integer.MAX_VALUE) {
+            throw new IllegalArgumentException("timeout exceeds maximum value: " + timeout + " (max: " + Integer.MAX_VALUE + ")");
+        }
+        return (int) timeout;
     }
 
     /**

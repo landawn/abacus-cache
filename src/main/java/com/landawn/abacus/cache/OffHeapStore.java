@@ -19,11 +19,8 @@ package com.landawn.abacus.cache;
 import com.landawn.abacus.annotation.MayReturnNull;
 
 /**
- * Interface for persistent storage backing an off-heap cache.
- * Defines the contract for disk-based storage that can be used as a spillover
- * mechanism when off-heap memory is full. Implementations may use various
- * storage technologies such as memory-mapped files, embedded databases, or
- * custom file formats.
+ * Stores serialized values that an off-heap cache spills or explicitly routes to disk.
+ * Implementations may use memory-mapped files, embedded databases, or custom file formats.
  *
  * <p>The owning cache keeps its key index, value types, and expiration metadata in JVM memory.
  * Persistent store bytes alone do not restore cache entries after a restart, and normal cache
@@ -31,14 +28,10 @@ import com.landawn.abacus.annotation.MayReturnNull;
  * store or a separate key namespace; another cache or a direct store write under the same key
  * can invalidate the owning cache's metadata.
  *
- * <p>
- * Key characteristics:
- * <ul>
- * <li>Stores raw byte arrays associated with keys.</li>
- * <li>Should handle concurrent access safely.</li>
- * <li>Performance should be optimized for cache spillover scenarios.</li>
- * <li>May implement compression or other optimizations.</li>
- * </ul>
+ * <p>The cache may pass different but equal key instances to {@code put}, {@code get},
+ * and {@code remove}. A store must address the same record for equal keys and distinguish
+ * unequal keys even when their hash codes collide. If keys are encoded as strings or bytes,
+ * their encoding must preserve this equality relation.
  *
  * <p>
  * Implementation considerations:
@@ -58,10 +51,10 @@ import com.landawn.abacus.annotation.MayReturnNull;
  *     implementations need not null-check arguments; behavior on a {@code null} key or value is left
  *     to the implementation.</li>
  * <li>No callbacks into the cache - the owning cache calls these methods while holding its own
- *     internal locks (the cache's lifecycle read lock around {@code get}, {@code put}, and
- *     {@code remove}, the key's map-bin lock and affected entry's monitor around {@code put} and
- *     {@code remove}, the entry's monitor around {@code get}, and the exclusive lifecycle write
- *     lock while the cache closes), so an implementation must not call back into that cache (in
+ *     internal locks. While open it holds a lifecycle read lock around all store calls, the key's
+ *     map-bin lock around writes and removals, and the entry monitor while reading, replacing or
+ *     removing a live disk entry's bytes. It holds the exclusive lifecycle write lock during
+ *     shutdown. An implementation must not call back into that cache (in
  *     particular, calling {@code cache.close()} synchronously fails with
  *     {@link IllegalStateException}, except from the calls the cache's own {@code close()} makes,
  *     where it returns at once). A slow {@code put} or {@code remove} also delays concurrent
@@ -73,7 +66,9 @@ import com.landawn.abacus.annotation.MayReturnNull;
  *     wait, other keys sharing their map bin), and every store call delays {@code close()}.</li>
  * </ul>
  *
- * <p><b>Usage Examples:</b>
+ * <p>The example keeps its file index in memory. Reuse the same instance for writes, reads
+ * and removals. Opening the directory again creates an empty index. A production file store
+ * should also arrange cleanup of files left by crashes or failed deletions.
  * <pre>{@code
  * public class FileBasedOffHeapStore<K> implements OffHeapStore<K> {
  *     private final Path storageDir;
@@ -104,8 +99,7 @@ import com.landawn.abacus.annotation.MayReturnNull;
  *                 keyToFile.remove(key);
  *                 return null;
  *             } catch (IOException e) {
- *                 // Do not turn a transient I/O failure into a miss: the cache would discard its
- *                 // metadata and could then remove otherwise valid backing bytes.
+ *                 // Reporting a miss would drop the cache's metadata and strand valid bytes.
  *                 throw new UncheckedIOException(file.toString(), e);
  *             }
  *         }
@@ -177,10 +171,14 @@ public interface OffHeapStore<K> extends AutoCloseable {
      * Retrieves the byte array associated with the specified key.
      * Returns {@code null} only if the key is confirmed not to exist. An operational retrieval
      * failure must be reported with an unchecked exception; the owning cache interprets
-     * {@code null} as a definitive miss and retires its stale entry metadata.
+     * {@code null} as a definitive miss and retires its stale entry metadata without issuing
+     * a redundant {@link #remove(Object)}. A store with its own index must drop any stale
+     * index entry before reporting a miss.
      * Implementations may return either a defensive copy or an internally retained array. The
      * owning cache treats the returned array as store-owned and makes its own copy before exposing
-     * bytes to a caller or custom deserializer.
+     * bytes to a caller or custom deserializer. A retained array must remain stable until the
+     * same key is overwritten or removed. A shared scratch buffer that another lookup can
+     * overwrite is unsuitable even if the store synchronizes its own methods.
      *
      * <p><b>Thread Safety:</b>
      * Implementations of this method must be thread-safe and support concurrent
@@ -188,19 +186,15 @@ public interface OffHeapStore<K> extends AutoCloseable {
      *
      * <p><b>Usage Examples:</b>
      * <pre>{@code
-     * try (OffHeapStore<String> store = new FileBasedOffHeapStore<>(Paths.get("/tmp/cache"))) {
-     *     byte[] data = store.get("user:123");
-     *     if (data != null) {
-     *         User user = deserialize(data);
-     *         System.out.println("User loaded from disk");
-     *     } else {
-     *         System.out.println("User not found");
-     *     }
+     * // Use the same standalone store that accepted the write.
+     * byte[] data = store.get("user:123");
+     * if (data != null) {
+     *     User user = deserialize(data);
      * }
      * }</pre>
      *
      * <p><b>Round-trip contract:</b> the returned array must contain exactly the bytes passed to
-     * {@code put(key, value)} — same content and same length. Any compression or encoding applied by
+     * {@code put(key, value)}, including the original content and length. Any compression or encoding applied by
      * the implementation must be fully transparent (decoded before returning). The cache treats a
      * length mismatch between the returned array and the size it recorded at put time as data
      * corruption and fails the read with an {@link IllegalStateException} rather than a cache miss
@@ -238,11 +232,12 @@ public interface OffHeapStore<K> extends AutoCloseable {
      * try (OffHeapStore<String> store = new FileBasedOffHeapStore<>(Paths.get("/tmp/cache"))) {
      *     User user = new User("John", 30);
      *     byte[] serializedData = serialize(user);
-     *     boolean success = store.put("user:123", serializedData);
-     *     if (success) {
-     *         System.out.println("Data stored to disk successfully");
-     *     } else {
-     *         System.out.println("Failed to store data");
+     *     if (store.put("user:123", serializedData)) {
+     *         try {
+     *             User restored = deserialize(store.get("user:123"));
+     *         } finally {
+     *             store.remove("user:123");
+     *         }
      *     }
      * }
      * }</pre>
@@ -261,6 +256,11 @@ public interface OffHeapStore<K> extends AutoCloseable {
      * Returns {@code true} if a value was removed or {@code false} if the key is confirmed not to
      * exist. An operational removal failure must be reported with an unchecked exception; it must
      * not be collapsed into {@code false}. It is safe to call this method for a non-existent key.
+     * When retiring an entry, the owning cache logs a removal exception and drops the mapping.
+     * While open, it retains the key for a retry on {@code clear()} or {@code close()}. A
+     * {@code clear()} retry skips any key still owned by a newer disk mapping. On close the
+     * cache detaches its index first, so even a previously removed key can be retried.
+     * Keys must keep their equality, hash code and store representation throughout that period.
      *
      * <p><b>Thread Safety:</b>
      * Implementations of this method must be thread-safe and support concurrent
@@ -268,12 +268,10 @@ public interface OffHeapStore<K> extends AutoCloseable {
      *
      * <p><b>Usage Examples:</b>
      * <pre>{@code
-     * try (OffHeapStore<String> store = new FileBasedOffHeapStore<>(Paths.get("/tmp/cache"))) {
-     *     if (store.remove("user:123")) {
-     *         System.out.println("User data removed from disk");
-     *     } else {
-     *         System.out.println("User data not found");
-     *     }
+     * if (store.remove("user:123")) {
+     *     System.out.println("User data removed from disk");
+     * } else {
+     *     System.out.println("User data not found");
      * }
      * }</pre>
      *

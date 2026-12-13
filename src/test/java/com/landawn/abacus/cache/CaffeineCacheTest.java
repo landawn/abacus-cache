@@ -8,6 +8,7 @@ import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertInstanceOf;
 import static org.junit.jupiter.api.Assertions.assertNull;
+import static org.junit.jupiter.api.Assertions.assertSame;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 import static org.mockito.Mockito.doAnswer;
@@ -17,6 +18,7 @@ import static org.mockito.Mockito.verify;
 
 import java.util.Map;
 import java.util.Set;
+import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.ConcurrentMap;
 import java.util.concurrent.CountDownLatch;
@@ -30,6 +32,8 @@ import java.util.concurrent.atomic.AtomicReference;
 import java.util.function.Supplier;
 
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.ValueSource;
 import org.mockito.Mockito;
 
 import com.github.benmanes.caffeine.cache.Caffeine;
@@ -134,6 +138,28 @@ class CaffeineCacheTest {
             assertEquals("loaded-direct", cache.getOrNull("direct"));
             assertEquals(1, loads.get());
         } finally {
+            cache.close();
+        }
+    }
+
+    @Test
+    void pendingAsyncValueCountsTowardsSizeButIsUnavailableToSynchronousReads() {
+        final var delegate = Caffeine.newBuilder().recordStats().<String, String> buildAsync();
+        final CaffeineCache<String, String> cache = new CaffeineCache<>(delegate.synchronous());
+        final CompletableFuture<String> pending = new CompletableFuture<>();
+        try {
+            delegate.put("k", pending);
+            assertEquals(1, cache.size());
+            assertFalse(cache.containsKey("k"));
+            assertNull(cache.getOrNull("k"));
+            assertEquals(1, cache.stats().missCount());
+
+            pending.complete("value");
+            assertTrue(cache.containsKey("k"));
+            assertEquals("value", cache.getOrNull("k"));
+            assertEquals(1, cache.stats().hitCount());
+        } finally {
+            pending.complete("value");
             cache.close();
         }
     }
@@ -302,6 +328,22 @@ class CaffeineCacheTest {
         }
     }
 
+    @Test
+    void weightedCapacityAndWrapperPutsRemainAvailableWithoutRecordingDelegateStats() {
+        // Weight and entry count use different units. A zero-weight entry consumes no capacity.
+        final CaffeineCache<String, String> cache = new CaffeineCache<>(
+                Caffeine.newBuilder().maximumWeight(1).weigher((String key, String value) -> value.length()).executor(Runnable::run).build());
+        try {
+            assertTrue(cache.put("empty", ""));
+            assertTrue(cache.put("one", "a"));
+            assertEquals("a", cache.getOrNull("one"));
+            assertNull(cache.getOrNull("missing"));
+            assertEquals(new CacheStats(1, 2, 2L, 0L, 0L, 0L, 0L, -1L, -1L), cache.stats());
+        } finally {
+            cache.close();
+        }
+    }
+
     /**
      * Content-level stats mapping (previously only non-nullness was asserted): capacity from the
      * eviction policy's maximum, wrapper-tracked putCount, Caffeine-tracked hit/miss/request
@@ -382,7 +424,13 @@ class CaffeineCacheTest {
         assertEquals(1L, cache.caffeineStats().hitCount());
 
         delegate.put("direct", "d"); // the delegate itself is not retired
-        assertEquals("d", delegate.asMap().get("direct"));
+        assertEquals("d", delegate.getIfPresent("direct"));
+        // The closed wrapper samples the live delegate, while its original snapshot stays fixed.
+        assertEquals(0, stats.size());
+        assertEquals(1L, stats.hitCount());
+        assertEquals(1, cache.stats().size());
+        assertEquals(2L, cache.stats().hitCount());
+        assertEquals(1L, cache.stats().putCount());
         assertThrows(IllegalStateException.class, () -> cache.getOrNull("direct"));
     }
 
@@ -678,6 +726,71 @@ class CaffeineCacheTest {
         } finally {
             allowPutToFinish.countDown();
             putThread.join(5_000L);
+            cache.close();
+        }
+    }
+
+    @ParameterizedTest
+    @ValueSource(booleans = { false, true })
+    void failedPutRacingCloseCleansUpOnlyItsOwnPublishedWrite(final boolean replaced) {
+        final com.github.benmanes.caffeine.cache.Cache<String, String> real = Caffeine.newBuilder().recordStats().build();
+        final AtomicReference<CaffeineCache<String, String>> wrapper = new AtomicReference<>();
+        final RuntimeException failure = new RuntimeException("post-write failure");
+        final String replacement = new StringBuilder("late").toString(); // Equal content, distinct mapping.
+        final CaffeineCache<String, String> cache = new CaffeineCache<>(new ForwardingCaffeineCache(real) {
+            @Override
+            public void put(final String key, final String value) {
+                wrapper.get().close();
+                super.put(key, value);
+                if (replaced) {
+                    super.put(key, replacement);
+                }
+                throw failure;
+            }
+        });
+        wrapper.set(cache);
+
+        assertSame(failure, assertThrows(RuntimeException.class, () -> cache.put("key", "late")));
+        assertTrue(cache.isClosed());
+        assertSame(replaced ? replacement : null, real.policy().getIfPresentQuietly("key"));
+        assertEquals(0L, cache.stats().putCount());
+        assertEquals(0L, real.stats().requestCount());
+        assertEquals(0L, real.stats().loadCount());
+    }
+
+    @ParameterizedTest
+    @ValueSource(booleans = { false, true })
+    @SuppressWarnings("unchecked")
+    void failedPutRacingClosePreservesTheWriteFailureWhenCleanupFails(final boolean sameFailure) {
+        final com.github.benmanes.caffeine.cache.Cache<String, String> delegate = mock(com.github.benmanes.caffeine.cache.Cache.class);
+        final CaffeineCache<String, String> cache = new CaffeineCache<>(delegate);
+        final RuntimeException failure = new RuntimeException("write failed");
+        final Throwable probe = sameFailure ? failure : new AssertionError("cleanup failed");
+        doAnswer(invocation -> {
+            cache.close();
+            throw failure;
+        }).when(delegate).put("k", "v");
+        Mockito.when(delegate.policy()).thenThrow(probe);
+
+        assertSame(failure, assertThrows(RuntimeException.class, () -> cache.put("k", "v")));
+        assertEquals(sameFailure ? 0 : 1, failure.getSuppressed().length);
+        if (!sameFailure) {
+            assertSame(probe, failure.getSuppressed()[0]);
+        }
+    }
+
+    @Test
+    @SuppressWarnings("unchecked")
+    void failedPutInOpenCacheDoesNotTriggerCleanup() {
+        final com.github.benmanes.caffeine.cache.Cache<String, String> delegate = mock(com.github.benmanes.caffeine.cache.Cache.class);
+        final CaffeineCache<String, String> cache = new CaffeineCache<>(delegate);
+        final IllegalArgumentException failure = new IllegalArgumentException("invalid weight");
+        Mockito.doThrow(failure).when(delegate).put("k", "v");
+        try {
+            assertSame(failure, assertThrows(IllegalArgumentException.class, () -> cache.put("k", "v")));
+            verify(delegate, never()).policy();
+            verify(delegate, never()).asMap();
+        } finally {
             cache.close();
         }
     }

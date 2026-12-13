@@ -12,6 +12,7 @@ import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertNotNull;
 import static org.junit.jupiter.api.Assertions.assertNull;
+import static org.junit.jupiter.api.Assertions.assertNotSame;
 import static org.junit.jupiter.api.Assertions.assertSame;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
@@ -39,18 +40,20 @@ import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.nio.file.StandardOpenOption;
+import java.sql.Timestamp;
+import java.time.Instant;
 import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.IdentityHashMap;
 import java.util.List;
 import java.util.Map;
+import java.util.UUID;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
 import java.util.concurrent.Future;
 import java.util.concurrent.ScheduledExecutorService;
-import java.util.concurrent.ScheduledThreadPoolExecutor;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.TimeoutException;
 import java.util.concurrent.atomic.AtomicBoolean;
@@ -65,6 +68,7 @@ import org.junit.jupiter.api.function.Executable;
 import org.junit.jupiter.api.io.TempDir;
 import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.CsvSource;
+import org.junit.jupiter.params.provider.EnumSource;
 import org.junit.jupiter.params.provider.NullSource;
 import org.junit.jupiter.params.provider.ValueSource;
 import org.mockito.MockedStatic;
@@ -75,7 +79,6 @@ import com.landawn.abacus.logging.LoggerFactory;
 import com.landawn.abacus.pool.ActivityPrint;
 import com.landawn.abacus.type.ByteBufferType;
 import com.landawn.abacus.type.Type;
-import com.landawn.abacus.util.MoreExecutors;
 import com.landawn.abacus.util.N;
 
 class AbstractOffHeapCacheTest {
@@ -93,7 +96,7 @@ class AbstractOffHeapCacheTest {
             final AtomicBoolean allocated = new AtomicBoolean();
 
             assertThrows(IllegalArgumentException.class, () -> new AbstractOffHeapCache<String, byte[]>(1, AbstractOffHeapCache.DEFAULT_MAX_BLOCK_SIZE, 0,
-                    60_000L, 60_000L, AbstractOffHeapCache.DEFAULT_VACATING_FACTOR, 0, null, null, null, false, null, null, null) {
+                    60_000L, 60_000L, AbstractOffHeapCache.DEFAULT_VACATING_FACTOR, null, null, null, false, null, null, null) {
                 @Override
                 protected long allocate(final long capacityInBytes) {
                     allocated.set(true);
@@ -133,32 +136,62 @@ class AbstractOffHeapCacheTest {
          */
         @Test
         void maintenanceExecutorFallsBackToDaemonThreadsDuringJvmShutdown() throws Exception {
+            Class.forName(AbstractOffHeapCache.class.getName());
+            final Runtime runtime = mock(Runtime.class);
+            doThrow(new IllegalStateException("Shutdown in progress")).when(runtime).addShutdownHook(any(Thread.class));
             final ScheduledExecutorService executor;
 
-            try (MockedStatic<MoreExecutors> moreExecutors = Mockito.mockStatic(MoreExecutors.class)) {
-                moreExecutors.when(() -> MoreExecutors.getExitingScheduledExecutorService(any(ScheduledThreadPoolExecutor.class)))
-                        .thenThrow(new IllegalStateException("Shutdown in progress"));
-
+            try (MockedStatic<Runtime> runtimes = Mockito.mockStatic(Runtime.class)) {
+                runtimes.when(Runtime::getRuntime).thenReturn(runtime);
                 executor = AbstractOffHeapCache.createMaintenanceExecutor();
             }
 
+            final InheritableThreadLocal<String> request = new InheritableThreadLocal<>();
             try {
+                request.set("request");
                 assertTrue(executor.schedule(() -> Thread.currentThread().isDaemon(), 1, TimeUnit.MILLISECONDS).get(5, TimeUnit.SECONDS));
+                assertNull(executor.submit(request::get).get(5, TimeUnit.SECONDS));
             } finally {
+                request.remove();
                 executor.shutdownNow();
             }
         }
 
+        @Test
+        void shutdownHookDoesNotRetainTheCreatingThreadsContext() {
+            final OffHeapCache.Builder<String, byte[]> builder = OffHeapCache.<String, byte[]> builder().capacityInMB(1);
+            final AtomicBoolean inherited = new AtomicBoolean();
+            final InheritableThreadLocal<Object> request = new InheritableThreadLocal<>() {
+                @Override
+                protected Object childValue(final Object value) {
+                    inherited.set(true);
+                    return value;
+                }
+            };
+
+            request.set(new Object());
+            try {
+                builder.build().close();
+                assertFalse(inherited.get());
+            } finally {
+                request.remove();
+            }
+        }
+
         @ParameterizedTest
-        @CsvSource({ "0,false,false", "10000,true,true", "10000,true,false" })
-        void failedShutdownHookRegistrationReleasesAllAcquiredResources(final long evictDelay, final boolean withStore, final boolean storeCloseFails)
-                throws Exception {
+        @CsvSource({ "0,false,false,false", "10000,true,true,false", "10000,true,false,false", "10000,true,true,true" })
+        void failedShutdownHookRegistrationReleasesAllAcquiredResources(final long evictDelay, final boolean withStore, final boolean storeCloseFails,
+                final boolean checkedFailure) throws Exception {
             Class.forName(AbstractOffHeapCache.class.getName());
             final Logger logger = mock(Logger.class);
             final Runtime runtime = mock(Runtime.class);
-            final IllegalStateException registrationFailure = new IllegalStateException("JVM shutting down");
+            final Exception registrationFailure = checkedFailure ? new IOException("undeclared registration failure")
+                    : new IllegalStateException("JVM shutting down");
             final IllegalStateException storeFailure = new IllegalStateException("store close failed");
-            doThrow(registrationFailure).when(runtime).addShutdownHook(any(Thread.class));
+            // Simulate a checked exception escaping a method whose signature declares none.
+            Mockito.doAnswer(_ -> {
+                throw registrationFailure;
+            }).when(runtime).addShutdownHook(any(Thread.class));
             final OffHeapStore<String> store = withStore ? mock(OffHeapStore.class) : null;
             if (storeCloseFails) {
                 doThrow(storeFailure).when(store).close();
@@ -167,8 +200,8 @@ class AbstractOffHeapCacheTest {
             final AtomicInteger releases = new AtomicInteger();
             try (MockedStatic<Runtime> runtimes = Mockito.mockStatic(Runtime.class)) {
                 runtimes.when(Runtime::getRuntime).thenReturn(runtime);
-                final IllegalStateException failure = assertThrows(IllegalStateException.class,
-                        () -> new AbstractOffHeapCache<String, byte[]>(1, 1024, evictDelay, 60_000, 0, 0f, 0, null, null, store, false, null, null, logger) {
+                final Exception failure = assertThrows(registrationFailure.getClass(),
+                        () -> new AbstractOffHeapCache<String, byte[]>(1, 1024, evictDelay, 60_000, 0, 0f, null, null, store, false, null, null, logger) {
                             @Override
                             protected long allocate(final long bytes) {
                                 allocations.incrementAndGet();
@@ -326,6 +359,11 @@ class AbstractOffHeapCacheTest {
                         / AbstractOffHeapCache.DEFAULT_MAX_BLOCK_SIZE);
 
                 assertEquals(expectedChunks, chunkCountOf.invoke(cache, hugeSize));
+
+                // Slot rounding can cross the int boundary even though the payload size fits in an int.
+                final Method occupiedMemoryOf = AbstractOffHeapCache.class.getDeclaredMethod("occupiedMemoryOf", int.class);
+                occupiedMemoryOf.setAccessible(true);
+                assertEquals(1L << 31, occupiedMemoryOf.invoke(null, hugeSize));
             } finally {
                 cache.close();
             }
@@ -819,7 +857,7 @@ class AbstractOffHeapCacheTest {
          * per clear() instead of one per key. Once a clear() has removed them all, the count restarts.
          */
         @Test
-        void highWaterWarningsDoNotRepeatWhileRetriesFailAndRestartOnceAllAreRemoved() {
+        void highWaterWarningsDoNotRepeatWhileRetriesFailAndRestartOnceAllAreRemoved() throws Exception {
             final Map<Object, byte[]> backing = new IdentityHashMap<>();
             final Logger logger = mock(Logger.class);
             final HeapOffHeapCache cache = new HeapOffHeapCache(logger, newIdentityStore(backing));
@@ -830,9 +868,13 @@ class AbstractOffHeapCacheTest {
                 final List<CollidingComparableKey> orphaned = orphanStoreBytes(cache, 1_000, threshold);
                 verify(logger, times(1)).warn(startsWith(threshold + " off-heap cache keys have orphaned OffHeapStore bytes"));
 
+                final Field keys = AbstractOffHeapCache.class.getDeclaredField("orphanedStoreKeys");
+                keys.setAccessible(true);
+                final Object largeSet = keys.get(cache);
                 orphaned.forEach(key -> key.failHashCode(true)); // every retry fails and re-records its key
                 cache.clear();
                 cache.clear();
+                assertSame(largeSet, keys.get(cache), "a persistent outage should reuse the table");
                 assertEquals(threshold, backing.size());
                 verify(logger, times(1)).warn(contains("off-heap cache keys have orphaned OffHeapStore bytes"));
                 verify(logger, times(2)).warn(
@@ -843,6 +885,7 @@ class AbstractOffHeapCacheTest {
                 orphaned.forEach(key -> key.failHashCode(false));
                 cache.clear(); // every retry succeeds
                 assertTrue(backing.isEmpty());
+                assertNotSame(largeSet, keys.get(cache), "a recovered cache should release the large table");
 
                 putCollidingEntries(cache, 16);
                 orphanStoreBytes(cache, 5_000, threshold);
@@ -856,14 +899,16 @@ class AbstractOffHeapCacheTest {
 
         /**
          * Concurrent clear() calls share the lifecycle read lock. While one is still retrying the keys it
-         * drained, another finds the set empty; it must not take that for "all removed" and restart the
-         * high-water count, or the first call's failed retries would log the 1,024 warning again.
+         * drained, a second call can find the set empty or successfully drain a smaller batch. Neither
+         * should restart the high-water count, or the first call's failed retries would log the 1,024 warning again.
          */
         @Test
         void concurrentClearDoesNotRestartTheWarningWhileAnotherIsStillRetrying() throws Exception {
             final Map<Object, byte[]> backing = new IdentityHashMap<>();
             final OffHeapStore<Object> identityStore = newIdentityStore(backing);
             final AtomicBoolean failOrphanRemovals = new AtomicBoolean();
+            final Integer extraKey = 0; // A separate map bin from the blocked colliding keys.
+            final AtomicBoolean failExtraOnce = new AtomicBoolean(true);
             final CountDownLatch retryEntered = new CountDownLatch(1);
             final CountDownLatch releaseRetry = new CountDownLatch(1);
             final OffHeapStore<Object> store = new OffHeapStore<>() {
@@ -879,6 +924,10 @@ class AbstractOffHeapCacheTest {
 
                 @Override
                 public boolean remove(final Object key) {
+                    if (extraKey.equals(key) && failExtraOnce.getAndSet(false)) {
+                        throw new IllegalStateException("temporary removal failure");
+                    }
+
                     if (failOrphanRemovals.get() && key instanceof final CollidingComparableKey colliding && colliding.id >= 1_000) {
                         if (retryEntered.getCount() > 0) {
                             retryEntered.countDown();
@@ -911,6 +960,11 @@ class AbstractOffHeapCacheTest {
                 assertTrue(retryEntered.await(10, TimeUnit.SECONDS), "the first clear() must reach its retries");
 
                 cache.clear(); // finds the set empty while the first call still holds every drained key
+                assertTrue(cache.put(extraKey, new byte[] { 1 }));
+                cache.remove(extraKey);
+                assertTrue(backing.containsKey(extraKey));
+                cache.clear(); // finishes its own batch while the first one is still outstanding
+                assertFalse(backing.containsKey(extraKey));
                 releaseRetry.countDown();
                 retryingClear.get(10, TimeUnit.SECONDS);
 
@@ -1154,8 +1208,69 @@ class AbstractOffHeapCacheTest {
 
     }
 
+    public static final class ExtendedTimestamp extends Timestamp {
+        private static final long serialVersionUID = 1L;
+
+        public ExtendedTimestamp() {
+            super(0);
+        }
+    }
+
     @Nested
     class Serialization {
+
+        @ParameterizedTest
+        @EnumSource(OffHeapBackend.class)
+        void kryoDateSubclassesUseTheRecordedTypeAndDefaultDatePrecision(final OffHeapBackend backend) {
+            final java.util.Date date = new java.util.Date(12345L) {
+            };
+            final ExtendedTimestamp timestamp = new ExtendedTimestamp();
+            timestamp.setNanos(123_456_789);
+            final Timestamp millis = new Timestamp(timestamp.getTime());
+            final AbstractOffHeapCache<String, Object> cache = backend.create(2, 0);
+            try {
+                assertTrue(cache.put("date", date));
+                assertTrue(cache.put("timestamp", timestamp));
+                assertTrue(cache.put("array", new ExtendedTimestamp[] { timestamp, null }));
+                final Object restoredDate = cache.getOrNull("date");
+                final Object restoredTimestamp = cache.getOrNull("timestamp");
+                assertEquals(java.util.Date.class, restoredDate.getClass());
+                assertEquals(date, restoredDate);
+                assertEquals(Timestamp.class, restoredTimestamp.getClass());
+                assertEquals(millis, restoredTimestamp);
+                // Kryo can reconstruct the subclass array, but the exact Timestamp
+                // registration does not apply to elements of the subclass.
+                assertArrayEquals(new Timestamp[] { millis, null }, (ExtendedTimestamp[]) cache.getOrNull("array"));
+            } finally {
+                cache.close();
+            }
+        }
+
+        @ParameterizedTest
+        @EnumSource(OffHeapBackend.class)
+        void defaultCodecPreservesTimestampPrecisionAndUuidAcrossTiers(final OffHeapBackend backend) {
+            for (final boolean disk : new boolean[] { false, true }) {
+                final AbstractOffHeapCache<String, Object> cache = disk
+                        ? backend.createDiskCache(newInMemoryStore(new ConcurrentHashMap<>()), new AtomicBoolean())
+                        : backend.create(2, 0);
+                try {
+                    final Timestamp beforeEpoch = Timestamp.from(Instant.ofEpochSecond(-12, 123_456_789));
+                    final Timestamp[] timestamps = { beforeEpoch, null, new Timestamp(Long.MIN_VALUE), Timestamp.from(Instant.ofEpochSecond(0, 1)) };
+                    final UUID id = new UUID(Long.MIN_VALUE, Long.MAX_VALUE);
+
+                    assertTrue(cache.put("timestamp", beforeEpoch));
+                    assertTrue(cache.put("timestamps", timestamps));
+                    assertTrue(cache.put("id", id));
+                    assertEquals(disk ? 3 : 0, cache.stats().sizeOnDisk());
+                    assertEquals(beforeEpoch, cache.getOrNull("timestamp"));
+                    assertArrayEquals(timestamps, (Timestamp[]) cache.getOrNull("timestamps"));
+                    assertEquals(id, cache.getOrNull("id"));
+                    assertEquals(disk ? 3 : 0, cache.stats().hitCountFromDisk());
+                } finally {
+                    cache.close();
+                }
+            }
+        }
 
         @Test
         void byteBufferEncodingPreservesWrittenBytes() {
@@ -1305,7 +1420,7 @@ class AbstractOffHeapCacheTest {
 
         /**
          * A zero-length {@code byte[]} value is a legal cache value that exercises the size-0 path of
-         * the slot math ({@code slotSizeOfChunk} maps a 0-byte chunk to one {@code MIN_BLOCK_SIZE}
+         * the slot math ({@code slotSizeOfSingle} maps a 0-byte chunk to one {@code MIN_BLOCK_SIZE}
          * slot): the entry must occupy a slot, read back as a non-null empty array (a hit, never
          * mistaken for a miss), and release its slot on removal.
          */
@@ -1333,6 +1448,29 @@ class AbstractOffHeapCacheTest {
             }
         }
 
+        @Test
+        void rejectedDirectBufferIsRoutedWithoutReadingItsPayload() {
+            final int size = AbstractOffHeapCache.SEGMENT_SIZE + 1;
+            final ByteBuffer buffer;
+            try (Arena arena = Arena.ofConfined()) {
+                buffer = arena.allocate(size).asByteBuffer().position(size);
+            }
+
+            // The position remains readable after close, but a premature bulk copy would throw.
+            final AtomicInteger routedSize = new AtomicInteger();
+            final OffHeapCache<String, ByteBuffer> cache = OffHeapCache.<String, ByteBuffer> builder().capacityInMB(1).storeSelector((key, value, length) -> {
+                routedSize.set(length);
+                return 1;
+            }).build();
+            try {
+                assertFalse(cache.put("oversized", buffer));
+                assertEquals(size, routedSize.get());
+                assertEquals(0, cache.size());
+            } finally {
+                cache.close();
+            }
+        }
+
         /**
          * A {@link ByteBuffer} at position 0 stores zero payload bytes (the cache stores {@code [0,
          * position)}): it must round-trip as a non-null, zero-capacity buffer rather than a miss.
@@ -1341,11 +1479,16 @@ class AbstractOffHeapCacheTest {
         void zeroPositionByteBufferRoundTrip() {
             final OffHeapCache<String, ByteBuffer> cache = OffHeapCache.<String, ByteBuffer> builder().capacityInMB(1).evictDelay(0).build();
             try {
-                assertTrue(cache.put("empty", ByteBuffer.allocate(16))); // position 0 -> zero bytes stored
+                // Direct and read-only buffers have no accessible array and use the staging path.
+                for (final ByteBuffer input : List.of(ByteBuffer.allocate(16), ByteBuffer.allocateDirect(16), ByteBuffer.allocate(16).asReadOnlyBuffer())) {
+                    assertTrue(cache.put("empty", input));
+                    assertEquals(0, input.position());
 
-                final ByteBuffer out = cache.getOrNull("empty");
-                assertNotNull(out, "a zero-byte ByteBuffer value must read back as a hit, not a miss");
-                assertEquals(0, ByteBufferType.byteArrayOf(out).length);
+                    final ByteBuffer out = cache.getOrNull("empty");
+                    assertNotNull(out, "a zero-byte ByteBuffer value must read back as a hit, not a miss");
+                    assertEquals(0, out.capacity());
+                    assertEquals(0, ByteBufferType.byteArrayOf(out).length);
+                }
             } finally {
                 cache.close();
             }
@@ -1803,8 +1946,7 @@ class AbstractOffHeapCacheTest {
 
         /**
          * A checked exception thrown undeclared by the store's {@code remove} is an ordinary removal
-         * failure, like a {@link RuntimeException}: it is logged, the mapping is removed, and only the
-         * store bytes leak. It used to escape remove() and strand a freed entry in the map.
+         * failure. The cache logs it, removes the mapping and retries cleanup at close.
          */
         @Test
         void removeLogsUndeclaredCheckedStoreExceptionAndDropsMapping() {
@@ -1824,7 +1966,103 @@ class AbstractOffHeapCacheTest {
                 assertNull(cache.getOrNull("k"));
                 assertEquals(0, cache.size());
                 assertEquals(0L, cache.stats().sizeOnDisk());
-                assertTrue(stored.containsKey("k"), "the failed byte removal leaks the store bytes, as documented");
+                assertTrue(stored.containsKey("k"), "the first removal failed");
+            } finally {
+                cache.close();
+            }
+            assertTrue(stored.isEmpty(), "close must retry the failed removal before closing the store");
+        }
+
+        @Test
+        @SuppressWarnings("unchecked")
+        void retryAfterFailedRemovalCannotDeleteNewDiskMappingForAnEqualKey() {
+            final OffHeapStore<String> store = mock(OffHeapStore.class);
+            final AssertionError aborted = new AssertionError("abort clear with the replacement still mapped");
+            when(store.put(eq("key"), any(byte[].class))).thenReturn(true);
+            when(store.remove("key")).thenThrow(new IllegalStateException("unavailable")).thenThrow(aborted).thenReturn(true);
+            when(store.get("key")).thenReturn(new byte[] { 2 });
+            final OffHeapCache<String, byte[]> cache = OffHeapCache.<String, byte[]> builder()
+                    .capacityInMB(1)
+                    .evictDelay(0)
+                    .offHeapStore(store)
+                    .storeSelector((key, value, size) -> 2)
+                    .build();
+            try {
+                assertTrue(cache.put("key", new byte[] { 1 }));
+                cache.remove("key");
+                assertNull(cache.getOrNull("key"));
+                assertTrue(cache.put(new String("key"), new byte[] { 2 }));
+
+                // An Error keeps the replacement live but still runs the old removal's retry.
+                assertSame(aborted, assertThrows(AssertionError.class, cache::clear));
+                verify(store, times(2)).remove("key");
+                assertArrayEquals(new byte[] { 2 }, cache.getOrNull("key"));
+                assertEquals(1, cache.stats().sizeOnDisk());
+            } finally {
+                cache.close();
+            }
+            verify(store, times(3)).remove("key");
+        }
+
+        @Test
+        void clearRetriesRemovalAfterExpiryAndPromotionWithoutCountingExtraEvictions() throws Exception {
+            final Map<String, byte[]> stored = new ConcurrentHashMap<>();
+            final AtomicInteger failingRemoves = new AtomicInteger(2);
+            final OffHeapCache<String, byte[]> cache = OffHeapCache.<String, byte[]> builder()
+                    .capacityInMB(1)
+                    .evictDelay(0)
+                    .offHeapStore(newRemoveFailingStore(stored, failingRemoves, new IllegalStateException("temporary failure")))
+                    .testerForLoadingItemFromDiskToMemory((activity, size, elapsed) -> true)
+                    .build();
+            try {
+                // Force real spillover, then free room for one of the two entries to be promoted.
+                assertTrue(cache.put("filler", new byte[AbstractOffHeapCache.SEGMENT_SIZE]));
+                assertTrue(cache.put("expired", new byte[] { 1 }, 60_000L, 0));
+                assertTrue(cache.put("promoted", new byte[] { 2 }));
+                cache.remove("filler");
+                setActivityTime(entriesOf(cache).get("expired").activityPrint, "createdTime", 0L);
+
+                assertNull(cache.getOrNull("expired"));
+                assertArrayEquals(new byte[] { 2 }, cache.getOrNull("promoted"));
+                assertEquals(0, failingRemoves.get());
+                assertEquals(2, stored.size());
+                assertEquals(1, cache.size());
+                assertEquals(0, cache.stats().sizeOnDisk());
+                assertArrayEquals(new byte[] { 2 }, cache.getOrNull("promoted"));
+                assertEquals(1, cache.stats().hitCountFromDisk(), "the second read should use the promoted entry");
+
+                cache.clear();
+                assertTrue(stored.isEmpty());
+                assertEquals(0, cache.size());
+                assertEquals(1, cache.stats().evictionCount());
+                assertEquals(1, cache.stats().evictionCountFromDisk());
+                assertTrue(cache.stats().occupiedSlots().isEmpty());
+            } finally {
+                cache.close();
+            }
+        }
+
+        @Test
+        void clearRetriesFailedStoreRemovalAfterDiskToMemoryReplacement() {
+            final Map<String, byte[]> stored = new ConcurrentHashMap<>();
+            final AtomicInteger failingRemoves = new AtomicInteger(2);
+            final OffHeapCache<String, byte[]> cache = OffHeapCache.<String, byte[]> builder()
+                    .capacityInMB(1)
+                    .offHeapStore(newRemoveFailingStore(stored, failingRemoves, new IllegalStateException("temporary failure")))
+                    .storeSelector((key, value, size) -> size == 1 ? 2 : 1)
+                    .build();
+            try {
+                assertTrue(cache.put("k", new byte[] { 1 }));
+                assertTrue(cache.put("k", new byte[] { 2, 3 }));
+                assertArrayEquals(new byte[] { 1 }, stored.get("k"));
+                assertArrayEquals(new byte[] { 2, 3 }, cache.getOrNull("k"));
+                assertEquals(0, cache.stats().sizeOnDisk());
+                cache.clear();
+                assertEquals(0, failingRemoves.get(), "clear must attempt cleanup even after the in-memory mapping is dropped");
+                assertTrue(stored.containsKey("k"), "the first retry also failed");
+                cache.clear();
+                assertTrue(stored.isEmpty(), "the new in-memory entry has no store bytes of its own to remove");
+                assertEquals(0, cache.size());
             } finally {
                 cache.close();
             }
@@ -2117,6 +2355,49 @@ class AbstractOffHeapCacheTest {
 
     @Nested
     class Promotion {
+
+        @ParameterizedTest
+        @ValueSource(booleans = { false, true })
+        void clearFollowsAnInFlightPromotionButPreservesANewerPut(final boolean replaceAfterPromotion) throws Exception {
+            final HashedKey key = new HashedKey(1);
+            final Map<Object, byte[]> backing = new ConcurrentHashMap<>();
+            final OffHeapCache<Object, byte[]> cache = OffHeapCache.<Object, byte[]> builder()
+                    .capacityInMB(1)
+                    .offHeapStore(newIdentityStore(backing))
+                    .testerForLoadingItemFromDiskToMemory((activity, size, elapsed) -> true)
+                    .build();
+            final ExecutorService executor = Executors.newSingleThreadExecutor();
+            try {
+                assertTrue(cache.put("filler", new byte[AbstractOffHeapCache.SEGMENT_SIZE]));
+                assertTrue(cache.put(key, new byte[] { 1 }));
+                assertEquals(1L, cache.stats().sizeOnDisk());
+                cache.remove("filler");
+
+                // Stop clear after it has observed the disk entry but before it takes the bin lock.
+                key.parkNextHashByAThreadOtherThan(Thread.currentThread());
+                final Future<?> clearing = executor.submit(cache::clear);
+                assertTrue(key.parked.await(5, TimeUnit.SECONDS));
+                assertArrayEquals(new byte[] { 1 }, cache.getOrNull(key));
+                assertEquals(0L, cache.stats().sizeOnDisk());
+                if (replaceAfterPromotion) {
+                    assertTrue(cache.put(key, new byte[] { 2 }));
+                }
+                key.release.countDown();
+                clearing.get(5, TimeUnit.SECONDS);
+
+                assertTrue(backing.isEmpty());
+                if (replaceAfterPromotion) {
+                    assertArrayEquals(new byte[] { 2 }, cache.getOrNull(key));
+                } else {
+                    assertEquals(0, cache.size());
+                    assertTrue(cache.stats().occupiedSlots().isEmpty());
+                }
+            } finally {
+                key.release.countDown();
+                executor.shutdownNow();
+                cache.close();
+            }
+        }
 
         @Test
         void directByteBufferDiskReadsAndPromotionReturnHeapBuffers() {
@@ -2669,7 +2950,7 @@ class AbstractOffHeapCacheTest {
         @Test
         void maintenanceRetriesExpiredDiskEntryAfterStoreRemoveError() throws Exception {
             final Map<String, byte[]> stored = new ConcurrentHashMap<>();
-            final AtomicInteger failingRemoves = new AtomicInteger();
+            final AtomicInteger failingRemoves = new AtomicInteger(1);
             final OffHeapCache<String, byte[]> cache = OffHeapCache.<String, byte[]> builder()
                     .capacityInMB(1)
                     .evictDelay(50)
@@ -2678,9 +2959,10 @@ class AbstractOffHeapCacheTest {
                     .build();
             try {
                 assertTrue(cache.put("k", new byte[] { 1 }, 200, 0));
-                failingRemoves.set(1);
 
-                awaitCondition("all entries removed by maintenance", () -> cache.size() == 0);
+                // size() is decremented before the two eviction counters. Wait for the last
+                // update so the assertions cannot sample a removal still in progress.
+                awaitCondition("maintenance to finish accounting for the disk eviction", () -> cache.stats().evictionCountFromDisk() >= 1);
 
                 assertEquals(0, failingRemoves.get(), "the first removal attempt must have failed");
                 assertEquals(0, cache.size(), "a later pass must retry and complete the removal");
@@ -2706,7 +2988,7 @@ class AbstractOffHeapCacheTest {
             try {
                 assertTrue(cache.put("k", new byte[] { 1, 2, 3 }, 150, 0));
 
-                awaitCondition("all entries removed by maintenance", () -> cache.size() == 0);
+                awaitCondition("maintenance to reclaim the expired entry's segment", () -> cache.stats().occupiedSlots().isEmpty());
 
                 assertEquals(0, cache.size(), "the maintenance sweep must remove the expired entry without a get");
                 assertEquals(1L, cache.stats().evictionCount());
@@ -2842,7 +3124,7 @@ class AbstractOffHeapCacheTest {
                 assertTrue(cache.put("occupant", new byte[100 * 8192]));
                 assertFalse(cache.put("crowded-out", new byte[100 * 8192]));
 
-                awaitCondition("memory-pressure eviction completed", () -> cache.size() == 0);
+                awaitCondition("memory-pressure eviction completed", () -> cache.stats().occupiedSlots().isEmpty());
 
                 // The vacate evicted the occupant and reclaimed its now-empty segment, so the cache
                 // is usable again - even for a different slot-size class.
@@ -2868,6 +3150,29 @@ class AbstractOffHeapCacheTest {
             assertEquals(Integer.MAX_VALUE - 8, AbstractOffHeapCache.newCandidateArrayLength(1_431_655_765));
             assertEquals(Integer.MAX_VALUE - 8, AbstractOffHeapCache.newCandidateArrayLength(1_431_655_766));
             assertEquals(Integer.MAX_VALUE - 8, AbstractOffHeapCache.newCandidateArrayLength(Integer.MAX_VALUE - 9));
+        }
+
+        @Test
+        @SuppressWarnings("unchecked")
+        void candidateSnapshotSkipsRetiredEntriesAndStopsAtTheArrayLimit() throws Exception {
+            final Class<?> type = Class.forName(AbstractOffHeapCache.class.getName() + "$EvictionCandidates");
+            final var constructor = type.getDeclaredConstructor(int.class);
+            constructor.setAccessible(true);
+            final var snapshot = (java.util.function.BiConsumer<String, AbstractOffHeapCache.Entry<byte[]>>) constructor.newInstance(1);
+            final Field count = type.getDeclaredField("count");
+            count.setAccessible(true);
+
+            // A retiring entry can still be visible until its replacement is published.
+            final var retired = new AbstractOffHeapCache.Entry<>(N.typeOf(byte[].class), 1, 1000L, 1000L, 0L, null);
+            retired.freed = true;
+            snapshot.accept("old", retired);
+            assertEquals(0, count.getInt(snapshot));
+
+            // Model the last legal count without allocating arrays for two billion candidates.
+            final int limit = AbstractOffHeapCache.newCandidateArrayLength(Integer.MAX_VALUE - 9);
+            count.setInt(snapshot, limit);
+            snapshot.accept("new", new AbstractOffHeapCache.Entry<>(N.typeOf(byte[].class), 1, 1000L, 1000L, 1L, null));
+            assertEquals(limit, count.getInt(snapshot));
         }
 
         /**
@@ -2912,7 +3217,7 @@ class AbstractOffHeapCacheTest {
                 assertTrue(cache.put("b", new byte[40 * 8192]));
                 assertFalse(cache.put("crowded-out", new byte[100 * 8192]), "the segment is full; this put fails and schedules a vacate");
 
-                awaitCondition("all entries removed by maintenance", () -> cache.size() == 0);
+                awaitCondition("both evictions recorded", () -> cache.stats().evictionCount() >= 2);
 
                 assertEquals(0, cache.size(), "vacatingFactor 1.0 must evict every entry");
                 assertEquals(2L, cache.stats().evictionCount());
@@ -2935,7 +3240,7 @@ class AbstractOffHeapCacheTest {
                 assertTrue(cache.put("disk", new byte[] { 1 }));
                 assertTrue(cache.put("memory", new byte[AbstractOffHeapCache.SEGMENT_SIZE]));
                 assertFalse(cache.put("crowded-out", new byte[8192]));
-                awaitCondition("memory entry evicted", () -> cache.size() == 1);
+                awaitCondition("memory entry evicted", () -> cache.stats().evictionCount() >= 1);
 
                 assertEquals(1, cache.stats().sizeOnDisk());
                 assertEquals(1, cache.stats().evictionCount());
@@ -3508,6 +3813,23 @@ class AbstractOffHeapCacheTest {
         }
 
         @Test
+        void shutdownHookStillReleasesNativeMemoryIfLoggingFails() throws Exception {
+            final Logger logger = mock(Logger.class);
+            final IllegalStateException failure = new IllegalStateException("logging already stopped");
+            doThrow(failure).when(logger).info("Closing off-heap cache on JVM shutdown");
+            final HeapOffHeapCache cache = new HeapOffHeapCache(logger);
+            try {
+                final Field hookField = AbstractOffHeapCache.class.getDeclaredField("shutdownHook");
+                hookField.setAccessible(true);
+                final Thread hook = (Thread) hookField.get(cache);
+                assertSame(failure, assertThrows(IllegalStateException.class, hook::run));
+                assertTrue(cache.isClosed());
+            } finally {
+                cache.close();
+            }
+        }
+
+        @Test
         void shutdownHookClosesTheCacheAndLateMaintenanceDoesNothing() throws Exception {
             final Logger logger = mock(Logger.class);
             final HeapOffHeapCache cache = new HeapOffHeapCache(logger);
@@ -3709,7 +4031,7 @@ class AbstractOffHeapCacheTest {
         private final AtomicBoolean copiedAfterDeallocate = new AtomicBoolean();
 
         GuardedOffHeapCache() {
-            super(1, DEFAULT_MAX_BLOCK_SIZE, 0, 60_000L, 60_000L, DEFAULT_VACATING_FACTOR, 0, null, null, null, false, null, null,
+            super(1, DEFAULT_MAX_BLOCK_SIZE, 0, 60_000L, 60_000L, DEFAULT_VACATING_FACTOR, null, null, null, false, null, null,
                     LoggerFactory.getLogger(GuardedOffHeapCache.class));
         }
 
@@ -3743,7 +4065,7 @@ class AbstractOffHeapCacheTest {
         private final AtomicBoolean failCopies = new AtomicBoolean(true);
 
         FailingCopyOffHeapCache() {
-            super(1, DEFAULT_MAX_BLOCK_SIZE, 0, 60_000L, 60_000L, DEFAULT_VACATING_FACTOR, 0, null, null, null, false, null, null,
+            super(1, DEFAULT_MAX_BLOCK_SIZE, 0, 60_000L, 60_000L, DEFAULT_VACATING_FACTOR, null, null, null, false, null, null,
                     LoggerFactory.getLogger(FailingCopyOffHeapCache.class));
         }
 
@@ -3799,7 +4121,7 @@ class AbstractOffHeapCacheTest {
         };
 
         PromotionCopyOffHeapCache(final Map<String, byte[]> backing) {
-            super(1, DEFAULT_MAX_BLOCK_SIZE, 0, 60_000L, 60_000L, DEFAULT_VACATING_FACTOR, 0, null, null, newInMemoryStore(backing), false,
+            super(1, DEFAULT_MAX_BLOCK_SIZE, 0, 60_000L, 60_000L, DEFAULT_VACATING_FACTOR, null, null, newInMemoryStore(backing), false,
                     (activity, size, elapsed) -> true, (key, value, size) -> 2, LoggerFactory.getLogger(PromotionCopyOffHeapCache.class));
         }
 
@@ -3880,7 +4202,7 @@ class AbstractOffHeapCacheTest {
         final CountDownLatch releaseReads = new CountDownLatch(1);
 
         LatchedReadOffHeapCache() {
-            super(1, DEFAULT_MAX_BLOCK_SIZE, 0, 60_000L, 60_000L, DEFAULT_VACATING_FACTOR, 0, (value, output) -> {
+            super(1, DEFAULT_MAX_BLOCK_SIZE, 0, 60_000L, 60_000L, DEFAULT_VACATING_FACTOR, (value, output) -> {
                 final byte[] bytes = value.getBytes(StandardCharsets.UTF_8);
                 output.write(bytes, 0, bytes.length);
             }, (bytes, type) -> new String(bytes, StandardCharsets.UTF_8), null, false, null, null, LoggerFactory.getLogger(LatchedReadOffHeapCache.class));
@@ -4065,10 +4387,10 @@ class AbstractOffHeapCacheTest {
             assertTrue(cache.put(key, new byte[] { 1 }, 200, 0));
 
             // A pass hashes only an expired entry: the next hashCode call comes from the sweep's
-            // removeIfCurrent -> entries.compute.
+            // removeIfCurrent -> entries.computeIfPresent.
             key.throwOnNextHashCalls(1, failure);
 
-            awaitCondition("all entries removed by maintenance", () -> cache.size() == 0);
+            awaitCondition("maintenance to record the eviction", () -> cache.stats().evictionCount() >= 1);
 
             assertEquals(0, key.remainingFailures(), "a maintenance pass must have hit the armed failure");
             assertEquals(0, cache.size(), "the maintenance task must survive the failure and sweep the expired entry on a later pass");
@@ -4228,7 +4550,7 @@ class AbstractOffHeapCacheTest {
         }
 
         HeapOffHeapCache(final Logger logger, final OffHeapStore<Object> store) {
-            super(1, DEFAULT_MAX_BLOCK_SIZE, 0, 60_000L, 60_000L, DEFAULT_VACATING_FACTOR, 0, null, null, store, false, null,
+            super(1, DEFAULT_MAX_BLOCK_SIZE, 0, 60_000L, 60_000L, DEFAULT_VACATING_FACTOR, null, null, store, false, null,
                     store == null ? null : (key, value, size) -> 2, logger);
         }
 
@@ -4335,7 +4657,7 @@ class AbstractOffHeapCacheTest {
         };
 
         final AbstractOffHeapCache<Object, byte[]> cache = new AbstractOffHeapCache<>(1, AbstractOffHeapCache.DEFAULT_MAX_BLOCK_SIZE, 0, 60_000L, 60_000L,
-                AbstractOffHeapCache.DEFAULT_VACATING_FACTOR, 0, null, null, store, false, null, (k, v, s) -> 2,
+                AbstractOffHeapCache.DEFAULT_VACATING_FACTOR, null, null, store, false, null, (k, v, s) -> 2,
                 com.landawn.abacus.logging.LoggerFactory.getLogger(AbstractOffHeapCacheTest.class)) {
             @Override
             protected long allocate(final long capacityInBytes) {
@@ -4386,7 +4708,7 @@ class AbstractOffHeapCacheTest {
             }
         };
         final AbstractOffHeapCache<Object, byte[]> cache2 = new AbstractOffHeapCache<>(1, AbstractOffHeapCache.DEFAULT_MAX_BLOCK_SIZE, 0, 60_000L, 60_000L,
-                AbstractOffHeapCache.DEFAULT_VACATING_FACTOR, 0, null, null, store2, false, null, null,
+                AbstractOffHeapCache.DEFAULT_VACATING_FACTOR, null, null, store2, false, null, null,
                 com.landawn.abacus.logging.LoggerFactory.getLogger(AbstractOffHeapCacheTest.class)) {
             @Override
             protected long allocate(final long capacityInBytes) {
@@ -4482,6 +4804,13 @@ class AbstractOffHeapCacheTest {
         }
     }
 
+    private static Method putToDiskMethod() throws ReflectiveOperationException {
+        final Method method = AbstractOffHeapCache.class.getDeclaredMethod("putToDisk", Object.class, Type.class, byte[].class, long.class, long.class,
+                boolean.class);
+        method.setAccessible(true);
+        return method;
+    }
+
     @Test
     void putToDiskFailureDuringEntryCreationCleansUpStoreBytesAndPreservesPriorMemoryEntry() throws Exception {
         final Map<String, byte[]> disk = new ConcurrentHashMap<>();
@@ -4506,14 +4835,12 @@ class AbstractOffHeapCacheTest {
         final OffHeapCache<String, byte[]> cache = OffHeapCache.<String, byte[]> builder().capacityInMB(1).evictDelay(0).offHeapStore(store).build();
 
         try {
-            final Method putToDisk = AbstractOffHeapCache.class.getDeclaredMethod("putToDisk", Object.class, com.landawn.abacus.type.Type.class, byte[].class,
-                    int.class, int.class, boolean.class, long.class, long.class, boolean.class);
-            putToDisk.setAccessible(true);
+            final Method putToDisk = putToDiskMethod();
             final com.landawn.abacus.type.Type<byte[]> byteArrayType = com.landawn.abacus.type.Type.of(byte[].class);
 
             // Case 1: old == null, timedStorePut writes bytes, then Entry creation fails (liveTime=0 -> ActivityPrint throws IAE).
             final java.lang.reflect.InvocationTargetException freshFailure = assertThrows(java.lang.reflect.InvocationTargetException.class,
-                    () -> putToDisk.invoke(cache, "fresh", byteArrayType, new byte[] { 1, 2, 3 }, 0, 3, false, 0L, 60_000L, false));
+                    () -> putToDisk.invoke(cache, "fresh", byteArrayType, new byte[] { 1, 2, 3 }, 0L, 60_000L, false));
             org.junit.jupiter.api.Assertions.assertInstanceOf(IllegalArgumentException.class, freshFailure.getCause());
             assertFalse(disk.containsKey("fresh"), "orphaned store bytes must be removed when Entry creation fails");
             assertEquals(0, cache.size());
@@ -4522,7 +4849,7 @@ class AbstractOffHeapCacheTest {
             final byte[] priorValue = { 9, 8, 7 };
             assertTrue(cache.put("existing", priorValue));
             final java.lang.reflect.InvocationTargetException replaceFailure = assertThrows(java.lang.reflect.InvocationTargetException.class,
-                    () -> putToDisk.invoke(cache, "existing", byteArrayType, new byte[] { 4, 5, 6 }, 0, 3, false, 0L, 60_000L, false));
+                    () -> putToDisk.invoke(cache, "existing", byteArrayType, new byte[] { 4, 5, 6 }, 0L, 60_000L, false));
             org.junit.jupiter.api.Assertions.assertInstanceOf(IllegalArgumentException.class, replaceFailure.getCause());
             assertFalse(disk.containsKey("existing"), "orphaned replacement store bytes must be removed");
             assertArrayEquals(priorValue, cache.getOrNull("existing"), "prior memory entry must remain intact");
@@ -4572,15 +4899,13 @@ class AbstractOffHeapCacheTest {
             assertEquals(2, cache.size());
             assertEquals(2L, cache.stats().sizeOnDisk());
 
-            final Method putToDisk = AbstractOffHeapCache.class.getDeclaredMethod("putToDisk", Object.class, com.landawn.abacus.type.Type.class, byte[].class,
-                    int.class, int.class, boolean.class, long.class, long.class, boolean.class);
-            putToDisk.setAccessible(true);
+            final Method putToDisk = putToDiskMethod();
             final com.landawn.abacus.type.Type<byte[]> byteArrayType = com.landawn.abacus.type.Type.of(byte[].class);
 
             for (final String key : List.of("sameSize", "otherSize")) {
                 // liveTime=0 makes Entry creation throw AFTER the store write has overwritten the prior's bytes.
                 final java.lang.reflect.InvocationTargetException failure = assertThrows(java.lang.reflect.InvocationTargetException.class,
-                        () -> putToDisk.invoke(cache, key, byteArrayType, new byte[] { 7, 7, 7 }, 0, 3, false, 0L, 60_000L, false));
+                        () -> putToDisk.invoke(cache, key, byteArrayType, new byte[] { 7, 7, 7 }, 0L, 60_000L, false));
                 org.junit.jupiter.api.Assertions.assertInstanceOf(IllegalArgumentException.class, failure.getCause(),
                         "the original failure must propagate unchanged: " + key);
 
@@ -4644,9 +4969,7 @@ class AbstractOffHeapCacheTest {
             assertTrue(cache.put("sameSize", new byte[] { 1, 2, 3 }));
             assertTrue(cache.put("otherSize", new byte[] { 1, 2, 3, 4 }));
 
-            final Method putToDisk = AbstractOffHeapCache.class.getDeclaredMethod("putToDisk", Object.class, com.landawn.abacus.type.Type.class, byte[].class,
-                    int.class, int.class, boolean.class, long.class, long.class, boolean.class);
-            putToDisk.setAccessible(true);
+            final Method putToDisk = putToDiskMethod();
             final com.landawn.abacus.type.Type<byte[]> byteArrayType = com.landawn.abacus.type.Type.of(byte[].class);
 
             failRemove.set(true);
@@ -4654,7 +4977,7 @@ class AbstractOffHeapCacheTest {
             for (final String key : List.of("sameSize", "otherSize")) {
                 // liveTime=0 makes Entry creation throw AFTER the store write has overwritten the prior's bytes.
                 final java.lang.reflect.InvocationTargetException failure = assertThrows(java.lang.reflect.InvocationTargetException.class,
-                        () -> putToDisk.invoke(cache, key, byteArrayType, new byte[] { 7, 7, 7 }, 0, 3, false, 0L, 60_000L, true));
+                        () -> putToDisk.invoke(cache, key, byteArrayType, new byte[] { 7, 7, 7 }, 0L, 60_000L, true));
                 org.junit.jupiter.api.Assertions.assertInstanceOf(IllegalArgumentException.class, failure.getCause(), key);
                 assertTrue(java.util.Arrays.stream(failure.getCause().getSuppressed()).anyMatch(s -> "simulated store Error".equals(s.getMessage())),
                         "the store Error must be attached to the original failure: " + key);
@@ -4727,13 +5050,11 @@ class AbstractOffHeapCacheTest {
                 }
             });
 
-            final Method putToDisk = AbstractOffHeapCache.class.getDeclaredMethod("putToDisk", Object.class, com.landawn.abacus.type.Type.class, byte[].class,
-                    int.class, int.class, boolean.class, long.class, long.class, boolean.class);
-            putToDisk.setAccessible(true);
+            final Method putToDisk = putToDiskMethod();
             failRemove.set(true);
 
             final java.lang.reflect.InvocationTargetException failure = assertThrows(java.lang.reflect.InvocationTargetException.class,
-                    () -> putToDisk.invoke(cache, "k", com.landawn.abacus.type.Type.of(byte[].class), new byte[] { 7, 7, 7 }, 0, 3, false, 0L, 60_000L, true));
+                    () -> putToDisk.invoke(cache, "k", com.landawn.abacus.type.Type.of(byte[].class), new byte[] { 7, 7, 7 }, 0L, 60_000L, true));
             org.junit.jupiter.api.Assertions.assertInstanceOf(IllegalArgumentException.class, failure.getCause());
             final List<String> suppressed = java.util.Arrays.stream(failure.getCause().getSuppressed()).map(Throwable::getMessage).toList();
             assertTrue(suppressed.contains("simulated store Error") && suppressed.contains("simulated orphan-set growth OOM"), suppressed.toString());
@@ -4795,14 +5116,12 @@ class AbstractOffHeapCacheTest {
                 }
             });
 
-            final Method putToDisk = AbstractOffHeapCache.class.getDeclaredMethod("putToDisk", Object.class, com.landawn.abacus.type.Type.class, byte[].class,
-                    int.class, int.class, boolean.class, long.class, long.class, boolean.class);
-            putToDisk.setAccessible(true);
+            final Method putToDisk = putToDiskMethod();
             failRemove.set(true);
 
             // A zero live time makes the entry creation throw after the store write succeeded.
-            final java.lang.reflect.InvocationTargetException failure = assertThrows(java.lang.reflect.InvocationTargetException.class, () -> putToDisk
-                    .invoke(cache, "fresh", com.landawn.abacus.type.Type.of(byte[].class), new byte[] { 7, 7, 7 }, 0, 3, false, 0L, 60_000L, true));
+            final java.lang.reflect.InvocationTargetException failure = assertThrows(java.lang.reflect.InvocationTargetException.class,
+                    () -> putToDisk.invoke(cache, "fresh", com.landawn.abacus.type.Type.of(byte[].class), new byte[] { 7, 7, 7 }, 0L, 60_000L, true));
             org.junit.jupiter.api.Assertions.assertInstanceOf(IllegalArgumentException.class, failure.getCause());
 
             final Throwable[] suppressed = failure.getCause().getSuppressed();
@@ -5024,7 +5343,7 @@ class AbstractOffHeapCacheTest {
         final AtomicInteger promotionCopies = new AtomicInteger();
 
         final AbstractOffHeapCache<String, byte[]> cache = new AbstractOffHeapCache<>(1, AbstractOffHeapCache.DEFAULT_MAX_BLOCK_SIZE, 0, 60_000L, 60_000L,
-                AbstractOffHeapCache.DEFAULT_VACATING_FACTOR, 0, null, null, store, false, (ap, size, readMs) -> true, (k, v, s) -> 2,
+                AbstractOffHeapCache.DEFAULT_VACATING_FACTOR, null, null, store, false, (ap, size, readMs) -> true, (k, v, s) -> 2,
                 com.landawn.abacus.logging.LoggerFactory.getLogger(AbstractOffHeapCacheTest.class)) {
             private final byte[] mem = new byte[SEGMENT_SIZE];
 
@@ -5113,7 +5432,7 @@ class AbstractOffHeapCacheTest {
         final AtomicInteger promotionCopies = new AtomicInteger();
 
         final AbstractOffHeapCache<String, byte[]> cache = new AbstractOffHeapCache<>(1, AbstractOffHeapCache.DEFAULT_MAX_BLOCK_SIZE, 0, 60_000L, 60_000L,
-                AbstractOffHeapCache.DEFAULT_VACATING_FACTOR, 0, null, null, store, false, (ap, size, readMs) -> {
+                AbstractOffHeapCache.DEFAULT_VACATING_FACTOR, null, null, store, false, (ap, size, readMs) -> {
                     if (testerCalls.incrementAndGet() == 1) {
                         // The first reader pauses here, after reading the disk bytes.
                         firstReaderInPredicate.countDown();
@@ -5544,24 +5863,36 @@ class AbstractOffHeapCacheTest {
      * freed: with 25 expired entries of 128, it swept those 25 and then evicted 20 live ones. The
      * expired entries now count toward the share.
      */
-    @Test
-    void vacateCountsSweptExpiredEntriesTowardItsShare() throws Exception {
+    @ParameterizedTest
+    @ValueSource(ints = { 24, 25 })
+    void vacateCountsSweptExpiredEntriesTowardItsShare(final int expired) throws Exception {
         final OffHeapCache<String, byte[]> cache = OffHeapCache.<String, byte[]> builder().capacityInMB(1).evictDelay(0).vacatingFactor(0.2f).build();
         try {
-            // 25 expired and 103 live 8192-byte entries fill the 1 MB segment; 20% of 128 is 25.
-            for (int i = 0; i < 25; i++) {
+            // A full segment has 128 slots. The 20% target is 25 entries, so a sweep can fall one short.
+            for (int i = 0; i < expired; i++) {
                 assertTrue(cache.put("exp-" + i, new byte[8192], 10_000L, 10_000L));
                 setActivityTime(entriesOf(cache).get("exp-" + i).activityPrint, "createdTime", 0L);
             }
-            for (int i = 0; i < 103; i++) {
+            for (int i = 0; i < 128 - expired; i++) {
                 assertTrue(cache.put("live-" + i, new byte[8192], 600_000L, 600_000L));
             }
 
+            final AbstractOffHeapCache.Entry<byte[]> survivor = entriesOf(cache).get("live-0");
+            if (expired < 25) {
+                setActivityTime(entriesOf(cache).get("live-103").activityPrint, "lastAccessTime", System.currentTimeMillis() - 20_000);
+            }
+            final ActivityPrint activity = Mockito.spy(survivor.activityPrint);
+            setEntryActivityPrint(survivor, activity);
             assertFalse(cache.put("trigger", new byte[8192]), "the segment is full: this put fails and schedules a vacate");
             final AtomicBoolean vacating = vacatingGateOf(cache);
             awaitCondition("vacate pass finished", () -> !vacating.get());
 
-            assertEquals(25L, cache.stats().evictionCount(), "the 25 swept expired entries already make up the share");
+            if (expired == 25) {
+                verify(activity, Mockito.never()).getAccessCount(); // No candidate snapshot once expiry meets the target.
+            } else {
+                assertFalse(cache.containsKey("live-103"), "only the oldest live entry should fill the shortfall");
+            }
+            assertEquals(25L, cache.stats().evictionCount());
             assertEquals(103, cache.size());
             for (int i = 0; i < 103; i++) {
                 assertNotNull(cache.getOrNull("live-" + i), "live entry must be preserved: live-" + i);

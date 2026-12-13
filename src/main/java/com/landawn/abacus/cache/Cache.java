@@ -23,35 +23,42 @@ import com.landawn.abacus.util.Properties;
 import com.landawn.abacus.util.u.Optional;
 
 /**
- * The core interface for all cache implementations in the Abacus framework.
- * Defines the contract for caching systems, providing both synchronous
- * and asynchronous operations, configurable expiration policies, and property management.
- * Implementations may load missing values or suppress backend failures on reads, and may reject
- * enumeration operations. Consult the selected implementation before depending on these behaviors.
+ * A key-value cache with synchronous and asynchronous access. For portable behavior,
+ * use non-null keys and values. A read can trigger a loader, and a miss can also represent
+ * a backend failure if the implementation suppresses it. Check the implementation's
+ * expiration policy and the scope of {@link #clear()} before sharing storage.
  *
- * <p>Key features:
- * <ul>
- * <li>Synchronous and asynchronous operations</li>
- * <li>Time-to-live (TTL) and idle timeout support</li>
- * <li>Optional-based API for null-safe operations</li>
- * <li>Property bag for custom configuration</li>
- * <li>An explicit shutdown operation for retiring a cache early when its owner requires it</li>
- * </ul>
+ * <p>Built-in caches support concurrent operations. Sequences such as checking
+ * {@link #containsKey(Object)} and then writing a value can interleave with other calls.
+ * Stop submitting work and finish outstanding operations before retiring the cache with
+ * {@link #close()}.
  *
- * <p>Example usage:
+ * <p>Implementations based on {@link AbstractCache} share a bounded executor. When all workers
+ * are busy and its queue is full, an asynchronous call throws {@link RejectedExecutionException}
+ * before returning a future. Once accepted, the task reports any exception from the
+ * underlying operation through the future. Independently submitted operations may execute in any order.
+ * Wait for a write to complete before submitting a read that depends on it. A task
+ * receives the original key and value references, so keep them stable while it runs.
+ * Avoid waiting for nested asynchronous cache calls from these workers. If all workers
+ * block, queued operations cannot start.
+ *
+ * <p>Keep the original future when adding a callback. By default, a call such as
+ * {@code future.thenRunAsync(...)} submits another task to the same executor. Rejection of
+ * that callback leaves the original operation in progress or already completed. Check the
+ * original future before deciding whether to retry a write or removal.
+ *
+ * <p>Example usage
  * <pre>{@code
- * Cache<String, User> cache = CacheFactory.createLocalCache(1000, 60000);
- * 
- * // Synchronous operations
- * cache.put("user:123", user);
- * Optional<User> cached = cache.get("user:123");
- * 
- * // Asynchronous operations
- * ContinuableFuture<Boolean> future = cache.asyncPut("user:456", anotherUser);
- * future.thenRunAsync(success -> System.out.println("Cached: " + success));
- * 
- * // Custom expiration
- * cache.put("temp:data", data, 5000, 2000);   // 5s TTL, 2s idle timeout
+ * Cache<String, String> cache = CacheFactory.createLocalCache(1000, 60_000);
+ * try {
+ *     ContinuableFuture<Boolean> write = cache.asyncPut("color", "blue", 5000, 2000);
+ *     if (write.get()) {
+ *         // The entry can still expire or be evicted between the write and read.
+ *         String color = cache.get("color").orElse("unknown");
+ *     }
+ * } finally {
+ *     cache.close();
+ * }
  * }</pre>
  *
  * @param <K> the key type
@@ -63,18 +70,17 @@ import com.landawn.abacus.util.u.Optional;
 public interface Cache<K, V> {
 
     /**
-     * Default time-to-live for cache entries: 3 hours (in milliseconds).
-     * It is the default of {@link AbstractCache}'s no-argument constructor and of the constructors
-     * that take no explicit expiration defaults, such as {@link LocalCache#LocalCache(int, long)}. It is
-     * not universal: the off-heap cache builders default to no expiration, and {@link CaffeineCache}
-     * and {@link Ehcache} ignore per-entry expiration altogether.
+     * Default time-to-live of three hours, in milliseconds. This is the default of
+     * {@link AbstractCache}'s no-argument constructor and {@link LocalCache#LocalCache(int, long)}.
+     * The off-heap builders default to no expiration. {@link CaffeineCache} and {@link Ehcache}
+     * ignore the timing arguments to {@code put} and use their delegates' expiry policies.
      */
     long DEFAULT_LIVE_TIME = 3 * 60 * 60 * 1000L;
 
     /**
-     * Default maximum idle time for cache entries: 30 minutes (in milliseconds).
-     * Applied in the same places as {@link #DEFAULT_LIVE_TIME}; implementations that ignore
-     * {@code maxIdleTime} (such as {@link DistributedCache}) ignore it too.
+     * Default idle timeout of 30 minutes, in milliseconds. This applies to the same constructors
+     * as {@link #DEFAULT_LIVE_TIME}. Implementations such as {@link DistributedCache} ignore
+     * {@code maxIdleTime}.
      */
     long DEFAULT_MAX_IDLE_TIME = 30 * 60 * 1000L;
 
@@ -103,10 +109,10 @@ public interface Cache<K, V> {
      * user.ifPresent(u -> System.out.println("Found: " + u.getName()));
      *
      * // With default value
-     * User result = cache.get("user:123").orElse(defaultUser);
+     * User result = user.orElse(defaultUser);
      *
-     * // Chaining operations
-     * String userName = cache.get("user:123")
+     * // Reuse the same lookup when transforming its value.
+     * String userName = user
      *     .map(User::getName)
      *     .orElse("Unknown");
      * }</pre>
@@ -142,19 +148,15 @@ public interface Cache<K, V> {
      * <pre>{@code
      * Cache<String, User> cache = CacheFactory.createLocalCache(1000, 60000);
      *
-     * // Basic retrieval with null check
      * User user = cache.getOrNull("user:123");
+     * if (user == null) {
+     *     user = loadFromDatabase("user:123");
+     *     if (user != null) {
+     *         cache.put("user:123", user);
+     *     }
+     * }
      * if (user != null) {
      *     System.out.println(user.getName());
-     * }
-     *
-     * // Cache-aside with database fallback
-     * User result = cache.getOrNull("user:123");
-     * if (result == null) {
-     *     result = loadFromDatabase("user:123");
-     *     if (result != null) {
-     *         cache.put("user:123", result);
-     *     }
      * }
      * }</pre>
      *
@@ -173,13 +175,12 @@ public interface Cache<K, V> {
 
     /**
      * Stores a key-value pair in the cache using the implementation's default expiration settings.
-     * If the operation succeeds and the key already exists, its value is replaced and its
-     * expiration is reset.
+     * The backend determines whether an update resets an existing entry's expiration.
      *
      * <p><b>Behavior:</b>
      * <ul>
      * <li>A successful write overwrites any existing entry with the same key</li>
-     * <li>A successful write resets the implementation's applicable expiration counters</li>
+     * <li>Adapters with a cache-level expiration policy follow that policy on updates</li>
      * <li>May trigger eviction of other entries if cache capacity is reached</li>
      * <li>May return {@code false} when storage is rejected; backend failures may also throw</li>
      * <li>Whether a rejected write keeps a previous mapping for the key is implementation-defined:
@@ -227,6 +228,7 @@ public interface Cache<K, V> {
      *         also reject a {@code null} value. The implementation may also reject a key or configured
      *         default expiration that its backend cannot encode
      * @throws UnsupportedOperationException if the implementation or its backing client does not support writes
+     * @throws RejectedExecutionException if an off-heap cache cannot submit a pressure eviction task
      * @throws RuntimeException if the implementation propagates a backend write, serialization, or cache callback failure
      * @throws StackOverflowError if Kryo serialization (used by the Kryo-backed distributed clients and, by
      *         default, the off-heap caches) encounters a cycle made only of collections, maps, or arrays in
@@ -238,21 +240,14 @@ public interface Cache<K, V> {
 
     /**
      * Stores a key-value pair in the cache with custom expiration settings.
-     * If the write succeeds and the key already exists, its value and expiration settings are
-     * replaced; whether a rejected write keeps the previous mapping is implementation-defined, as
-     * described for {@link #put(Object, Object)}.
-     * The entry is evicted when either the TTL elapses (measured from insertion)
-     * or the idle time is exceeded (measured from last access), whichever happens first.
+     * Where supported, these settings replace the previous per-entry expiration settings.
+     * An expired entry can remain in storage until a lookup or cleanup pass reclaims it.
+     * See {@link #put(Object, Object)} for the effect of a rejected replacement.
      *
-     * <p><b>Expiration Semantics:</b>
-     * <ul>
-     * <li><b>liveTime (TTL):</b> Absolute expiration time from insertion. For implementations that
-     *     support per-entry TTL, a value {@code <= 0} means no per-entry TTL and is not rejected.</li>
-     * <li><b>maxIdleTime:</b> Expiration based on last access. Entry is removed if not accessed within this duration.
-     *     <b>Not supported by all implementations</b> — distributed caches (e.g. Memcached, Redis) typically ignore
-     *     this parameter. Check the implementing class's documentation.</li>
-     * <li>If both are set, the entry expires when either condition is met (whichever comes first).</li>
-     * </ul>
+     * <p>A positive {@code liveTime} limits the entry's age since insertion. A positive
+     * {@code maxIdleTime} limits the time since insertion or the last qualifying access.
+     * Where both limits are supported, the first one reached determines expiration.
+     * A nonpositive duration disables the corresponding per-entry limit.
      *
      * <p><b>&#9888;&#65039; Implementation-dependent expiration:</b> adapters backed by cache-level expiry
      * configuration, including {@link CaffeineCache} and {@link Ehcache}, ignore both timing
@@ -262,14 +257,14 @@ public interface Cache<K, V> {
      * <pre>{@code
      * Cache<String, User> cache = CacheFactory.createLocalCache(1000, 60000);
      *
-     * // Session with 1 hour TTL, 30 minute idle timeout
-     * cache.put("session:abc", session, 3600000, 1800000);
+     * // One hour from insertion, or 30 minutes without a read.
+     * cache.put("user:123", user, 3_600_000, 1_800_000);
      *
-     * // Temporary data with 5 second TTL, no idle timeout
-     * cache.put("temp:data", data, 5000, 0);
+     * // Five seconds from insertion, regardless of reads.
+     * cache.put("user:456", anotherUser, 5000, 0);
      *
-     * // Short-lived data that expires quickly if unused
-     * cache.put("otp:token", token, 300000, 60000);   // 5min TTL, 1min idle
+     * // Only the idle timeout applies.
+     * cache.put("user:789", thirdUser, 0, 60_000);
      * }</pre>
      *
      * @param key the cache key to store the value under; null-handling is implementation-defined (most implementations reject null)
@@ -289,6 +284,7 @@ public interface Cache<K, V> {
      *         their backend cannot encode (e.g. {@link DistributedCache} with a {@code liveTime} beyond
      *         the client's expiration range)
      * @throws UnsupportedOperationException if the implementation or its backing client does not support writes
+     * @throws RejectedExecutionException if an off-heap cache cannot submit a pressure eviction task
      * @throws RuntimeException if the implementation propagates a backend write, serialization, or cache callback failure
      * @throws StackOverflowError if Kryo serialization (used by the Kryo-backed distributed clients and, by
      *         default, the off-heap caches) encounters a cycle made only of collections, maps, or arrays in
@@ -301,14 +297,9 @@ public interface Cache<K, V> {
 
     /**
      * Removes an entry from the cache.
-     * Idempotent: removing a key that is not present has no effect and does not throw.
-     *
-     * <p><b>Behavior:</b>
-     * <ul>
-     * <li>Removes the entry if the key exists</li>
-     * <li>Does nothing if the key does not exist (no error)</li>
-     * <li>Safe to call multiple times with the same key</li>
-     * </ul>
+     * Absence alone is not an error. A backend may still issue a delete for a missing key.
+     * For example, {@link Ehcache} can invoke a configured writer on every removal, and
+     * the writer can fail even if there was no cached entry.
      *
      * <p><b>Usage Examples:</b>
      * <pre>{@code
@@ -358,9 +349,7 @@ public interface Cache<K, V> {
      *     System.out.println("User is cached");
      * }
      *
-     * if (!cache.containsKey("config:settings")) {
-     *     cache.put("config:settings", loadConfigFromFile());
-     * }
+     * // Use get() directly if you need the value. A key can disappear after this check.
      * }</pre>
      *
      * @param key the cache key to check for; null-handling is implementation-defined (most implementations reject null)
@@ -438,12 +427,13 @@ public interface Cache<K, V> {
      * <pre>{@code
      * Cache<String, User> cache = CacheFactory.createLocalCache(1000, 60000);
      *
-     * cache.asyncPut("user:123", user)
-     *      .thenRunAsync(success -> {
-     *          if (success) {
-     *              log("User cached successfully");
-     *          }
-     *      });
+     * ContinuableFuture<Boolean> write = cache.asyncPut("user:123", user);
+     * try {
+     *     write.thenRunAsync(stored -> log("Write accepted: " + stored));
+     * } catch (RejectedExecutionException callbackRejected) {
+     *     // The write was accepted. Inspect its result without submitting it again.
+     *     log("Write accepted: " + write.get());
+     * }
      * }</pre>
      *
      * @param key the cache key to store the value under; null-handling is implementation-defined (most implementations reject null)
@@ -466,14 +456,13 @@ public interface Cache<K, V> {
      * <pre>{@code
      * Cache<String, User> cache = CacheFactory.createLocalCache(1000, 60000);
      *
-     * // Session with 1 hour TTL, 30 minute idle timeout
-     * cache.asyncPut("session:abc", session, 3600000, 1800000)
-     *      .thenRunAsync(success -> log("Session cached: " + success));
+     * // One hour from insertion, or 30 minutes without a read.
+     * cache.asyncPut("user:123", user, 3_600_000, 1_800_000)
+     *      .thenRunAsync(success -> log("User cached: " + success));
      *
-     * // Short-lived temporary data. Inspect the result: a no-argument continuation would
-     * // also run when the put is rejected (the future completes normally with false).
-     * cache.asyncPut("temp:data", data, 5000, 0)
-     *      .thenRunAsync(stored -> log(stored ? "Temporary data cached for 5 seconds" : "Temporary data rejected"));
+     * // A rejected write can complete normally with false.
+     * cache.asyncPut("user:456", anotherUser, 5000, 0)
+     *      .thenRunAsync(stored -> log(stored ? "Write accepted" : "Write rejected"));
      * }</pre>
      *
      * @param key the cache key to store the value under; null-handling is implementation-defined (most implementations reject null)
@@ -493,7 +482,7 @@ public interface Cache<K, V> {
 
     /**
      * Asynchronously removes an entry from the cache.
-     * Asynchronous counterpart of {@link #remove(Object)}; idempotent.
+     * Asynchronous counterpart of {@link #remove(Object)}, with the same backend side effects.
      *
      * <p><b>Usage Examples:</b>
      * <pre>{@code
@@ -598,7 +587,10 @@ public interface Cache<K, V> {
      * not supporting {@code size()}. Cache configuration and {@link #getProperties() properties} are
      * not affected.
      *
-     * <p>May be expensive for very large caches and for distributed cache backends.
+     * <p><strong>Shared storage:</strong> {@link DistributedCache#clear()} requests a
+     * backend-wide flush, including keys outside the configured prefix. On a shared server
+     * this can delete other applications' entries. To invalidate specific keys, use
+     * {@link #remove(Object)}. A failed bulk operation can leave a partially cleared cache.
      *
      * <p><b>Usage Examples:</b>
      * <pre>{@code
@@ -635,16 +627,14 @@ public interface Cache<K, V> {
      * {@link #keySet()} or {@link #size()} on {@link Ehcache}, keeps throwing
      * {@link UnsupportedOperationException} after shutdown. The asynchronous operations of
      * implementations based on {@link AbstractCache} report the closed state through their returned
-     * future instead of throwing. This method is expected to be idempotent —
-     * calling it more than once has no additional effect.
+     * future if submission succeeds. Repeated calls after a successful close have no additional
+     * effect. Concurrent calls may return before the caller performing cleanup finishes.
      *
-     * <p><b>Typical resource cleanup:</b>
-     * <ul>
-     * <li>Releases cached entries and associated memory</li>
-     * <li>Stops background eviction threads (if any)</li>
-     * <li>Closes connections to remote cache servers (for distributed caches)</li>
-     * <li>Releases file handles or other system resources</li>
-     * </ul>
+     * <p>Check ownership before sharing a backend. {@link LocalCache} closes its pool,
+     * including a caller-supplied pool. {@link CaffeineCache} invalidates all delegate entries,
+     * while {@link Ehcache} only detaches its delegate. {@link DistributedCache} disconnects
+     * the client and leaves server entries in place. Off-heap caches release their native
+     * storage and close any supplied {@link OffHeapStore}.
      *
      * <p><b>Usage Examples:</b>
      * <pre>{@code
@@ -664,9 +654,10 @@ public interface Cache<K, V> {
     void close() throws IllegalStateException, RuntimeException;
 
     /**
-     * Returns whether the cache has entered its closed state. Once closed, the cache cannot be reopened.
-     * A rejected {@link #close()} call may leave it open; a cleanup failure after closure takes effect
-     * may leave it closed even though {@code close()} threw an exception.
+     * Returns whether the cache has entered its closed state. A concurrent close can make
+     * a {@code false} result stale before the next operation. Once closed, the cache cannot
+     * be reopened. A rejected {@link #close()} call may leave it open. A cleanup failure after
+     * closure takes effect may leave it closed even though {@code close()} threw an exception.
      *
      * <p><b>Usage Examples:</b>
      * <pre>{@code
@@ -754,7 +745,7 @@ public interface Cache<K, V> {
      *
      * // Update returns the old value
      * String oldDescription = cache.setProperty("description", "Updated description");
-     * // oldDescription == "User cache for session data"
+     * assert "User cache for session data".equals(oldDescription);
      *
      * // First set returns null
      * String prev = cache.setProperty("newProperty", "value");   // prev is null

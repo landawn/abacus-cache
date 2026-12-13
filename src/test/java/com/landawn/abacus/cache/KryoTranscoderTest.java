@@ -16,19 +16,21 @@ import static org.junit.jupiter.api.Assertions.assertTimeoutPreemptively;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
 import java.io.IOException;
-import java.io.InputStream;
 import java.io.NotSerializableException;
 import java.io.OutputStream;
 import java.io.Serializable;
 import java.lang.reflect.Constructor;
 import java.lang.reflect.InvocationTargetException;
 import java.nio.charset.StandardCharsets;
+import java.sql.Timestamp;
 import java.time.Duration;
+import java.time.Instant;
 import java.util.Arrays;
 import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.Random;
+import java.util.UUID;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicReference;
 import java.util.regex.Matcher;
@@ -94,6 +96,20 @@ class KryoTranscoderTest {
         }
 
         @Test
+        void unusedTranscodersAndEmptyReadsSkipTheSharedRegistrationCheck() {
+            try (MockedStatic<CacheKryo> codecs = Mockito.mockStatic(CacheKryo.class, Mockito.CALLS_REAL_METHODS)) {
+                final KryoTranscoder<String> transcoder = new KryoTranscoder<>();
+                assertNull(transcoder.decode(null));
+                assertNull(transcoder.decode(new CachedData(0, new byte[0], 100)));
+                codecs.verifyNoInteractions();
+
+                final CachedData value = transcoder.encode("cached");
+                assertEquals("cached", transcoder.decode(value));
+                codecs.verify(CacheKryo::sharedParser, Mockito.times(2));
+            }
+        }
+
+        @Test
         void missingKryoIsAnActionableConfigurationFailure() {
             try (MockedStatic<ParserFactory> parsers = Mockito.mockStatic(ParserFactory.class)) {
                 parsers.when(ParserFactory::isKryoParserAvailable).thenReturn(false);
@@ -105,7 +121,7 @@ class KryoTranscoderTest {
 
         @Test
         void missingKryoStillProducesActionableErrorsOnRepeatedConstruction() throws Exception {
-            final ClassLoader loader = new KryoHidingClassLoader(getClass().getClassLoader());
+            final ClassLoader loader = new IsolatedCacheClassLoader(false);
             final Class<?> type = Class.forName(KryoTranscoder.class.getName(), false, loader);
             final Constructor<?> defaultConstructor = type.getConstructor();
             final Constructor<?> sizedConstructor = type.getConstructor(int.class);
@@ -125,6 +141,39 @@ class KryoTranscoderTest {
 
     @Nested
     class Encoding {
+
+        @Test
+        void defaultParserPreservesTimestampPrecisionAndUuidsAtAnyDepth() {
+            final KryoTranscoder<Object> transcoder = new KryoTranscoder<>();
+            final UUID id = UUID.fromString("01234567-89ab-cdef-8123-456789abcdef");
+            assertEquals(id, transcoder.decode(transcoder.encode(id)));
+
+            for (final Instant instant : List.of(Instant.EPOCH, Instant.ofEpochSecond(0, 1), Instant.ofEpochSecond(-1, 999_999_999),
+                    Instant.ofEpochSecond(1_800_000_000, 123_456_789))) {
+                final Timestamp timestamp = Timestamp.from(instant);
+                assertEquals(timestamp, transcoder.decode(transcoder.encode(timestamp)));
+                final Object[] values = { timestamp, id, "after" };
+                assertArrayEquals(values, (Object[]) transcoder.decode(transcoder.encode(values)));
+            }
+        }
+
+        @Test
+        void defaultParserReadsLegacyMillisecondTimestampsWithoutConsumingTheNextField() {
+            final KryoParser parser = ParserFactory.createKryoParser();
+            final KryoTranscoder<Object> configured = new KryoTranscoder<>(parser);
+            final KryoTranscoder<Object> defaults = new KryoTranscoder<>();
+
+            for (final long millis : new long[] { -1, 0, 128, 1_800_000_000_123L }) {
+                final Object[] values = { new Timestamp(millis), "after" };
+                final byte[] bytes = parser.encode(values);
+                assertArrayEquals(bytes, defaults.encode(values).getData());
+                assertArrayEquals(values, (Object[]) defaults.decode(new CachedData(0, bytes, CachedData.MAX_SIZE)));
+            }
+
+            // A supplied parser must keep its chosen format, even where the cache default differs.
+            final Timestamp precise = Timestamp.from(Instant.ofEpochSecond(-1, 999_999_999));
+            assertArrayEquals(parser.encode(precise), configured.encode(precise).getData());
+        }
 
         @Test
         void encodedBytesRemainCompatibleWithTheConfiguredParser() {
@@ -250,9 +299,9 @@ class KryoTranscoderTest {
             assertNull(tx.decode(cd));
         }
 
-        /** Sweep of counter-shaped payloads: every one must fail as a KryoException, never as an Error or other type. */
+        /** With the default registrations these samples must fail without leaking an Error. */
         @Test
-        void decodeForeignCounterPayloadSweepAlwaysKryoException() {
+        void defaultRegistrationsRejectSampledCountersWithKryoException() {
             final KryoTranscoder<Object> tx = new KryoTranscoder<>();
 
             for (int i = 0; i < 10_000; i++) {
@@ -265,9 +314,22 @@ class KryoTranscoderTest {
             assertThrows(com.esotericsoftware.kryo.KryoException.class, () -> tx.decode(maxCounter));
         }
 
+        @Test
+        void customRegistrationCanProduceAValidAsciiCounter() {
+            final KryoParser parser = ParserFactory.createKryoParser();
+            // Kryo reserves two class tags and zigzag-encodes 25 as 50 (ASCII '2').
+            // A digit-only filter would reject a valid value written by this same parser.
+            parser.register(int.class, '4' - 2);
+            final KryoTranscoder<Integer> tx = new KryoTranscoder<>(parser);
+            final CachedData data = tx.encode(25);
+
+            assertEquals(0, data.getFlags());
+            assertArrayEquals("42".getBytes(StandardCharsets.US_ASCII), data.getData());
+            assertEquals(25, tx.decode(data));
+        }
+
         /**
-         * Regression test: decoding a memcached counter's ASCII digits (a payload not written by this
-         * transcoder) must fail with the documented {@link com.esotericsoftware.kryo.KryoException}.
+         * With the default registrations these Memcached counters fail to decode.
          * Values starting with '6' or '9' previously leaked an {@link InstantiationError} from Kryo's
          * generated constructor accessor (the digit resolves to the abstract InputStream/OutputStream).
          */
@@ -352,6 +414,18 @@ class KryoTranscoderTest {
     class SizeLimits {
 
         @Test
+        void directDecodeChecksTheReadersLimitBeforeDeserialization() {
+            final CachedData payload = new KryoTranscoder<String>().encode("value");
+            final int size = payload.getData().length;
+            assertEquals("value", new KryoTranscoder<String>(size).decode(payload));
+
+            final KryoParser parser = Mockito.mock(KryoParser.class);
+            final KryoTranscoder<String> reader = new KryoTranscoder<>(size - 1, parser);
+            assertThrows(IllegalArgumentException.class, () -> reader.decode(payload));
+            Mockito.verifyNoInteractions(parser);
+        }
+
+        @Test
         void customSerializerBytesAndExactSizeBoundaryArePreserved() {
             final KryoParser parser = ParserFactory.createKryoParser();
             parser.register(ChunkedPayload.class, new Serializer<ChunkedPayload>() {
@@ -400,6 +474,8 @@ class KryoTranscoderTest {
 
             // One extra byte past maxSize must be rejected.
             assertThrows(IllegalArgumentException.class, () -> stream.write(1));
+            assertNull(activeChunkField.get(stream), "A rejected payload must release its chunks even if a serializer ignores the failure");
+            assertThrows(IllegalArgumentException.class, () -> stream.write(2));
 
             // A single multi-chunk write after an initial byte write must cap the newly allocated
             // activeChunk at the exact remaining budget (10_000 - 8192 = 1808) rather than over-allocating.
@@ -410,6 +486,31 @@ class KryoTranscoderTest {
             cappedStream.write(tenK, 1, tenK.length - 1);
             assertEquals(1808, ((byte[]) activeChunkField.get(cappedStream)).length);
             assertArrayEquals(tenK, (byte[]) toByteArray.invoke(cappedStream));
+        }
+
+        @Test
+        void shortFlushAtAGrowthBoundaryDoesNotReserveAnotherMegabyte() throws Exception {
+            final int boundary = 1024 * 1024;
+            final byte[] bytes = new byte[boundary + 3];
+            new Random(9).nextBytes(bytes);
+            final KryoParser parser = Mockito.mock(KryoParser.class);
+            Mockito.doAnswer(invocation -> {
+                final OutputStream stream = invocation.getArgument(2);
+                for (int offset = 0; offset < boundary; offset += 8192) {
+                    stream.write(bytes, offset, 8192);
+                }
+
+                stream.write(bytes, boundary, 2);
+                final java.lang.reflect.Field activeChunk = stream.getClass().getDeclaredField("activeChunk");
+                activeChunk.setAccessible(true);
+                assertEquals(2, ((byte[]) activeChunk.get(stream)).length);
+                // A custom serializer can flush early and then continue.
+                stream.write(bytes[boundary + 2]);
+                assertTrue(((byte[]) activeChunk.get(stream)).length <= 8192);
+                return null;
+            }).when(parser).serialize(ArgumentMatchers.any(), ArgumentMatchers.any(KryoSerConfig.class), ArgumentMatchers.any(OutputStream.class));
+
+            assertArrayEquals(bytes, new KryoTranscoder<>(parser).encode("value").getData());
         }
 
         /**
@@ -484,6 +585,7 @@ class KryoTranscoderTest {
         void wrappedRejectionCarriesTheWrappersSuppressedFailures() {
             final KryoParser parser = ParserFactory.createKryoParser();
             final IllegalStateException closeFailure = new IllegalStateException("close failure");
+            final IllegalStateException outerFailure = new IllegalStateException("outer cleanup failure");
             parser.register(ChunkedPayload.class, new Serializer<ChunkedPayload>() {
                 @Override
                 public void write(final Kryo kryo, final Output output, final ChunkedPayload object) {
@@ -492,8 +594,12 @@ class KryoTranscoderTest {
                         output.flush();
                     } catch (final RuntimeException rejection) {
                         final KryoException wrapper = new KryoException(rejection);
+                        // A cleanup retry can report the original rejection again. Unwrapping must skip that reference.
+                        wrapper.addSuppressed(rejection);
                         wrapper.addSuppressed(closeFailure);
-                        throw wrapper;
+                        final KryoException outer = new KryoException(wrapper);
+                        outer.addSuppressed(outerFailure);
+                        throw outer;
                     }
                 }
 
@@ -505,7 +611,7 @@ class KryoTranscoderTest {
 
             final IllegalArgumentException e = assertThrows(IllegalArgumentException.class,
                     () -> new KryoTranscoder<>(64, parser).encode(new ChunkedPayload()));
-            assertArrayEquals(new Throwable[] { closeFailure }, e.getSuppressed());
+            assertArrayEquals(new Throwable[] { outerFailure, closeFailure }, e.getSuppressed());
         }
 
         /**
@@ -673,11 +779,15 @@ class KryoTranscoderTest {
         void nullValueIoFailureRetainsItsCauseAndDescriptiveType() throws Exception {
             final KryoParser parser = Mockito.mock(KryoParser.class);
             final IOException failure = new IOException("serializer I/O failed");
-            Mockito.doThrow(new UncheckedIOException(failure))
+            final UncheckedIOException wrapper = new UncheckedIOException(failure);
+            final IOException cleanup = new IOException("serializer close failed");
+            wrapper.addSuppressed(cleanup);
+            Mockito.doThrow(wrapper)
                     .when(parser)
                     .serialize(ArgumentMatchers.isNull(), ArgumentMatchers.any(KryoSerConfig.class), ArgumentMatchers.any(OutputStream.class));
             final KryoException error = assertThrows(KryoException.class, () -> new KryoTranscoder<>(parser).encode(null));
             assertSame(failure, error.getCause());
+            assertArrayEquals(new Throwable[] { cleanup }, error.getSuppressed());
             assertTrue(error.getMessage().contains("type null"));
         }
 
@@ -796,41 +906,6 @@ class KryoTranscoderTest {
             }
         }, 50_001);
         return parser;
-    }
-
-    /** Reload the Abacus classes so ParserFactory's once-per-loader optional dependency probe runs again. */
-    private static final class KryoHidingClassLoader extends ClassLoader {
-        KryoHidingClassLoader(final ClassLoader parent) {
-            super(parent);
-        }
-
-        @Override
-        protected Class<?> loadClass(final String name, final boolean resolve) throws ClassNotFoundException {
-            if (name.startsWith("com.esotericsoftware.")) {
-                throw new ClassNotFoundException(name);
-            }
-            if (!name.startsWith("com.landawn.abacus.")) {
-                return super.loadClass(name, resolve);
-            }
-            synchronized (getClassLoadingLock(name)) {
-                Class<?> type = findLoadedClass(name);
-                if (type == null) {
-                    try (InputStream input = getParent().getResourceAsStream(name.replace('.', '/') + ".class")) {
-                        if (input == null) {
-                            throw new ClassNotFoundException(name);
-                        }
-                        final byte[] bytes = input.readAllBytes();
-                        type = defineClass(name, bytes, 0, bytes.length);
-                    } catch (final IOException e) {
-                        throw new ClassNotFoundException(name, e);
-                    }
-                }
-                if (resolve) {
-                    resolveClass(type);
-                }
-                return type;
-            }
-        }
     }
 
     public static final class PayloadHolder {
