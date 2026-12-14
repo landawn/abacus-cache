@@ -14,6 +14,8 @@ import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.ArgumentMatchers.anyInt;
+import static org.mockito.ArgumentMatchers.anyLong;
+import static org.mockito.ArgumentMatchers.eq;
 import static org.mockito.Mockito.doAnswer;
 import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.mockConstruction;
@@ -534,6 +536,26 @@ class SpyMemcachedBatchTest {
         }
     }
 
+    @ParameterizedTest
+    @ValueSource(booleans = { false, true })
+    void bulkReadUsesTheFailureStatusEvenWhenTheOperationHasNoErrorFlag(final boolean timeout) {
+        final StatusCode code = timeout ? StatusCode.TIMEDOUT : StatusCode.ERR_INTERNAL;
+        final String message = timeout ? "deadline expired" : "SERVER_ERROR busy";
+        doAnswer(call -> {
+            final Map<MemcachedNode, Operation> nodes = call.getArgument(0);
+            final OperationCallback callback = nodes.get(a).getCallback();
+            callback.receivedStatus(new OperationStatus(false, message, code));
+            callback.complete();
+            return null;
+        }).when(connection).addOperations(any());
+
+        final Future<?> read = client.asyncGetBulk("a", "b");
+        final ExecutionException failure = assertThrows(ExecutionException.class, read::get);
+        assertEquals(timeout ? TimeoutException.class : OperationException.class, failure.getCause().getClass());
+        assertTrue(failure.getCause().getMessage().contains(message));
+        assertFalse(read.isCancelled());
+    }
+
     @Test
     void timeoutReportedByRedistributedBulkReadRetainsItsType() {
         doAnswer(call -> {
@@ -749,6 +771,57 @@ class SpyMemcachedBatchTest {
     }
 
     @Test
+    void bulkDecodeFailureAfterTheLastNodeReplySurvivesBothGetVariants() throws Exception {
+        doAnswer(call -> {
+            final Map<MemcachedNode, Operation> nodes = call.getArgument(0);
+            reply(nodes.get(a), "END");
+            return null;
+        }).when(connection).addOperations(any());
+
+        final ExecutionException failure = new ExecutionException(new IllegalArgumentException("invalid value"));
+        try (var drivers = mockConstruction(BulkGetFuture.class, (driver, context) -> {
+            when(driver.isDone()).thenReturn(true);
+            when(driver.get(anyLong(), eq(TimeUnit.NANOSECONDS))).thenThrow(failure);
+            when(driver.get()).thenThrow(failure);
+        })) {
+            final Future<?> read = client.asyncGetBulk("a");
+            assertSame(failure, assertThrows(ExecutionException.class, () -> read.get(1, TimeUnit.SECONDS)));
+
+            // The synchronous hook also exposes the untimed get on the tracked driver.
+            assertSame(failure.getCause(), assertThrows(IllegalArgumentException.class, () -> client.getBulk("a")));
+            assertSame(failure, assertThrows(ExecutionException.class, synchronousRequest::get));
+            verify(drivers.constructed().getLast()).get();
+        }
+    }
+
+    @ParameterizedTest
+    @ValueSource(booleans = { false, true })
+    void bulkCancellationReachesEveryQueuedOperationEvenWhenTheDriverFails(final boolean throwsOnCancel) {
+        final AtomicReference<Map<MemcachedNode, Operation>> queued = new AtomicReference<>();
+        doAnswer(call -> {
+            queued.set(call.getArgument(0));
+            return null;
+        }).when(connection).addOperations(any());
+
+        try (var drivers = mockConstruction(BulkGetFuture.class)) {
+            final Future<?> read = client.asyncGetBulk("a", "b");
+            final var driver = drivers.constructed().getFirst();
+            if (throwsOnCancel) {
+                final IllegalStateException failure = new IllegalStateException("cancel callback failed");
+                when(driver.cancel(true)).thenThrow(failure);
+                assertSame(failure, assertThrows(IllegalStateException.class, () -> read.cancel(true)));
+            } else {
+                when(driver.cancel(true)).thenReturn(false);
+                assertTrue(read.cancel(true));
+            }
+            assertTrue(queued.get().get(a).isCancelled());
+            assertTrue(queued.get().get(b).isCancelled());
+            assertTrue(read.isCancelled());
+            assertFalse(read.cancel(true));
+        }
+    }
+
+    @Test
     void bulkPollDuringFinalCallbackDoesNotReportAnUnknownTimedOutServer() throws Exception {
         doAnswer(call -> {
             final Map<MemcachedNode, Operation> nodes = call.getArgument(0);
@@ -765,9 +838,10 @@ class SpyMemcachedBatchTest {
             assertEquals(TimeoutException.class, failure.getClass());
             verify(a, never()).setContinuousTimeout(true);
             assertFalse(read.isCancelled());
-            when(driver.isDone()).thenReturn(true);
+            when(driver.isDone()).thenReturn(false, true);
             when(driver.get(0, TimeUnit.NANOSECONDS)).thenReturn(Map.of());
-            assertEquals(Map.of(), read.get(0, TimeUnit.NANOSECONDS));
+            assertEquals(Map.of(), read.get(0, TimeUnit.NANOSECONDS), "completion during the poll");
+            assertEquals(Map.of(), read.get(0, TimeUnit.NANOSECONDS), "completion before the poll");
         }
     }
 
@@ -1452,10 +1526,12 @@ class SpyMemcachedBatchTest {
     }
 
     @Test
-    void firstReplySuppressesCasDataCallbacksAfterCompletion() {
+    void casDataCallbacksAreForwardedOnlyBeforeCompletion() {
         final StoreOperation.Callback storeDelegate = mock(StoreOperation.Callback.class);
         final StoreOperation storeOp = operationFactory.store(StoreType.set, "a", 0, 60, new byte[] { 1 }, storeDelegate);
         final StoreOperation.Callback wrappedStore = (StoreOperation.Callback) storeOp.getCallback();
+        wrappedStore.gotData("a", 41L);
+        verify(storeDelegate).gotData("a", 41L);
         wrappedStore.receivedStatus(new OperationStatus(true, "STORED", StatusCode.SUCCESS));
         wrappedStore.complete();
         wrappedStore.gotData("a", 42L);
@@ -1464,10 +1540,55 @@ class SpyMemcachedBatchTest {
         final DeleteOperation.Callback deleteDelegate = mock(DeleteOperation.Callback.class);
         final DeleteOperation deleteOp = operationFactory.delete("a", deleteDelegate);
         final DeleteOperation.Callback wrappedDelete = (DeleteOperation.Callback) deleteOp.getCallback();
+        wrappedDelete.gotData(41L);
+        verify(deleteDelegate).gotData(41L);
         wrappedDelete.receivedStatus(new OperationStatus(true, "DELETED", StatusCode.SUCCESS));
         wrappedDelete.complete();
         wrappedDelete.gotData(42L);
         verify(deleteDelegate, times(0)).gotData(42L);
+    }
+
+    @Test
+    void standaloneOperationsKeepTheFirstReplyWithoutABatch() throws Exception {
+        final OperationCallback flushCallback = mock(OperationCallback.class);
+        final Operation flush = operationFactory.flush(0, flushCallback);
+        reply(flush, "OK");
+        flush.cancel();
+        verify(flushCallback).receivedStatus(any());
+        verify(flushCallback).complete();
+
+        final GetOperation.Callback callback = mock(GetOperation.Callback.class);
+        final GetOperation get = operationFactory.get(List.of("a", "b"), callback);
+        final var retries = operationFactory.clone(get);
+        assertEquals(2, retries.size());
+        for (final Operation retry : retries) {
+            reply(retry, "END");
+        }
+        ((GetOperation.Callback) get.getCallback()).gotData("a", 0, new byte[] { 1 });
+        verify(callback, never()).gotData(any(), anyInt(), any());
+        verify(callback).complete();
+    }
+
+    @ParameterizedTest
+    @ValueSource(booleans = { false, true })
+    void explicitStoreTimeoutReleasesOnlyAQueuedBuffer(final boolean writing) {
+        final StoreOperation store = operationFactory.store(StoreType.replace, "a", Integer.MAX_VALUE, Integer.MAX_VALUE, new byte[128],
+                mock(StoreOperation.Callback.class));
+        store.initialize();
+        final ByteBuffer buffer = store.getBuffer();
+        assertTrue(buffer.hasRemaining());
+        if (writing) {
+            store.writing();
+        }
+        assertFalse(store.isTimedOut(60_000L));
+        assertSame(buffer, store.getBuffer());
+        store.timeOut();
+        assertTrue(store.isTimedOut());
+        if (writing) {
+            assertSame(buffer, store.getBuffer(), "a writer may still be using the buffer");
+            store.writeComplete();
+        }
+        assertNull(store.getBuffer());
     }
 
     @Test

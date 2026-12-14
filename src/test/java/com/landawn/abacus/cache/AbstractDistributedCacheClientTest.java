@@ -46,6 +46,15 @@ class AbstractDistributedCacheClientTest {
     }
 
     @Test
+    void reporterRethrowingTheBackendFailureDoesNotAttemptSelfSuppression() {
+        final IllegalStateException failure = new IllegalStateException("shared failure");
+        AbstractDistributedCacheClient.reportFailure(failure, () -> {
+            throw failure;
+        });
+        assertEquals(0, failure.getSuppressed().length);
+    }
+
+    @Test
     void repeatedReportsOfASharedFailureKeepOnlyOneDiagnostic() {
         final IllegalStateException shared = new IllegalStateException("backend unavailable");
         final IllegalStateException diagnostic = new IllegalStateException("logger unavailable");

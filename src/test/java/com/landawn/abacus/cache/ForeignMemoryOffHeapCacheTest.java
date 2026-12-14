@@ -416,6 +416,27 @@ class ForeignMemoryOffHeapCacheTest {
         return bytes;
     }
 
+    @Test
+    void directBuffersRespectTheSubclassCopyHook() {
+        final AtomicInteger copied = new AtomicInteger();
+        final ForeignMemoryOffHeapCache<String, ByteBuffer> cache = new ForeignMemoryOffHeapCache<>(1, 0L) {
+            @Override
+            protected void copyToMemory(final long address, final byte[] bytes, final int offset, final int length) {
+                copied.addAndGet(length);
+                super.copyToMemory(address, bytes, offset, length);
+            }
+        };
+        try {
+            final ByteBuffer input = ByteBuffer.allocateDirect(8).putInt(42);
+            assertTrue(cache.put("key", input));
+            assertEquals(Integer.BYTES, copied.get());
+            assertEquals(42, cache.getOrNull("key").getInt(0));
+            assertEquals(Integer.BYTES, input.position());
+        } finally {
+            cache.close();
+        }
+    }
+
     /** Direct, read-only, single-slot, multi-slot, and empty ByteBuffers copy directly into FFM memory. */
     @Test
     void directAndReadOnlyByteBuffersRoundTripWithoutMutatingBufferState() {

@@ -908,7 +908,8 @@ class CacheFactoryTest {
             timeoutField.setAccessible(true);
 
             try (MockedConstruction<MemcachedClient> ctorIntercept = Mockito.mockConstruction(MemcachedClient.class)) {
-                for (final String provider : new String[] { "Memcached(localhost:11211,prefix:,\" 5000 \")", "Memcached(localhost:11211,\" 5000\")" }) {
+                for (final String provider : new String[] { "Memcached(localhost:11211,prefix:,\" 5000 \")", "Memcached(localhost:11211,\" 5000\")",
+                        "Memcached(localhost:11211,\"5000 \")" }) {
                     final Cache<String, Object> cache = CacheFactory.createCache(provider);
                     try {
                         assertEquals(5000L, timeoutField.getLong(distributedClient(cache)), provider);
@@ -1038,6 +1039,13 @@ class CacheFactoryTest {
 
                 parser.when(() -> TypeAttrParser.parse("no-result")).thenReturn(null);
                 assertThrows(IllegalArgumentException.class, () -> CacheFactory.createCache("no-result"));
+
+                final TypeAttrParser missingTimeout = Mockito.mock(TypeAttrParser.class);
+                Mockito.when(missingTimeout.getClassName()).thenReturn("Memcached");
+                Mockito.when(missingTimeout.getParameters()).thenReturn(new String[] { "localhost:11211", "prefix:", null });
+                parser.when(() -> TypeAttrParser.parse("missing-timeout")).thenReturn(missingTimeout);
+                assertTrue(assertThrows(IllegalArgumentException.class, () -> CacheFactory.createCache("missing-timeout")).getMessage()
+                        .contains("Invalid timeout parameter"));
 
                 final TypeAttrParser unnamed = Mockito.mock(TypeAttrParser.class);
                 Mockito.when(unnamed.getClassName()).thenReturn("");

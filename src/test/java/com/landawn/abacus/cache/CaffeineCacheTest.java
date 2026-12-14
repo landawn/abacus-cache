@@ -991,11 +991,12 @@ class CaffeineCacheTest {
         }
     }
 
-    @Test
+    @ParameterizedTest
+    @ValueSource(booleans = { false, true })
     @SuppressWarnings("unchecked")
-    void failedPutInOpenCacheDoesNotTriggerCleanup() {
+    void failedPutInOpenCacheDoesNotTriggerCleanup(final boolean invalidateOnClose) {
         final com.github.benmanes.caffeine.cache.Cache<String, String> delegate = mock(com.github.benmanes.caffeine.cache.Cache.class);
-        final CaffeineCache<String, String> cache = new CaffeineCache<>(delegate);
+        final CaffeineCache<String, String> cache = new CaffeineCache<>(delegate, invalidateOnClose);
         final IllegalArgumentException failure = new IllegalArgumentException("invalid weight");
         Mockito.doThrow(failure).when(delegate).put("k", "v");
         try {

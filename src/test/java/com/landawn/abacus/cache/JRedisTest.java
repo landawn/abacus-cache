@@ -382,19 +382,29 @@ class JRedisTest {
         verify(shards.get(1)).flushAll();
     }
 
-    @Test
+    @ParameterizedTest
+    @ValueSource(booleans = { false, true })
     @ResourceLock(LogCapture.RESOURCE)
-    void flushAllStopsAfterConcurrentDisconnectWithoutReportingUnattemptedShards() {
+    void flushAllStopsAfterConcurrentDisconnectWithoutReportingUnattemptedShards(final boolean shardFailed) {
         final JRedis<Object> sharded = newShardedCache("h1:6379,h2:6379,h3:6379,h4:6379");
+        final JedisException backendFailure = new JedisException("shard failed while disconnecting");
         when(shards.get(0).flushAll()).thenAnswer(call -> {
             final Thread closing = Thread.startVirtualThread(sharded::disconnect);
             assertTrue(closing.join(Duration.ofSeconds(5)));
+            if (shardFailed) {
+                throw backendFailure;
+            }
             return "OK";
         });
         try (LogCapture logs = new LogCapture(JRedis.class, Level.WARN)) {
-            final IllegalStateException failure = assertThrows(IllegalStateException.class, sharded::flushAll);
-            assertEquals(0, failure.getSuppressed().length);
-            assertTrue(logs.messages().isEmpty());
+            if (shardFailed) {
+                assertSame(backendFailure, assertThrows(JedisException.class, sharded::flushAll));
+                assertEquals(List.of("Redis flushAll() failure on shard index 0"), logs.messages());
+            } else {
+                final IllegalStateException failure = assertThrows(IllegalStateException.class, sharded::flushAll);
+                assertEquals(0, failure.getSuppressed().length);
+                assertTrue(logs.messages().isEmpty());
+            }
         }
         for (final RedisClient shard : shards.subList(1, shards.size())) {
             verify(shard, never()).flushAll();
@@ -886,6 +896,10 @@ class JRedisTest {
         assertEquals(1, invocationCount(shard1, "mget"));
         assertEquals(0, invocationCount(shard1, "get"));
         Mockito.verify(shard1).mget(new byte[][] { utf8(shard1Key) });
+
+        assertEquals(java.util.Map.of(shard0Keys.getFirst(), "v0"), sharded.getBulk(shard0Keys));
+        assertEquals(2, invocationCount(shard0, "mget"));
+        assertEquals(1, invocationCount(shard1, "mget"), "a shard with no keys must not receive an empty request");
     }
 
     @ParameterizedTest

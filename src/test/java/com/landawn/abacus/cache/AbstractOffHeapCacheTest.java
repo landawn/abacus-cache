@@ -242,6 +242,32 @@ class AbstractOffHeapCacheTest {
         }
 
         @Test
+        void shutdownBeforeMaintenanceStartsClosesTheStoreExactlyOnce() throws Exception {
+            Class.forName(OffHeapCache.class.getName());
+            final Runtime runtime = mock(Runtime.class);
+            final OffHeapStore<String> store = mock(OffHeapStore.class);
+            // Model shutdown immediately after registration, before the constructor
+            // can publish the scheduled task. The JVM cannot retain the test hook.
+            Mockito.doAnswer(call -> {
+                call.<Thread> getArgument(0).run();
+                return null;
+            }).when(runtime).addShutdownHook(any(Thread.class));
+
+            try (MockedStatic<Runtime> runtimes = Mockito.mockStatic(Runtime.class)) {
+                runtimes.when(Runtime::getRuntime).thenReturn(runtime);
+                final OffHeapCache<String, byte[]> cache = OffHeapCache.<String, byte[]> builder()
+                        .capacityInMB(1)
+                        .evictDelay(60_000)
+                        .offHeapStore(store)
+                        .build();
+                assertTrue(cache.isClosed());
+                assertThrows(IllegalStateException.class, () -> cache.put("key", new byte[1]));
+                cache.close();
+                verify(store).close();
+            }
+        }
+
+        @Test
         void nativeCopyHooksRejectNullArraysBeforeCopying() {
             for (final boolean useForeignMemory : new boolean[] { false, true }) {
                 final AbstractOffHeapCache<String, byte[]> cache = useForeignMemory
@@ -358,6 +384,8 @@ class AbstractOffHeapCacheTest {
             try {
                 final Method chunkCountOf = AbstractOffHeapCache.class.getDeclaredMethod("chunkCountOf", int.class);
                 chunkCountOf.setAccessible(true);
+                assertEquals(1, chunkCountOf.invoke(cache, AbstractOffHeapCache.DEFAULT_MAX_BLOCK_SIZE));
+                assertEquals(2, chunkCountOf.invoke(cache, AbstractOffHeapCache.DEFAULT_MAX_BLOCK_SIZE + 1));
 
                 final int hugeSize = Integer.MAX_VALUE - 2;
                 final int expectedChunks = (int) (((long) hugeSize + AbstractOffHeapCache.DEFAULT_MAX_BLOCK_SIZE - 1)
@@ -1185,6 +1213,35 @@ class AbstractOffHeapCacheTest {
             }
         }
 
+        @ParameterizedTest
+        @ValueSource(strings = { "hitCount", "missCount" })
+        void statisticsRejectAnOverflowedIndividualReadCounter(final String name) throws Exception {
+            final HeapOffHeapCache cache = new HeapOffHeapCache(mock(Logger.class));
+            try {
+                final Field field = AbstractOffHeapCache.class.getDeclaredField(name);
+                field.setAccessible(true);
+                ((LongAdder) field.get(cache)).add(Long.MIN_VALUE);
+                assertThrows(IllegalArgumentException.class, cache::stats);
+            } finally {
+                cache.close();
+            }
+        }
+
+        @Test
+        void combinedDataSizeSaturatesWhenTheDiskAndMemorySamplesWouldOverflow() throws Exception {
+            final HeapOffHeapCache cache = new HeapOffHeapCache(mock(Logger.class));
+            try {
+                assertTrue(cache.put("memory", new byte[8]));
+                final Field field = AbstractOffHeapCache.class.getDeclaredField("dataSizeOnDisk");
+                field.setAccessible(true);
+                ((AtomicLong) field.get(cache)).set(Long.MAX_VALUE - 1);
+                assertEquals(Long.MAX_VALUE, cache.stats().dataSize());
+                assertEquals(Long.MAX_VALUE - 1, cache.stats().dataSizeOnDisk());
+            } finally {
+                cache.close();
+            }
+        }
+
         /**
          * The {@code stats()} occupied-slot reporting reads each segment's occupied-slot count under
          * the allocator lock. This verifies the reported per-segment occupied-slot total matches the
@@ -1524,6 +1581,10 @@ class AbstractOffHeapCacheTest {
                 final ByteBuffer out = cache.getOrNull("k");
                 assertNotNull(out);
                 assertArrayEquals(data, ByteBufferType.byteArrayOf(out));
+
+                assertTrue(cache.put("empty", ByteBuffer.allocateDirect(16)));
+                assertEquals(0, backing.get("empty").length);
+                assertEquals(0, cache.getOrNull("empty").capacity());
             } finally {
                 cache.close();
             }
@@ -1751,6 +1812,48 @@ class AbstractOffHeapCacheTest {
 
                 assertArrayEquals(expected, cache.getOrNull("k"), "mutating a returned value must not alter the disk-resident cache entry");
                 assertArrayEquals(expected, backing.get("k"), "the store's retained array must remain private");
+            } finally {
+                cache.close();
+            }
+        }
+
+        @ParameterizedTest
+        @ValueSource(booleans = { false, true })
+        void missingStoreBytesRetireTheMappingWithoutAnEvictionOrSecondRead(final boolean timed) throws Exception {
+            final OffHeapStore<String> store = mock(OffHeapStore.class);
+            when(store.put(any(), any())).thenReturn(true);
+            final OffHeapCache<String, byte[]> cache = OffHeapCache.<String, byte[]> builder()
+                    .capacityInMB(1)
+                    .evictDelay(0)
+                    .offHeapStore(store)
+                    .storeSelector((key, value, size) -> 2)
+                    .statsTimeOnDisk(timed)
+                    .build();
+            try {
+                assertTrue(cache.put("missing", new byte[] { 1 }));
+                assertNull(cache.getOrNull("missing"));
+                assertFalse(cache.containsKey("missing"));
+                assertNull(cache.getOrNull("missing"));
+                verify(store).get("missing");
+                verify(store, Mockito.never()).remove("missing");
+                assertEquals(0, cache.stats().sizeOnDisk());
+                assertEquals(0, cache.stats().dataSize());
+                assertEquals(0, cache.stats().evictionCount());
+                assertEquals(2, cache.stats().missCount());
+
+                assertTrue(cache.put("expired", new byte[] { 2 }, 60_000, 0));
+                setActivityTime(entriesOf(cache).get("expired").activityPrint, "createdTime", 0);
+                assertNull(cache.getOrNull("expired"));
+                verify(store, Mockito.never()).get("expired");
+                verify(store).remove("expired");
+                assertEquals(1, cache.stats().evictionCountFromDisk());
+                // A sub-millisecond sample is indistinguishable from no read in MinMaxAvg.
+                final Field times = AbstractOffHeapCache.class.getDeclaredField("readFromDiskTimes");
+                times.setAccessible(true);
+                final Object timing = times.get(cache);
+                final Field count = timing.getClass().getDeclaredField("count");
+                count.setAccessible(true);
+                assertEquals(timed ? 1 : 0, ((LongAdder) count.get(timing)).sum());
             } finally {
                 cache.close();
             }
@@ -2525,6 +2628,9 @@ class AbstractOffHeapCacheTest {
                     .capacityInMB(1)
                     .evictDelay(0)
                     .offHeapStore(newInMemoryStore(arrayBacking))
+                    .deserializer((bytes, type) -> {
+                        throw new AssertionError("raw arrays bypass the custom deserializer");
+                    })
                     .storeSelector((key, value, size) -> 2)
                     .testerForLoadingItemFromDiskToMemory((activity, size, elapsed) -> true)
                     .build();
@@ -2550,6 +2656,9 @@ class AbstractOffHeapCacheTest {
                     .capacityInMB(1)
                     .evictDelay(0)
                     .offHeapStore(newInMemoryStore(bufferBacking))
+                    .deserializer((bytes, type) -> {
+                        throw new AssertionError("raw buffers bypass the custom deserializer");
+                    })
                     .storeSelector((key, value, size) -> 2)
                     .testerForLoadingItemFromDiskToMemory((activity, size, elapsed) -> true)
                     .build();
@@ -2591,6 +2700,9 @@ class AbstractOffHeapCacheTest {
                     .build();
             try {
                 assertTrue(cache.put("key", "value"));
+                assertEquals("value", cache.getOrNull("key"));
+                assertEquals(1L, cache.stats().sizeOnDisk(), "disk-only values remain in the store after decoding");
+                assertArrayEquals("value".getBytes(StandardCharsets.UTF_8), backing.get("key"));
                 markSpilled(cache, "key"); // promotable like a default-routed spill
                 assertEquals("value", cache.getOrNull("key")); // disk read + promotion
                 assertEquals(0L, cache.stats().sizeOnDisk());
@@ -2905,17 +3017,21 @@ class AbstractOffHeapCacheTest {
         }
 
         /**
-         * A pass that cannot remove one expired entry (here its key's {@code hashCode} keeps throwing)
-         * must still sweep every other expired entry. It used to stop at that entry, on every pass, so
-         * the expired entries after it in the map's iteration order were never swept and kept their slots.
+         * Failed removals must leave the affected entries retryable. A pass still sweeps the
+         * remaining expired entries and reports the first failure with the total failure count.
          */
-        @Test
-        void maintenancePassSweepsPastAnEntryItCannotRemove() throws Exception {
+        @ParameterizedTest
+        @ValueSource(ints = { 1, 2 })
+        void maintenancePassSweepsPastEntriesItCannotRemove(final int failures) throws Exception {
             final Logger logger = mock(Logger.class);
             final HeapOffHeapCache cache = new HeapOffHeapCache(logger);
-            final ThrowingHashKey poisoned = new ThrowingHashKey();
+            final List<ThrowingHashKey> poisoned = new ArrayList<>();
             try {
-                assertTrue(cache.put(poisoned, new byte[] { 1 }));
+                for (int i = 0; i < failures; i++) {
+                    final ThrowingHashKey key = new ThrowingHashKey();
+                    poisoned.add(key);
+                    assertTrue(cache.put(key, new byte[] { 1 }));
+                }
 
                 for (int i = 0; i < 32; i++) {
                     assertTrue(cache.put("k" + i, new byte[] { 2 }));
@@ -2923,29 +3039,34 @@ class AbstractOffHeapCacheTest {
 
                 final ConcurrentHashMap<Object, AbstractOffHeapCache.Entry<byte[]>> entries = entriesOf(cache);
                 final List<Object> order = new ArrayList<>(entries.keySet());
-                assertTrue(order.indexOf(poisoned) < order.size() - 1, "precondition: an entry must follow the poisoned one in iteration order");
+                assertFalse(poisoned.contains(order.getLast()), "a removable entry must follow the failing keys");
+                final Object firstFailingKey = order.stream().filter(poisoned::contains).findFirst().orElseThrow();
 
                 for (final AbstractOffHeapCache.Entry<byte[]> entry : entries.values()) {
                     setActivityTime(entry.activityPrint, "createdTime", 0L);
                 }
 
-                poisoned.throwOnNextHashCalls(Integer.MAX_VALUE, new IllegalStateException("forced hashCode failure"));
+                final IllegalStateException first = new IllegalStateException("first hashCode failure");
+                for (final ThrowingHashKey key : poisoned) {
+                    key.throwOnNextHashCalls(Integer.MAX_VALUE, key == firstFailingKey ? first : new IllegalStateException("later hashCode failure"));
+                }
                 runMaintenance(cache);
 
-                assertEquals(1, cache.size(), "every other expired entry must be swept");
+                assertEquals(failures, cache.size(), "every other expired entry must be swept");
                 assertEquals(32L, cache.stats().evictionCount());
                 verify(logger).warn(
-                        eq("1 expired off-heap cache entries could not be removed; a later maintenance or vacate pass, or a read of the key, will retry"),
-                        isA(IllegalStateException.class));
+                        eq(failures
+                                + " expired off-heap cache entries could not be removed; a later maintenance or vacate pass, or a read of the key, will retry"),
+                        eq(first));
 
-                poisoned.throwOnNextHashCalls(0, null);
+                poisoned.forEach(key -> key.throwOnNextHashCalls(0, null));
                 runMaintenance(cache);
 
                 assertEquals(0, cache.size(), "the next pass must retry the entry it could not remove");
-                assertEquals(33L, cache.stats().evictionCount());
+                assertEquals(32L + failures, cache.stats().evictionCount());
                 assertTrue(cache.stats().occupiedSlots().isEmpty(), "the pass must reclaim the emptied segment");
             } finally {
-                poisoned.throwOnNextHashCalls(0, null);
+                poisoned.forEach(key -> key.throwOnNextHashCalls(0, null));
                 cache.close();
             }
         }
@@ -3122,35 +3243,40 @@ class AbstractOffHeapCacheTest {
          * so a full memory-only cache could never make room again. The pass must skip that victim,
          * evict the others, and report the failure.
          */
-        @Test
-        void vacatePassEvictsTheOtherVictimsWhenOneCannotBeRemoved() throws Exception {
+        @ParameterizedTest
+        @ValueSource(ints = { 1, 2 })
+        void vacatePassEvictsTheOtherVictimsWhenSomeCannotBeRemoved(final int failures) throws Exception {
             final Logger logger = mock(Logger.class);
             final HeapOffHeapCache cache = new HeapOffHeapCache(logger);
-            final ThrowingHashKey poisoned = new ThrowingHashKey();
+            final List<ThrowingHashKey> poisoned = new ArrayList<>();
             try {
                 // 128 exact 8192-byte values fill the single segment's 8192-byte class.
-                assertTrue(cache.put(poisoned, new byte[8192]));
-                setActivityTime(entriesOf(cache).get(poisoned).activityPrint, "lastAccessTime", System.currentTimeMillis() - 10_000);
+                for (int i = 0; i < failures; i++) {
+                    final ThrowingHashKey key = new ThrowingHashKey();
+                    poisoned.add(key);
+                    assertTrue(cache.put(key, new byte[8192]));
+                    setActivityTime(entriesOf(cache).get(key).activityPrint, "lastAccessTime", System.currentTimeMillis() - 10_000);
+                }
 
-                for (int i = 1; i < 128; i++) {
+                for (int i = failures; i < 128; i++) {
                     assertTrue(cache.put("k" + i, new byte[8192]));
                 }
 
-                poisoned.throwOnNextHashCalls(Integer.MAX_VALUE, new IllegalStateException("forced hashCode failure"));
+                poisoned.forEach(key -> key.throwOnNextHashCalls(Integer.MAX_VALUE, new IllegalStateException("forced hashCode failure")));
                 assertFalse(cache.put("crowded-out", new byte[8192]), "the segment is full; this put fails and schedules a vacate");
 
-                // The default factor (0.2) selects 25 of the 128 memory-resident entries, the poisoned one first.
-                verify(logger, timeout(5_000)).warn(
-                        eq("1 of 25 off-heap cache entries selected by the vacate pass could not be evicted; a later put under memory pressure will retry"),
+                // The default factor (0.2) selects 25 entries, including the oldest keys.
+                verify(logger, timeout(5_000)).warn(eq(failures
+                        + " of 25 off-heap cache entries selected by the vacate pass could not be evicted; a later put under memory pressure will retry"),
                         isA(IllegalStateException.class));
                 final AtomicBoolean vacating = vacatingGateOf(cache);
                 awaitCondition("vacation gate released", () -> !vacating.get());
 
-                assertEquals(24L, cache.stats().evictionCount(), "the other victims must still be evicted");
-                assertEquals(104, cache.size());
+                assertEquals(25L - failures, cache.stats().evictionCount(), "the other victims must still be evicted");
+                assertEquals(103 + failures, cache.size());
                 assertTrue(cache.put("crowded-out", new byte[8192]), "the evicted victims' slots must be reusable");
             } finally {
-                poisoned.throwOnNextHashCalls(0, null);
+                poisoned.forEach(key -> key.throwOnNextHashCalls(0, null));
                 cache.close();
             }
         }
@@ -4846,6 +4972,10 @@ class AbstractOffHeapCacheTest {
             Mockito.doAnswer(_ -> readHolds.add(lifecycle.getReadHoldCount())).when(logger).warn(anyString(), any(Throwable.class));
             when(store.get("outer")).thenAnswer(_ -> {
                 cache.remove("nested");
+                // This independent read must neither consume nor publish the outer thread's pending warning.
+                final FutureTask<byte[]> peer = new FutureTask<>(() -> cache.getOrNull("absent"));
+                Thread.startVirtualThread(peer);
+                assertNull(peer.get(5, TimeUnit.SECONDS));
                 assertTrue(readHolds.isEmpty());
                 return new byte[] { 1 };
             });
@@ -6632,6 +6762,30 @@ class AbstractOffHeapCacheTest {
     }
 
     @Test
+    void closeKeepsTryingOrphanedKeysAfterAStoreErrorAndStillClosesTheStore() {
+        final OffHeapStore<Object> store = mock(OffHeapStore.class);
+        when(store.put(any(), any())).thenReturn(true);
+        final Error first = new StoreError("first retry");
+        final Error second = new StoreError("second retry");
+        when(store.remove(any())).thenThrow(new IllegalStateException("busy"), new IllegalStateException("busy"), first, second);
+        final HeapOffHeapCache cache = new HeapOffHeapCache(mock(Logger.class), store);
+        try {
+            for (final String key : List.of("a", "b")) {
+                assertTrue(cache.put(key, new byte[] { 1 }));
+                cache.remove(key);
+            }
+            assertSame(first, assertThrows(StoreError.class, cache::close));
+            assertArrayEquals(new Throwable[] { second }, first.getSuppressed());
+            verify(store, times(2)).remove("a");
+            verify(store, times(2)).remove("b");
+            verify(store).close();
+            assertTrue(cache.isClosed());
+        } finally {
+            cache.close();
+        }
+    }
+
+    @Test
     void timingStatsRejectOverflowAndContinueToExposeCacheState() throws Exception {
         final HeapOffHeapCache cache = new HeapOffHeapCache(mock(Logger.class));
         try {
@@ -6640,8 +6794,9 @@ class AbstractOffHeapCacheTest {
             final Object timing = field.get(cache);
             final Method record = timing.getClass().getDeclaredMethod("record", long.class);
             record.setAccessible(true);
-            record.invoke(timing, Long.MAX_VALUE - 1);
-            record.invoke(timing, 2L);
+            record.invoke(timing, Long.MAX_VALUE);
+            assertEquals(OffHeapCacheStats.ZERO, cache.stats().writeToDiskTimeStats(), "an uninitialized minimum must not be published");
+            record.invoke(timing, 1L);
 
             final IllegalArgumentException failure = assertThrows(IllegalArgumentException.class, cache::stats);
             assertTrue(failure.getMessage().contains("Disk timing accumulator overflowed"));
@@ -7117,6 +7272,32 @@ class AbstractOffHeapCacheTest {
      */
     @Nested
     class EvictionRaces {
+
+        @Test
+        void smallerCandidateSnapshotDoesNotEvictLiveValuesAfterEnoughEntriesExpired() throws Exception {
+            // The sample includes entries removed before the snapshot. With one
+            // expired and one live entry the actual 20% target is already satisfied.
+            final OffHeapCache<String, byte[]> cache = new OffHeapCache<>(1, AbstractOffHeapCache.DEFAULT_MAX_BLOCK_SIZE, 0, 0, 0, 0.2f, null, null, null,
+                    false, null, null) {
+                @Override
+                long memoryEntryCount() {
+                    return 20;
+                }
+            };
+            try {
+                assertTrue(cache.put("live", new byte[64]));
+                assertTrue(cache.put("expired", new byte[64], 60_000, 0));
+                setActivityTime(entriesOf(cache).get("expired").activityPrint, "createdTime", 0);
+                assertFalse(cache.put("no-room", new byte[AbstractOffHeapCache.SEGMENT_SIZE]));
+                final AtomicBoolean gate = vacatingGateOf(cache);
+                awaitCondition("eviction with a smaller candidate snapshot", () -> !gate.get());
+                assertEquals(1L, cache.stats().evictionCount());
+                assertEquals(1, cache.size());
+                assertArrayEquals(new byte[64], cache.getOrNull("live"));
+            } finally {
+                cache.close();
+            }
+        }
 
         @Test
         void candidateSnapshotGrowsWhenMemoryEntriesArriveAfterTheSizeSample() throws Exception {

@@ -292,6 +292,9 @@ class OffHeapCacheStatsTest {
         assertThrows(UnsupportedOperationException.class, () -> stats.occupiedSlots().get(64).put(0, 1));
 
         assertThrows(NullPointerException.class, () -> OffHeapCacheStats.wrapTrustedOccupiedSlots(null));
+        final Map<Integer, Map<Integer, Integer>> empty = OffHeapCacheStats.wrapTrustedOccupiedSlots(Map.of());
+        assertTrue(empty.isEmpty());
+        assertThrows(UnsupportedOperationException.class, () -> empty.put(64, Map.of()));
         final Map<Integer, Map<Integer, Integer>> marked = OffHeapCacheStats.wrapTrustedOccupiedSlots(Map.of(64, Map.of(0, 2)));
         assertEquals(1, marked.size());
         assertTrue(!marked.isEmpty());

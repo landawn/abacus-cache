@@ -968,5 +968,7 @@ class EhcacheTest {
             cache.close();
         }
         assertEquals(org.ehcache.Status.UNINITIALIZED, managed.getStatus(), "closeOnClose=true must close the UserManagedCache");
+        cache.close();
+        assertTrue(cache.isClosed());
     }
 }

@@ -136,7 +136,7 @@ class AbstractJedisCacheClientTest {
 
         for (final String bad : List.of("127.0.0.1:0", "127.0.0.1:06379", "127.0.0.1:006379", "127.0.0.1:65536", "127.0.0.1:+6379", "127.0.0.1:-1",
                 "127.0.0.1:", ":6379", "[::1]", "[::1]:", "::1", "2001:db8::6379", "redis://localhost:6379", "a:b:6379", "[localhost]:6379", "[127.0.0.1]:6379",
-                "[fe80::1%]:6379", "[::1%a/b]:6379")) {
+                "[fe80::1%]:6379", "[::1%a/b]:6379", "[]:6379", "[::1]6379", "host:63x9", "[::ffff:127.0.0.-1]:6379")) {
             assertThrows(IllegalArgumentException.class, () -> AbstractJedisCacheClient.resolveServerAddresses(bad), bad);
         }
     }

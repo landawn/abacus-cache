@@ -56,6 +56,7 @@ import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.parallel.ResourceLock;
 import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.NullAndEmptySource;
 import org.junit.jupiter.params.provider.ValueSource;
 import org.mockito.ArgumentCaptor;
 import org.mockito.InOrder;
@@ -677,6 +678,36 @@ class SpyMemcachedTest {
         verify(delegate, times(missingAddStatus ? 1 : 0)).add(eq("counter"), eq(0), eq("5"), any());
     }
 
+    @ParameterizedTest
+    @NullAndEmptySource
+    @ValueSource(strings = { "-1", "42", "9223372036854775807", "not numeric" })
+    @SuppressWarnings("unchecked")
+    void invalidDeltaErrorIsNeitherUnsignedOverflowNorAMissingCounter(final String message) throws Exception {
+        final MemcachedClient delegate = construction.constructed().getFirst();
+        final OperationFuture<Long> mutation = mock(OperationFuture.class);
+        when(delegate.asyncIncr("counter", 1L)).thenReturn(mutation);
+        when(mutation.get(anyLong(), any(TimeUnit.class))).thenReturn(-1L);
+        when(mutation.getStatus()).thenReturn(new OperationStatus(false, message, StatusCode.ERR_DELTA_BADVAL));
+
+        final IllegalStateException failure = assertThrows(IllegalStateException.class, () -> cache.incr("counter", 1, 5));
+        assertTrue(failure.getMessage().contains("Invalid Memcached counter response"));
+        verify(delegate).asyncIncr("counter", 1L);
+        verifyNoMoreInteractions(delegate);
+    }
+
+    @Test
+    @SuppressWarnings("unchecked")
+    void inconsistentNegativeCounterValueCannotAuthorizeSeeding() throws Exception {
+        final MemcachedClient delegate = construction.constructed().getFirst();
+        final OperationFuture<Long> mutation = mock(OperationFuture.class);
+        when(delegate.asyncDecr("key", 1L)).thenReturn(mutation);
+        when(mutation.get(anyLong(), any(TimeUnit.class))).thenReturn(-2L);
+        when(mutation.getStatus()).thenReturn(NOT_FOUND);
+        assertThrows(IllegalStateException.class, () -> cache.decr("key", 1, 10));
+        verify(delegate).asyncDecr("key", 1L);
+        verifyNoMoreInteractions(delegate);
+    }
+
     @Test
     void incrRejectsNegativeDelta() {
         assertThrows(IllegalArgumentException.class, () -> cache.incr("counter", -1));
@@ -1234,6 +1265,9 @@ class SpyMemcachedTest {
         final IllegalStateException queueFull = new IllegalStateException("Timed out waiting to add op(max wait=10000ms)");
         final IllegalStateException shuttingDown = new IllegalStateException("Shutting down");
         final IllegalStateException explicitNullCause = new IllegalStateException(SpyMemcached.INTERRUPTED_ENQUEUE_MESSAGE_PREFIX + " op", null);
+        final IllegalStateException noMessage = new IllegalStateException();
+        final IOException original = new IOException("connection reset");
+        final IllegalStateException withCause = new IllegalStateException(SpyMemcached.INTERRUPTED_ENQUEUE_MESSAGE_PREFIX, original);
 
         Thread.currentThread().interrupt();
 
@@ -1241,6 +1275,8 @@ class SpyMemcachedTest {
             assertSame(queueFull, SpyMemcached.tagInterruptedEnqueue(queueFull));
             assertSame(shuttingDown, SpyMemcached.tagInterruptedEnqueue(shuttingDown));
             assertSame(explicitNullCause, SpyMemcached.tagInterruptedEnqueue(explicitNullCause));
+            assertEquals(null, SpyMemcached.tagInterruptedEnqueue(noMessage).getCause());
+            assertSame(original, SpyMemcached.tagInterruptedEnqueue(withCause).getCause());
         } finally {
             Thread.interrupted();
         }

@@ -684,6 +684,25 @@ class JRedisClusterTest {
     }
 
     @Test
+    void bulkReadsWithCustomEncodingUseTheEncodedKeysEvenWhenTheOriginalTagsMatch() {
+        final JRedisCluster<Object> custom = new JRedisCluster<>("localhost:7000", mockCluster) {
+            @Override
+            protected byte[] getKeyBytes(final String key) {
+                return utf8(key.substring(key.lastIndexOf(':') + 1));
+            }
+        };
+        try {
+            when(mockCluster.get(utf8("a"))).thenReturn(cache.encode("value"));
+            assertEquals(Map.of("{tag}:a", "value"), custom.getBulk("{tag}:a", "{tag}:b"));
+            verify(mockCluster).get(utf8("a"));
+            verify(mockCluster).get(utf8("b"));
+            verify(mockCluster, Mockito.never()).mget(any(byte[][].class));
+        } finally {
+            custom.disconnect();
+        }
+    }
+
+    @Test
     void getBulkChecksClusterReplyCountBeforeDecodingAndConsumesSequentialRepliesInOrder() {
         final byte[] invalid = { 1 }; // Decoding this unmatched value would fail before checking the reply count.
         final List<byte[]> replies = new java.util.LinkedList<>(java.util.Arrays.asList(cache.encode("first"), null, cache.encode("last"))) {
@@ -700,8 +719,9 @@ class JRedisClusterTest {
         assertEquals(Map.of("{tag}:a", "first", "{tag}:c", "last"), cache.getBulk("{tag}:a", "{tag}:b", "{tag}:c"));
     }
 
-    @Test
-    void getBulkSplitsOver1000SameSlotKeysIntoBoundedMgetBatches() {
+    @ParameterizedTest
+    @ValueSource(ints = { 0, 1, 250 })
+    void getBulkFlushesOnlyNonEmptySameSlotBatches(final int tailSize) {
         final com.landawn.abacus.parser.KryoParser kryo = com.landawn.abacus.parser.ParserFactory.createKryoParser();
         final java.util.List<Integer> batchSizes = new java.util.ArrayList<>();
         when(mockCluster.mget(any(byte[][].class))).thenAnswer(invocation -> {
@@ -714,7 +734,7 @@ class JRedisClusterTest {
             return replies;
         });
 
-        final int total = JRedis.MGET_BATCH_SIZE + 250;
+        final int total = JRedis.MGET_BATCH_SIZE + tailSize;
         final java.util.List<String> keys = new java.util.ArrayList<>(total);
         for (int i = 0; i < total; i++) {
             keys.add("{same-slot}:" + i);
@@ -722,35 +742,9 @@ class JRedisClusterTest {
 
         final java.util.Map<String, Object> result = cache.getBulk(keys);
         assertEquals(total, result.size());
-        assertEquals(java.util.List.of(JRedis.MGET_BATCH_SIZE, 250), batchSizes);
-    }
-
-    @Test
-    void getBulkHandlesExact1001SameSlotKeysConsistentlyUsingMgetForTail() {
-        final com.landawn.abacus.parser.KryoParser kryo = com.landawn.abacus.parser.ParserFactory.createKryoParser();
-        final java.util.List<Integer> mgetSizes = new java.util.ArrayList<>();
-        when(mockCluster.mget(any(byte[][].class))).thenAnswer(invocation -> {
-            final Object[] raw = invocation.getArguments();
-            mgetSizes.add(raw.length);
-            final java.util.List<byte[]> replies = new java.util.ArrayList<>(raw.length);
-            for (final Object o : raw) {
-                replies.add(kryo.encode(new String((byte[]) o, StandardCharsets.UTF_8)));
-            }
-            return replies;
-        });
-
-        final int total = JRedis.MGET_BATCH_SIZE + 1;
-        final String tailKey = "{slot}:1000";
-        final java.util.List<String> keys = new java.util.ArrayList<>(total);
-        for (int i = 0; i < total; i++) {
-            keys.add("{slot}:" + i);
-        }
-
-        final java.util.Map<String, Object> result = cache.getBulk(keys);
-        assertEquals(total, result.size());
-        assertEquals(tailKey, result.get(tailKey));
-        // Multi-key slots must stay on MGET even for the 1-key tail so non-string handling never changes at the 1001 boundary.
-        assertEquals(java.util.List.of(JRedis.MGET_BATCH_SIZE, 1), mgetSizes);
+        assertEquals(keys.getLast(), result.get(keys.getLast()));
+        // Even a single leftover key must use MGET for consistent handling of non-string values.
+        assertEquals(tailSize == 0 ? List.of(JRedis.MGET_BATCH_SIZE) : List.of(JRedis.MGET_BATCH_SIZE, tailSize), batchSizes);
         verify(mockCluster, Mockito.never()).get(any(byte[].class));
     }
 

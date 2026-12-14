@@ -461,6 +461,30 @@ class OffHeapAllocatorTest {
     }
 
     @Test
+    void staleSlotAssertionRetainsAnEarlierReleaseFailure() throws Exception {
+        final AbstractOffHeapCache<String, byte[]> cache = newCache(false, 1, 1024, null);
+        try {
+            assertTrue(cache.put("live", new byte[64]));
+            assertTrue(cache.put("stale", new byte[64]));
+            final long[] slots = { slotsOf(cache, "live")[0], slotsOf(cache, "stale")[0] };
+            cache.remove("stale");
+            installFailingSlotBits(segmentsOf(cache)[0]).failOnClearCall = 1;
+            final Throwable failure = assertThrows(InvocationTargetException.class, () -> releaseSlots(cache, slots)).getCause();
+            if (AbstractOffHeapCache.class.desiredAssertionStatus()) {
+                assertInstanceOf(AssertionError.class, failure);
+                assertEquals(1, failure.getSuppressed().length);
+                assertInstanceOf(OutOfMemoryError.class, failure.getSuppressed()[0]);
+            } else {
+                assertInstanceOf(OutOfMemoryError.class, failure);
+            }
+            assertArrayEquals(new byte[64], cache.getOrNull("live"));
+            assertEquals(Map.of(64, Map.of(0, 1)), cache.stats().occupiedSlots());
+        } finally {
+            cache.close();
+        }
+    }
+
+    @Test
     void multipleSlotReleaseFailuresAreSuppressedWithoutSkippingTheRemainingSlot() throws Exception {
         final AbstractOffHeapCache<String, byte[]> cache = newCache(false, 3, SEGMENT_SIZE, null);
         try {

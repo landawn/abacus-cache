@@ -465,6 +465,24 @@ class DistributedCacheTest {
     }
 
     @Test
+    void subclassChecksRejectReadsAfterCloseAndPreserveAnExistingInterrupt() {
+        final DistributedCacheClient<String> client = newClient();
+        final DistributedCache<String, String> cache = new DistributedCache<>(client) {
+        };
+        assertFalse(cache.isClosed());
+        Thread.currentThread().interrupt();
+        try {
+            cache.close();
+            assertTrue(Thread.currentThread().isInterrupted());
+        } finally {
+            Thread.interrupted();
+        }
+        assertTrue(cache.isClosed());
+        assertThrows(IllegalStateException.class, () -> cache.getOrNull("key"));
+        verify(client).disconnect();
+    }
+
+    @Test
     void closeIsIdempotent() {
         final DistributedCacheClient<String> client = newClient();
         final DistributedCache<String, String> cache = new DistributedCache<>(client);

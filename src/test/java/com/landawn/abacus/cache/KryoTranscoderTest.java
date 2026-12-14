@@ -507,10 +507,12 @@ class KryoTranscoderTest {
             new Random(7).nextBytes(expected);
 
             final OutputStream stream = (OutputStream) ctor.newInstance(expected.length);
+            assertArrayEquals(new byte[0], (byte[]) toByteArray.invoke(stream));
             // Mix single-byte writes and multi-chunk writes across growing chunk boundaries.
             for (int i = 0; i < 100; i++) {
                 stream.write(expected[i] & 0xFF);
             }
+            assertArrayEquals(Arrays.copyOf(expected, 100), (byte[]) toByteArray.invoke(stream), "only the written part of the chunk belongs to the payload");
             for (int pos = 100; pos < expected.length; pos += 4096) {
                 stream.write(expected, pos, Math.min(4096, expected.length - pos));
             }

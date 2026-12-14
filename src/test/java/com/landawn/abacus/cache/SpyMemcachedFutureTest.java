@@ -454,9 +454,10 @@ class SpyMemcachedFutureTest {
         verify(operation).cancel(true);
     }
 
-    @Test
+    @ParameterizedTest
+    @ValueSource(booleans = { false, true })
     @SuppressWarnings("unchecked")
-    void cancellationProbeCannotOverrideAFlushReplyRecordedDuringTheProbe() throws Exception {
+    void cancellationProbeCannotOverrideAFlushReplyRecordedDuringTheProbe(final boolean poll) throws Exception {
         final MemcachedClient client = mock(MemcachedClient.class);
         final OperationFuture<Boolean> operation = mock(OperationFuture.class);
         when(client.flush()).thenReturn(operation);
@@ -472,6 +473,9 @@ class SpyMemcachedFutureTest {
             return false;
         });
 
+        if (poll) {
+            assertTrue(flush.get(0, TimeUnit.NANOSECONDS));
+        }
         assertFalse(flush.isCancelled());
         assertEquals(Future.State.SUCCESS, flush.state());
         assertEquals(Boolean.TRUE, flush.get());
@@ -964,6 +968,55 @@ class SpyMemcachedFutureTest {
     }
 
     @ParameterizedTest
+    @CsvSource({ "false, reply", "false, execution", "false, runtime", "true, reply", "true, execution", "true, runtime", "true, timeout" })
+    @SuppressWarnings("unchecked")
+    void flushKeepsTheReplyAnotherReaderRecordedDuringTheWait(final boolean timed, final String lateOutcome) throws Exception {
+        final MemcachedClient client = mock(MemcachedClient.class);
+        final OperationFuture<Boolean> driver = mock(OperationFuture.class);
+        when(client.flush()).thenReturn(driver);
+        final Future<Boolean> flush = clientWithDelegate(client).asyncFlushAll();
+
+        // A zero-time poll wins while the first reader is still inside the delegate.
+        // Control the ordering in the driver callback so no sleep is needed.
+        final org.mockito.stubbing.Answer<Boolean> wait = call -> {
+            if (call.getArguments().length == 2 && call.<Long> getArgument(0) == 0L) {
+                return true;
+            }
+            assertTrue(flush.get(0, TimeUnit.NANOSECONDS));
+            return switch (lateOutcome) {
+                case "reply" -> false;
+                case "execution" -> throw new ExecutionException(new IOException("connection closed"));
+                case "runtime" -> throw new IllegalStateException("disconnected");
+                default -> throw new TimeoutException("wait expired");
+            };
+        };
+        when(driver.get()).thenAnswer(wait);
+        when(driver.get(anyLong(), eq(TimeUnit.NANOSECONDS))).thenAnswer(wait);
+
+        assertTrue(timed ? flush.get(5, TimeUnit.SECONDS) : flush.get());
+        assertEquals(Future.State.SUCCESS, flush.state());
+        assertTrue(flush.resultNow());
+        assertFalse(flush.cancel(true));
+        verify(driver, never()).cancel(anyBoolean());
+    }
+
+    @Test
+    @SuppressWarnings("unchecked")
+    void unsuccessfulFlushCancellationAllowsLaterCompletion() throws Exception {
+        final MemcachedClient client = mock(MemcachedClient.class);
+        final OperationFuture<Boolean> driver = mock(OperationFuture.class);
+        when(client.flush()).thenReturn(driver);
+        when(driver.cancel(true)).thenReturn(false);
+        when(driver.get()).thenReturn(true);
+        final Future<Boolean> flush = clientWithDelegate(client).asyncFlushAll();
+        assertFalse(flush.cancel(true));
+        assertFalse(flush.isCancelled());
+        assertFalse(flush.isDone());
+        assertTrue(flush.get());
+        assertEquals(Future.State.SUCCESS, flush.state());
+    }
+
+    @ParameterizedTest
     @ValueSource(strings = { "interrupted", "runtime", "error", "unexpected-checked" })
     @SuppressWarnings("unchecked")
     void timedFlushPreservesTheFailureReportedByItsReadWorker(final String kind) throws Exception {
@@ -1018,9 +1071,10 @@ class SpyMemcachedFutureTest {
      * that cannot get the lock in time before waiting. The reader's budget is generous so that the
      * cancellation, not the reader's own wait, wakes it: the message identifies that path.
      */
-    @Test
+    @ParameterizedTest
+    @ValueSource(booleans = { false, true })
     @SuppressWarnings("unchecked")
-    void timedReaderMissingItsDeadlineDuringACancellationGetsATimeout() throws Exception {
+    void timedReaderMissingItsDeadlineDuringACancellationGetsATimeout(final boolean responseArrived) throws Exception {
         final MemcachedClient delegate = mock(MemcachedClient.class);
         final SpyMemcached<Object> cache = clientWithDelegate(delegate);
         final net.spy.memcached.internal.OperationFuture<Boolean> op = mock(net.spy.memcached.internal.OperationFuture.class);
@@ -1032,6 +1086,9 @@ class SpyMemcachedFutureTest {
         when(op.get(anyLong(), any(TimeUnit.class))).thenAnswer(invocation -> {
             readerWaiting.countDown();
             assertTrue(cancelled.await(5, TimeUnit.SECONDS)); // woken by the cancellation, past its deadline
+            if (responseArrived) {
+                return true;
+            }
             throw new ExecutionException(new CancellationException("Cancelled"));
         });
         when(op.get()).thenThrow(timeoutFailure);
@@ -1901,6 +1958,64 @@ class SpyMemcachedFutureTest {
             assertThrows(CancellationException.class, result::get);
         }
         verify(removal, times(completed ? 0 : 1)).cancel(true);
+    }
+
+    @ParameterizedTest
+    @ValueSource(booleans = { false, true })
+    @SuppressWarnings("unchecked")
+    void inFlightBulkWaitDistinguishesCallerDeadlineFromDefaultTimeoutCancellation(final boolean callerTimedOut) throws Exception {
+        final MemcachedClient client = mock(MemcachedClient.class);
+        final BulkFuture<Map<String, Object>> driver = mock(BulkFuture.class);
+        when(client.asyncGetBulk(any(String[].class))).thenReturn(driver);
+        final Future<?> read = clientWithDelegate(client).asyncGetBulk("a");
+        final TimeoutException defaultTimeout = new TimeoutException("default wait expired");
+        final TimeoutException callerTimeout = new TimeoutException("caller wait expired");
+        when(driver.get(25L, TimeUnit.MILLISECONDS)).thenThrow(defaultTimeout);
+        when(driver.get(5L, TimeUnit.SECONDS)).thenAnswer(call -> {
+            assertSame(defaultTimeout, assertThrows(ExecutionException.class, read::get).getCause());
+            if (callerTimedOut) {
+                throw callerTimeout;
+            }
+            throw new ExecutionException(new IOException("late failure"));
+        });
+
+        if (callerTimedOut) {
+            assertSame(callerTimeout, assertThrows(TimeoutException.class, () -> read.get(5, TimeUnit.SECONDS)));
+        } else {
+            assertSame(defaultTimeout, assertThrows(CancellationException.class, () -> read.get(5, TimeUnit.SECONDS)).getCause());
+        }
+        assertSame(defaultTimeout, assertThrows(CancellationException.class, read::get).getCause());
+        verify(driver).cancel(true);
+    }
+
+    @Test
+    @SuppressWarnings("unchecked")
+    void defaultBulkWaitIsBoundedWhileCancellationChecksCompletion() throws Exception {
+        final MemcachedClient client = mock(MemcachedClient.class);
+        final BulkFuture<Map<String, Object>> driver = mock(BulkFuture.class);
+        when(client.asyncGetBulk(any(String[].class))).thenReturn(driver);
+        when(driver.get(25L, TimeUnit.MILLISECONDS)).thenReturn(Map.of());
+        final CountDownLatch probing = new CountDownLatch(1);
+        final CountDownLatch release = new CountDownLatch(1);
+        when(driver.isDone()).thenAnswer(call -> {
+            probing.countDown();
+            assertTrue(release.await(5, TimeUnit.SECONDS));
+            return false;
+        });
+        final Future<?> read = clientWithDelegate(client).asyncGetBulk("a");
+        final FutureTask<Boolean> cancel = new FutureTask<>(() -> read.cancel(true));
+        Thread.startVirtualThread(cancel);
+        try {
+            assertTrue(probing.await(5, TimeUnit.SECONDS));
+            final ExecutionException failure = assertThrows(ExecutionException.class, read::get);
+            assertInstanceOf(TimeoutException.class, failure.getCause());
+            assertTrue(failure.getCause().getMessage().contains("concurrent cancellation"));
+        } finally {
+            release.countDown();
+        }
+        assertTrue(cancel.get(5, TimeUnit.SECONDS));
+        assertThrows(CancellationException.class, read::get);
+        verify(driver).cancel(true);
     }
 
     @Test

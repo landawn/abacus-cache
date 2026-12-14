@@ -16,11 +16,14 @@ import static org.junit.jupiter.api.Assertions.assertTrue;
 import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.when;
 
+import java.lang.invoke.MethodHandles;
 import java.util.ArrayList;
 import java.util.HashMap;
+import java.util.Hashtable;
 import java.util.List;
 import java.util.Map;
 import java.util.Set;
+import java.util.concurrent.ConcurrentSkipListMap;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.ExecutionException;
 import java.util.concurrent.ExecutorService;
@@ -403,6 +406,7 @@ class AbstractCacheTest {
             assertEquals("Ada", properties.putIfAbsent("owner", "Grace"));
             assertEquals("Ada", properties.getOrDefault("owner", "fallback"));
             assertNull(properties.replace("missing", "value"));
+            assertFalse(properties.replace("missing", "wrong", "value"));
             assertFalse(properties.replace("owner", "wrong", "value"));
             assertTrue(properties.replace("owner", "Ada", "Grace"));
             assertEquals("Grace", properties.replace("owner", "Linus"));
@@ -999,6 +1003,35 @@ class AbstractCacheTest {
             Thread.interrupted();
         }
         Mockito.verify(executor).shutdown();
+    }
+
+    @Test
+    void invalidFieldHandlePreservesTheLookupFailure() {
+        final ExceptionInInitializerError failure = assertThrows(ExceptionInInitializerError.class,
+                () -> AbstractCache.fieldHandle(MethodHandles.lookup(), "missingField", int.class));
+        assertTrue(failure.getCause() instanceof NoSuchFieldException);
+    }
+
+    @Test
+    void bulkValidationAcceptsMapsThatForbidNullKeysAndValues() {
+        final Map<String, String> entries = Map.of("key", "value");
+        assertDoesNotThrow(() -> AbstractCache.validateNonNullEntries(new ConcurrentSkipListMap<>(entries)));
+        assertDoesNotThrow(() -> AbstractCache.validateNonNullEntries(new Hashtable<>(entries)));
+    }
+
+    @Test
+    void shutdownPoolHonorsACustomRejectionHandlerWithoutRunningTheTask() {
+        try (ThreadPoolExecutor pool = AbstractCache.createAsyncPool(2)) {
+            final AtomicReference<Runnable> rejected = new AtomicReference<>();
+            pool.setRejectedExecutionHandler((task, executor) -> rejected.set(task));
+            pool.shutdown();
+            final Runnable task = () -> {
+                throw new AssertionError("Rejected task ran");
+            };
+            pool.execute(task);
+            assertSame(task, rejected.get());
+            assertEquals(0, pool.getTaskCount());
+        }
     }
 
     @Test

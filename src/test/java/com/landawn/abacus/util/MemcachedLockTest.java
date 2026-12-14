@@ -151,11 +151,15 @@ class MemcachedLockTest {
         final SpyMemcached<Object> delegate = lock.client();
 
         final ArgumentCaptor<Object> stored = ArgumentCaptor.forClass(Object.class);
-        when(delegate.add(eq("target"), stored.capture(), eq(1_000L))).thenReturn(true);
+        when(delegate.add(eq("target"), stored.capture(), eq(1_000L))).thenReturn(true, false);
 
         assertTrue(lock.tryLock("target", null, 1_000L));
-        assertTrue(stored.getValue() instanceof byte[]);
-        assertEquals(0, ((byte[]) stored.getValue()).length);
+        assertFalse(lock.tryLock("target", 1_000L));
+        assertEquals(2, stored.getAllValues().size());
+        for (final Object marker : stored.getAllValues()) {
+            assertTrue(marker instanceof byte[]);
+            assertEquals(0, ((byte[]) marker).length);
+        }
     }
 
     // Release
@@ -717,9 +721,31 @@ class MemcachedLockTest {
             assertSame(refusal, assertThrows(RuntimeException.class, () -> lock.tryLock("key", "holder", 1_000L)).getCause());
             assertEquals(1, refusal.getSuppressed().length, "a reused failure must not retain one diagnostic per request");
             assertSame(diagnostic, refusal.getSuppressed()[0]);
+            Mockito.doThrow(diagnostic).when(lock.client()).add("same", "holder", 1_000L);
+            assertSame(diagnostic, assertThrows(RuntimeException.class, () -> lock.tryLock("same", "holder", 1_000L)).getCause());
+            assertEquals(0, diagnostic.getSuppressed().length);
             assertFalse(lock.unlockQuietly("key"));
             lock.close();
             assertFalse(lock.unlockQuietly("key"));
+        }
+    }
+
+    @Test
+    @ResourceLock(LogCapture.RESOURCE)
+    void acquisitionWarningDistinguishesQueueRejectionFromAnUnknownLeaseOutcome() {
+        try (LogCapture logs = new LogCapture(MemcachedLock.class, Level.WARN);
+             MemcachedLock<String, String> lock = new MemcachedLock<>(SERVER_URL)) {
+            for (final RuntimeException failure : List.of(new IllegalStateException("Timed out waiting to add operation"),
+                    new IllegalStateException("Interrupted while waiting to add operation"), new IllegalStateException(), new RuntimeException("lost reply"))) {
+                Mockito.doThrow(failure).when(lock.client()).add("key", "holder", 1_000L);
+                assertSame(failure, assertThrows(RuntimeException.class, () -> lock.tryLock("key", "holder", 1_000L)).getCause());
+            }
+            final List<String> warnings = logs.messages();
+            assertEquals(4, warnings.size());
+            assertTrue(warnings.get(0).contains("rejected before dispatch"));
+            assertTrue(warnings.get(1).contains("rejected before dispatch"));
+            assertTrue(warnings.get(2).contains("acquisition state may be indeterminate"));
+            assertTrue(warnings.get(3).contains("acquisition state may be indeterminate"));
         }
     }
 
@@ -818,6 +844,17 @@ class MemcachedLockTest {
             releaseMonitor.countDown();
             holder.join(5_000);
         }
+    }
+
+    @Test
+    void clientDisconnectionDuringAcquisitionPropagatesUnwrapped() {
+        final MemcachedLock<String, String> lock = new MemcachedLock<>(SERVER_URL);
+        final IllegalStateException disconnected = new IllegalStateException("This Memcached client has been disconnected");
+        when(lock.client().add("k", "holder", 1_000L)).thenAnswer(call -> {
+            lock.close();
+            throw disconnected;
+        });
+        assertSame(disconnected, assertThrows(IllegalStateException.class, () -> lock.tryLock("k", "holder", 1_000L)));
     }
 
     @Test

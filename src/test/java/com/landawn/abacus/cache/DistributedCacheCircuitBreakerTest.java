@@ -432,20 +432,21 @@ class DistributedCacheCircuitBreakerTest {
         }
     }
 
-    @Test
+    @ParameterizedTest
+    @ValueSource(booleans = { false, true })
     @SuppressWarnings("unchecked")
-    void successfulCasRetryPreservesAConcurrentRecovery() throws Exception {
+    void casRetryPreservesAConcurrentRecoveryDuringProbeAdmissionOrSuccess(final boolean admittingProbe) throws Exception {
         final DistributedCacheClient<String> client = mock(DistributedCacheClient.class);
         when(client.get(anyString())).thenReturn("value");
-        final DistributedCache<String, String> cache = new DistributedCache<>(client, "", 2, 0);
+        final DistributedCache<String, String> cache = new DistributedCache<>(client, "", admittingProbe ? 1 : 2, 1_000);
         final Object recovered = breakerState(cache);
-        setBreakerState(cache, 1, System.nanoTime());
+        setBreakerState(cache, 1, System.nanoTime() - TimeUnit.SECONDS.toNanos(5));
         final AtomicReference<Object> state = new AtomicReference<>(breakerState(cache));
         final AtomicReference<Object> controlled = mock(AtomicReference.class);
         when(controlled.get()).thenAnswer(invocation -> state.get());
         when(controlled.compareAndSet(any(), any())).thenAnswer(invocation -> {
-            // Another successful reader wins the CAS first; this updater must retry against its healthy state
-            // and exit without issuing a second write once stateAfterSuccess returns current unchanged.
+            // Another reader recovered the backend just as we attempted to claim a
+            // probe or reset the failure count. Neither path should overwrite that recovery.
             state.set(recovered);
             return false;
         });
@@ -459,6 +460,7 @@ class DistributedCacheCircuitBreakerTest {
             assertEquals(0, intField(state.get(), "failedCount"));
             assertEquals("value", cache.getOrNull("next"));
             verify(controlled, times(1)).compareAndSet(any(), any());
+            verify(client, times(2)).get(anyString());
         } finally {
             cache.close();
         }
@@ -1162,8 +1164,9 @@ class DistributedCacheCircuitBreakerTest {
      * probe is running must NOT clear {@code probeInFlight} and allow a second concurrent probe,
      * and the active probe must still release {@code probeInFlight} cleanly when it finishes.
      */
-    @Test
-    void stalePreOpenFailureDoesNotReleaseActiveHalfOpenProbe() throws Exception {
+    @ParameterizedTest
+    @ValueSource(ints = { 1, 2 })
+    void stalePreOpenFailureDoesNotReleaseActiveHalfOpenProbe(final int threshold) throws Exception {
         final CountDownLatch staleEntered = new CountDownLatch(1);
         final CountDownLatch releaseStale = new CountDownLatch(1);
         final CountDownLatch probeEntered = new CountDownLatch(1);
@@ -1192,17 +1195,18 @@ class DistributedCacheCircuitBreakerTest {
             throw new RuntimeException("backend down");
         });
 
-        final DistributedCache<String, String> cache = new DistributedCache<>(client, "", 2, 40L);
+        final DistributedCache<String, String> cache = new DistributedCache<>(client, "", threshold, 40L);
         final ExecutorService pool = Executors.newFixedThreadPool(2);
         try {
             // 1. Stale read admitted while circuit is closed.
             final Future<String> stale = pool.submit(() -> cache.getOrNull("stale"));
             assertTrue(staleEntered.await(5, TimeUnit.SECONDS));
 
-            // 2. Two failures open the circuit; backdate lastFailedTime past retryDelay (40 ms).
-            assertNull(cache.getOrNull("fail-1"));
-            assertNull(cache.getOrNull("fail-2"));
-            setBreakerState(cache, 2, System.nanoTime() - TimeUnit.SECONDS.toNanos(5));
+            // 2. Open the circuit and backdate the last failure past the retry delay.
+            for (int i = 0; i < threshold; i++) {
+                assertNull(cache.getOrNull("fail-" + i));
+            }
+            setBreakerState(cache, threshold, System.nanoTime() - TimeUnit.SECONDS.toNanos(5));
 
             // 3. Half-open probe starts and blocks inside backend.
             final Future<String> probe = pool.submit(() -> cache.getOrNull("probe"));
@@ -1222,6 +1226,7 @@ class DistributedCacheCircuitBreakerTest {
             releaseProbe.countDown();
             assertEquals("probe-ok", probe.get(5, TimeUnit.SECONDS));
             assertFalse(DistributedCacheBreakerAccess.probeInFlight(cache), "probe completion must release probeInFlight directly");
+            assertEquals(1, DistributedCacheBreakerAccess.failedCounter(cache), "the stale request failed after probe admission");
             // Wait naturally past retryDelay (40 ms) without resetting state via reflection so a stuck probe flag would fail here.
             Thread.sleep(60L);
             assertEquals("third-ok", cache.getOrNull("third"));

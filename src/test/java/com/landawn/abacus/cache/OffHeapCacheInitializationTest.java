@@ -22,6 +22,7 @@ import java.io.IOException;
 import java.io.InputStream;
 import java.lang.reflect.Constructor;
 import java.lang.reflect.Field;
+import java.lang.reflect.Method;
 import java.nio.ByteBuffer;
 import java.nio.charset.StandardCharsets;
 import java.sql.Timestamp;
@@ -83,6 +84,14 @@ class OffHeapCacheInitializationTest {
         final IllegalArgumentException failure = assertThrows(IllegalArgumentException.class, () -> AbstractOffHeapCache
                 .deserializeJsonFallback(ParserFactory.createJsonParser(), json.getBytes(StandardCharsets.UTF_8), N.typeOf(TimeUnit.class)));
         assertTrue(failure.getMessage().contains("Expected a single JSON enum token"));
+    }
+
+    @Test
+    void jsonFallbackRejectsMissingParserResultsForNullableAndEnumValues() {
+        final Parser<?, ?> parser = Mockito.mock(Parser.class);
+        final byte[] bytes = "[]".getBytes(StandardCharsets.UTF_8);
+        assertThrows(IllegalArgumentException.class, () -> AbstractOffHeapCache.deserializeJsonFallback(parser, bytes, N.typeOf(u.Nullable.class)));
+        assertThrows(IllegalArgumentException.class, () -> AbstractOffHeapCache.deserializeJsonFallback(parser, bytes, N.typeOf(TimeUnit.class)));
     }
 
     @Test
@@ -181,7 +190,7 @@ class OffHeapCacheInitializationTest {
     }
 
     @ParameterizedTest
-    @ValueSource(strings = { "[]", "[\"a\", \"b\"]", "unwrapped", "null" })
+    @ValueSource(strings = { "", "[", "[\"a\"", "[]", "[\"a\", \"b\"]", "unwrapped", "null" })
     void jsonTextFallbackRejectsMissingOrExtraElements(final String json) {
         assertThrows(IllegalArgumentException.class, () -> AbstractOffHeapCache.deserializeJsonFallback(ParserFactory.createJsonParser(),
                 json.getBytes(StandardCharsets.UTF_8), N.typeOf(String.class)));
@@ -604,6 +613,33 @@ class OffHeapCacheInitializationTest {
     }
 
     // Scheduling and lifecycle
+
+    @Test
+    void productionModeIgnoresADuplicateSlotReleaseWithoutLosingALiveNeighbor() throws Exception {
+        try (IsolatedOffHeapClasses classes = new IsolatedOffHeapClasses()) {
+            classes.loader.setDefaultAssertionStatus(false);
+            final Cache<String, Object> cache = classes.newCache();
+            try {
+                assertTrue(cache.put("removed", new byte[] { 1 }));
+                assertTrue(cache.put("live", new byte[] { 2 }));
+                final Object entry = ((Map<?, ?>) classes.field("entries").get(cache)).get("removed");
+                final Field firstSlot = entry.getClass().getDeclaredField("firstSlot");
+                firstSlot.setAccessible(true);
+                final long handle = firstSlot.getLong(entry);
+                cache.remove("removed");
+
+                final Method release = classes.base().getDeclaredMethod("releaseSlots", long[].class);
+                release.setAccessible(true);
+                release.invoke(cache, new long[] { handle });
+                assertTrue(cache.put("next", new byte[] { 3 }));
+                assertArrayEquals(new byte[] { 2 }, (byte[]) cache.getOrNull("live"));
+                assertArrayEquals(new byte[] { 3 }, (byte[]) cache.getOrNull("next"));
+                assertEquals(2, cache.size());
+            } finally {
+                cache.close();
+            }
+        }
+    }
 
     @Test
     @SuppressWarnings("unchecked")

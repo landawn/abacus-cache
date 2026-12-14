@@ -7,11 +7,13 @@ package com.landawn.abacus.cache;
 import static org.junit.jupiter.api.Assertions.assertAll;
 import static org.junit.jupiter.api.Assertions.assertArrayEquals;
 import static org.junit.jupiter.api.Assertions.assertEquals;
+import static org.junit.jupiter.api.Assertions.assertSame;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
 import java.io.ByteArrayInputStream;
 import java.io.ByteArrayOutputStream;
+import java.io.OutputStream;
 import java.sql.Timestamp;
 import java.time.Instant;
 import java.util.Arrays;
@@ -22,9 +24,11 @@ import java.util.concurrent.atomic.AtomicInteger;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.ValueSource;
+import org.mockito.Mockito;
 
 import com.esotericsoftware.kryo.Kryo;
 import com.esotericsoftware.kryo.KryoException;
+import com.esotericsoftware.kryo.KryoSerializable;
 import com.esotericsoftware.kryo.Serializer;
 import com.esotericsoftware.kryo.io.Input;
 import com.esotericsoftware.kryo.io.Output;
@@ -257,6 +261,56 @@ class CacheKryoTest {
         final byte[] encoded = cache.encode(Timestamp.from(Instant.ofEpochSecond(-1, 123_456_789)));
         final byte[] truncated = Arrays.copyOf(encoded, encoded.length - 1);
         assertThrows(KryoException.class, () -> cache.decode(truncated));
+    }
+
+    @Test
+    @SuppressWarnings("unchecked")
+    void displacedTimestampAndUuidUseDistinctFreeIdsAndProbesCannotBeReadAsValues() {
+        // Use a fresh resolver without abacus-common's Timestamp registration. The
+        // first fallback ID already belongs to an application class.
+        final Kryo kryo = new Kryo();
+        kryo.register(AdditionalValue.class, 16_380);
+        final KryoParser parser = Mockito.mock(KryoParser.class);
+        Mockito.doAnswer(call -> {
+            final KryoSerializable probe = call.getArgument(0);
+            probe.write(kryo, new Output(16));
+            assertThrows(KryoException.class, () -> probe.read(kryo, new Input(new byte[0])));
+            return null;
+        }).when(parser).serialize(Mockito.any(KryoSerializable.class), Mockito.isNull(), Mockito.any(OutputStream.class));
+
+        try (var factory = Mockito.mockStatic(ParserFactory.class)) {
+            factory.when(ParserFactory::createKryoParser).thenReturn(parser);
+            assertSame(parser, CacheKryo.createParser());
+        }
+        Mockito.verify(parser).register(Mockito.eq(Timestamp.class), Mockito.any(Serializer.class), Mockito.eq(16_381));
+        Mockito.verify(parser).register(Mockito.eq(UUID.class), Mockito.any(Serializer.class), Mockito.eq(16_382));
+
+        // Neither an absent nor an implicit registration gives a fixed byte-array header.
+        assertEquals(0, CacheKryo.byteArrayPayloadSize(parser, 128));
+        kryo.setRegistrationRequired(false);
+        kryo.getRegistration(byte[].class);
+        assertEquals(0, CacheKryo.byteArrayPayloadSize(parser, 128));
+    }
+
+    @Test
+    void decodePreservesRegistrationConflictsAndTheOriginalPayloadFailure() {
+        final byte[] payload = { 42 };
+        final KryoParser parser = Mockito.mock(KryoParser.class);
+        final IllegalArgumentException failure = new IllegalArgumentException("decode failed");
+        Mockito.when(parser.decode(payload)).thenThrow(failure);
+        Mockito.when(parser.decode(new byte[] { 0 })).thenThrow(new IllegalArgumentException("duplicate ID")).thenThrow(new KryoException("probe failed"));
+
+        assertSame(failure, assertThrows(IllegalArgumentException.class, () -> CacheKryo.decode(parser, payload, "test")));
+        assertSame(failure, assertThrows(KryoException.class, () -> CacheKryo.decode(parser, payload, "test")).getCause());
+    }
+
+    @Test
+    void instantiationErrorFromAnAbstractPayloadKeepsItsCause() {
+        final KryoParser parser = Mockito.mock(KryoParser.class);
+        final InstantiationError failure = new InstantiationError("abstract value");
+        final byte[] payload = { 1 };
+        Mockito.when(parser.decode(payload)).thenThrow(failure);
+        assertSame(failure, assertThrows(KryoException.class, () -> CacheKryo.decode(parser, payload, "test")).getCause());
     }
 
     @Test
