@@ -887,6 +887,7 @@ class LocalCacheTest {
         when(pool.isClosed()).thenReturn(false);
 
         final LocalCache<String, String> cache = new LocalCache<>(pool, 0L, 0L);
+        cache.setProperty("region", "east");
         final FutureTask<Throwable> closeTask = new FutureTask<>(() -> {
             try {
                 cache.close();
@@ -904,6 +905,9 @@ class LocalCacheTest {
             assertThrows(IllegalStateException.class, () -> cache.put("k", "v"));
             assertThrows(IllegalStateException.class, () -> cache.getOrNull("k"));
             assertThrows(IllegalStateException.class, cache::size);
+            assertThrows(IllegalStateException.class, () -> cache.setProperty("region", "west"));
+            assertThrows(IllegalStateException.class, () -> cache.removeProperty("region"));
+            assertEquals("east", cache.getProperty("region"));
             org.mockito.Mockito.verify(pool, org.mockito.Mockito.never()).size();
             org.mockito.Mockito.verify(pool, org.mockito.Mockito.never()).get("k");
 
@@ -911,6 +915,8 @@ class LocalCacheTest {
             finishClose.countDown();
             assertInstanceOf(IllegalStateException.class, closeTask.get(5, TimeUnit.SECONDS));
             assertFalse(cache.isClosed());
+            assertEquals("east", cache.setProperty("region", "west"));
+            assertEquals("west", cache.removeProperty("region"));
             cache.close();
             assertTrue(cache.isClosed());
         } finally {

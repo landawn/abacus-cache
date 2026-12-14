@@ -16,6 +16,7 @@ import java.util.Arrays;
 import java.util.Collection;
 import java.util.HashMap;
 import java.util.Map;
+import java.util.concurrent.Executors;
 import java.util.concurrent.atomic.AtomicInteger;
 
 import org.junit.jupiter.api.Test;
@@ -42,6 +43,23 @@ class AbstractDistributedCacheClientTest {
     @Test
     void serverUrl() {
         assertEquals(SERVER_URL, client.serverUrl());
+    }
+
+    @Test
+    void repeatedReportsOfASharedFailureKeepOnlyOneDiagnostic() {
+        final IllegalStateException shared = new IllegalStateException("backend unavailable");
+        final IllegalStateException diagnostic = new IllegalStateException("logger unavailable");
+        final AtomicInteger attempts = new AtomicInteger();
+        try (var reporters = Executors.newVirtualThreadPerTaskExecutor()) {
+            for (int i = 0; i < 100; i++) {
+                reporters.execute(() -> AbstractDistributedCacheClient.reportFailure(shared, () -> {
+                    // Appenders can reuse an exception or create one for each call.
+                    throw attempts.incrementAndGet() % 2 == 0 ? diagnostic : new IllegalStateException("another diagnostic");
+                }));
+            }
+        }
+        assertEquals(100, attempts.get());
+        assertEquals(1, shared.getSuppressed().length);
     }
 
     // Bulk reads

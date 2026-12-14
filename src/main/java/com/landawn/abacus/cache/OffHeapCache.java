@@ -93,6 +93,8 @@ import lombok.experimental.Accessors;
  *     nanosecond precision for top-level {@link java.sql.Timestamp} values and {@code Timestamp[]}
  *     arrays. These date formats require integer JSON components. A timestamp array can
  *     contain explicit nulls. Missing elements and fractional fields fail decoding.
+ *     Arrays of {@link java.time.Instant}, {@link java.time.OffsetDateTime} and
+ *     {@link java.time.ZonedDateTime} retain nanoseconds and any offset or zone ID.
  *     Arrays of date subclasses require custom callbacks. Other nested dates
  *     follow the JSON parser's formatting rules. When only one callback is customized, the
  *     other uses the ordinary JSON parser format without the cache's scalar wrappers.</li>
@@ -197,15 +199,7 @@ public class OffHeapCache<K, V> extends AbstractOffHeapCache<K, V> {
     @SuppressWarnings("removal")
     private static final long BYTE_ARRAY_BASE = UNSAFE.arrayBaseOffset(byte[].class);
 
-    private static final VarHandle DEALLOCATED;
-
-    static {
-        try {
-            DEALLOCATED = MethodHandles.lookup().findVarHandle(OffHeapCache.class, "deallocated", int.class);
-        } catch (final ReflectiveOperationException e) {
-            throw new ExceptionInInitializerError(e);
-        }
-    }
+    private static final VarHandle DEALLOCATED = fieldHandle(MethodHandles.lookup(), "deallocated", int.class);
 
     // Must keep NO field initializer (not even "= 0"): deallocate() can run inside the super
     // constructor's failure cleanup before subclass instance field initializers execute.
@@ -411,6 +405,7 @@ public class OffHeapCache<K, V> extends AbstractOffHeapCache<K, V> {
      *         used for all subsequent memory access operations via copyToMemory and copyFromMemory.
      * @throws IllegalArgumentException if {@code capacityInBytes} is negative. Unreachable
      *         through normal construction because {@code capacityInMB} is validated to be positive first.
+     * @throws IllegalStateException if this cache has already allocated its native region
      * @throws OutOfMemoryError if the allocation fails due to insufficient native memory available on the system
      * @see #deallocate()
      * @see #copyToMemory(long, byte[], int, int)
@@ -421,6 +416,12 @@ public class OffHeapCache<K, V> extends AbstractOffHeapCache<K, V> {
     protected long allocate(final long capacityInBytes) throws IllegalArgumentException, OutOfMemoryError {
         if (capacityInBytes < 0L) {
             throw new IllegalArgumentException("capacityInBytes must be non-negative: " + capacityInBytes);
+        }
+
+        // The constructor assigns baseAddress exactly once. A second allocation, even
+        // after close(), would have no owner to release it.
+        if (baseAddress != 0L) {
+            throw new IllegalStateException("This off-heap memory region has already been allocated");
         }
 
         // Unsafe.allocateMemory aligns the size up to a heap word (8 bytes), which wraps to a

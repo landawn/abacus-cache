@@ -282,15 +282,21 @@ public class JRedisCluster<T> extends AbstractJedisCacheClient<T> {
 
         final Map<String, T> result = HashMap.newHashMap(Math.min(keyCount, JRedis.MGET_BATCH_SIZE));
         final Map<Integer, SlotGroup> bySlot = LinkedHashMap.newLinkedHashMap(Math.min(keyCount, 1024));
+        int previousSlot = -1;
+        SlotGroup current = null;
         for (final String key : keyBytesByKey.keySet()) {
             // Compute the Redis Cluster slot directly over UTF-8 code units without allocating
             // a byte[] and without depending on Jedis's mutable SafeEncoder.DEFAULT_CHARSET.
             final int slot = utf8ClusterSlot(key);
-            final SlotGroup group = bySlot.computeIfAbsent(slot, _ -> new SlotGroup());
-            group.add(key);
-            if (group.size() == JRedis.MGET_BATCH_SIZE) {
-                readSlotBatch(group, result);
-                group.clearAfterFlush();
+            // Adjacent hash-tagged keys often share a slot. Skip boxing and looking it up again.
+            if (slot != previousSlot) {
+                current = bySlot.computeIfAbsent(slot, _ -> new SlotGroup());
+                previousSlot = slot;
+            }
+            current.add(key);
+            if (current.size() == JRedis.MGET_BATCH_SIZE) {
+                readSlotBatch(current, result);
+                current.clearAfterFlush();
             }
         }
 
@@ -357,21 +363,12 @@ public class JRedisCluster<T> extends AbstractJedisCacheClient<T> {
 
     private void readSlotBatch(final SlotGroup group, final Map<String, T> result) {
         assertNotShutdown();
-        final int batchLen = group.size();
-        final byte[][] encoded = new byte[batchLen][];
-        for (int i = 0; i < batchLen; i++) {
-            encoded[i] = group.keyAt(i).getBytes(Charsets.UTF_8);
+        final List<String> names = group.keys == null ? List.of(group.firstKey) : group.keys;
+        final byte[][] encoded = new byte[names.size()][];
+        for (int i = 0; i < encoded.length; i++) {
+            encoded[i] = names.get(i).getBytes(Charsets.UTF_8);
         }
-        final List<byte[]> values = dispatch(() -> cluster.mget(encoded));
-        if (values == null || values.size() != batchLen) {
-            throw new JedisException("Expected " + batchLen + " MGET results, received " + (values == null ? "null" : values.size()));
-        }
-        for (int i = 0; i < batchLen; i++) {
-            final T decoded = decode(values.get(i));
-            if (decoded != null) {
-                result.put(group.keyAt(i), decoded);
-            }
-        }
+        readBatch(cluster, encoded, names.iterator(), result);
     }
 
     /** Compact slot accumulator storing only String keys (encoding UTF-8 lazily per batch). */
@@ -395,10 +392,6 @@ public class JRedisCluster<T> extends AbstractJedisCacheClient<T> {
 
         int size() {
             return keys != null ? keys.size() : (firstKey == null ? 0 : 1);
-        }
-
-        String keyAt(final int index) {
-            return keys != null ? keys.get(index) : firstKey;
         }
 
         void clearAfterFlush() {
@@ -452,12 +445,6 @@ public class JRedisCluster<T> extends AbstractJedisCacheClient<T> {
      */
     @Override
     protected void closeClients() throws Error {
-        try {
-            cluster.close();
-        } catch (final RuntimeException e) {
-            if (logger.isWarnEnabled()) {
-                logger.warn("Failed to close the Redis Cluster client during disconnect()", e);
-            }
-        }
+        closeClient(cluster, logger, "Failed to close the Redis Cluster client during disconnect()");
     }
 }

@@ -14,6 +14,7 @@
 
 package com.landawn.abacus.cache;
 
+import java.io.OutputStream;
 import java.sql.Timestamp;
 import java.util.UUID;
 
@@ -25,6 +26,7 @@ import com.esotericsoftware.kryo.Registration;
 import com.esotericsoftware.kryo.Serializer;
 import com.esotericsoftware.kryo.io.Input;
 import com.esotericsoftware.kryo.io.Output;
+import com.esotericsoftware.kryo.serializers.DefaultArraySerializers;
 import com.esotericsoftware.kryo.serializers.DefaultSerializers;
 import com.esotericsoftware.kryo.serializers.ImmutableSerializer;
 import com.landawn.abacus.parser.KryoParser;
@@ -36,6 +38,7 @@ final class CacheKryo {
     // Valid Kryo encoding of a null root reference; probing with it triggers Kryo instance
     // initialization (and any registration-ID conflict) without allocating user objects.
     private static final byte[] NULL_PAYLOAD = { 0 };
+    private static final OutputStream DISCARD = OutputStream.nullOutputStream();
 
     private static volatile KryoParser shared;
 
@@ -66,7 +69,7 @@ final class CacheKryo {
     static KryoParser createParser() {
         final KryoParser parser = ParserFactory.createKryoParser();
         final Registrations existing = new Registrations();
-        parser.encode(existing);
+        parser.serialize(existing, null, DISCARD);
         if (existing.timestampId >= 0) {
             parser.register(Timestamp.class, new CacheTimestampSerializer(), existing.timestampId);
         } else if (existing.defaultTimestamp) {
@@ -80,12 +83,45 @@ final class CacheKryo {
     }
 
     /**
+     * KryoParser refreshes its pooled instances on global registration changes. Check the
+     * current serializer for each large array. A cached header could reject a compressed
+     * value that actually fits, or bypass a custom serializer for an empty array.
+     */
+    static long byteArrayPayloadSize(final KryoParser parser, final int length) {
+        final ByteArrayHeader header = new ByteArrayHeader();
+        parser.serialize(header, null, DISCARD);
+        // The stock serializer writes a positive varint for length + 1, then the bytes.
+        return header.size == 0 ? 0 : header.size + Output.varIntLength(length + 1, true) + length;
+    }
+
+    private interface RegistrationProbe extends KryoSerializable {
+        @Override
+        default void read(final Kryo kryo, final Input input) {
+            throw new KryoException("Cache registration metadata cannot be read as a cache value");
+        }
+    }
+
+    private static final class ByteArrayHeader implements RegistrationProbe {
+        private long size;
+
+        @Override
+        public void write(final Kryo kryo, final Output output) {
+            final Registration bytes = kryo.getClassResolver().getRegistration(byte[].class);
+            if (bytes != null && bytes.getId() >= 0 && bytes.getSerializer().getClass() == DefaultArraySerializers.ByteArraySerializer.class) {
+                final long start = output.total();
+                kryo.writeClass(output, byte[].class);
+                size = output.total() - start;
+            }
+        }
+    }
+
+    /**
      * A local Kryo registration can silently replace an application's serializer at the same
      * wire ID. KryoParser has no registry accessor, so inspect the configured resolver once,
      * via Kryo's serialization callback, before installing defaults. The bytes are discarded.
      * Looking up the class on the resolver avoids implicitly registering it.
      */
-    private static final class Registrations implements KryoSerializable {
+    private static final class Registrations implements RegistrationProbe {
         private boolean defaultTimestamp;
         private int timestampId = -1;
         private int uuidId = -1;
@@ -115,11 +151,6 @@ final class CacheKryo {
                 id++;
             }
             return id;
-        }
-
-        @Override
-        public void read(final Kryo kryo, final Input input) {
-            throw new KryoException("Cache registration metadata cannot be read as a cache value");
         }
     }
 

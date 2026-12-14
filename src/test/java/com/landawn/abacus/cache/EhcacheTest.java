@@ -756,6 +756,8 @@ class EhcacheTest {
 
         assertThrows(IllegalStateException.class, () -> wrapper.getOrNull("key"));
         assertTrue(wrapper.isClosed());
+        assertThrows(IllegalStateException.class, () -> wrapper.put("key", "later"));
+        assertThrows(IllegalStateException.class, () -> wrapper.setProperty("region", "east"));
         org.mockito.Mockito.verifyNoInteractions(delegate);
     }
 

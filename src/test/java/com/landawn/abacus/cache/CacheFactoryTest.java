@@ -341,6 +341,24 @@ class CacheFactoryTest {
             }
         }
 
+        @Test
+        void wrapperFailureSurvivesAnUndeclaredInterruptionDuringCleanup() {
+            final InterruptedException interrupted = new InterruptedException("client interrupted");
+            try (MockedConstruction<SpyMemcached> clients = Mockito.mockConstruction(SpyMemcached.class,
+                    (client, _) -> Mockito.doAnswer(_ -> {
+                        throw interrupted;
+                    }).when(client).disconnect());
+                 MockedConstruction<DistributedCache> wrappers = failingWrapperConstruction()) {
+                final RuntimeException failure = assertThrows(RuntimeException.class, () -> CacheFactory.createCache("Memcached(127.0.0.1:11211)"));
+                assertTrue(Thread.interrupted());
+                assertSame(WRAPPER_FAILURE, rootCause(failure));
+                assertEquals(List.of(interrupted), List.of(failure.getSuppressed()));
+                Mockito.verify(clients.constructed().getFirst()).disconnect();
+            } finally {
+                Thread.interrupted();
+            }
+        }
+
         /**
          * An invalid key prefix is rejected before the client is built, so no connection, I/O thread, or
          * DNS lookup is started for a specification that can never yield a cache.
@@ -943,6 +961,55 @@ class CacheFactoryTest {
                 assertTrue(memcached.constructed().isEmpty());
                 assertTrue(redis.constructed().isEmpty());
                 assertTrue(cluster.constructed().isEmpty());
+            }
+        }
+
+        @ParameterizedTest
+        @ValueSource(strings = { "Memcached", "Redis", "RedisCluster" })
+        void malformedServerCharactersAreRejectedBeforeConstructingAClient(final String provider) {
+            try (MockedConstruction<SpyMemcached> memcached = Mockito.mockConstruction(SpyMemcached.class);
+                 MockedConstruction<JRedis> redis = Mockito.mockConstruction(JRedis.class);
+                 MockedConstruction<JRedisCluster> cluster = Mockito.mockConstruction(JRedisCluster.class)) {
+                for (final String address : List.of("\0host:7000", "host:7000\0", "bad\u3000host:7000", "bad\u00A0host:7000", "bad\uD800host:7000",
+                        "bad\uDC00host:7000", "host:7000 other\u007F:7001")) {
+                    final IllegalArgumentException failure = assertThrows(IllegalArgumentException.class,
+                            () -> CacheFactory.createCache(provider + "(\"" + address + "\")"));
+                    assertTrue(failure.getMessage().contains("Invalid character in provider specification"), failure.getMessage());
+                }
+                // The argument parser normally strips these characters from unquoted fields.
+                for (final String arguments : List.of("\u001chost:7000", "host:7000\u001d", "host:7000,\u001eprefix:", "host:7000,\u001f5000",
+                        "host:7000\u3000,prefix:")) {
+                    assertThrows(IllegalArgumentException.class, () -> CacheFactory.createCache(provider + "(" + arguments + ")"), arguments);
+                }
+                assertTrue(memcached.constructed().isEmpty());
+                assertTrue(redis.constructed().isEmpty());
+                assertTrue(cluster.constructed().isEmpty());
+            }
+        }
+
+        @Test
+        void serverListsPreserveAsciiSeparatorsAndWellFormedUnicode() {
+            final String servers = "host:7000,\tlocalhost:7001\r\n[::1]:7002\f\u000B\uD840\uDC00.example:7003";
+            try (MockedConstruction<JRedis> clients = Mockito.mockConstruction(JRedis.class,
+                    (_, context) -> assertEquals(servers, context.arguments().getFirst()))) {
+                final Cache<?, ?> cache = CacheFactory.createCache("Redis(\"" + servers + "\")");
+                try {
+                    assertEquals(1, clients.constructed().size());
+                } finally {
+                    cache.close();
+                }
+            }
+        }
+
+        @Test
+        void customProvidersRetainTheirOwnArgumentSyntax() {
+            final String text = "custom\u3000value";
+            final DummyProviderCache<String, Object> custom = (DummyProviderCache<String, Object>) CacheFactory.<String, Object>createCache(
+                    DummyProviderCache.class.getName() + "(\"" + text + "\")");
+            try {
+                assertEquals(text, custom.serverUrl());
+            } finally {
+                custom.close();
             }
         }
 

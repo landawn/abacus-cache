@@ -54,6 +54,7 @@ import java.util.concurrent.CyclicBarrier;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
 import java.util.concurrent.Future;
+import java.util.concurrent.FutureTask;
 import java.util.concurrent.ScheduledExecutorService;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.TimeoutException;
@@ -75,6 +76,7 @@ import org.junit.jupiter.params.provider.NullSource;
 import org.junit.jupiter.params.provider.ValueSource;
 import org.mockito.MockedStatic;
 import org.mockito.Mockito;
+import org.mockito.stubbing.Answer;
 
 import com.landawn.abacus.logging.Logger;
 import com.landawn.abacus.logging.LoggerFactory;
@@ -82,6 +84,7 @@ import com.landawn.abacus.pool.ActivityPrint;
 import com.landawn.abacus.type.ByteBufferType;
 import com.landawn.abacus.type.Type;
 import com.landawn.abacus.util.N;
+import com.landawn.abacus.util.function.TriFunction;
 
 class AbstractOffHeapCacheTest {
 
@@ -2816,6 +2819,50 @@ class AbstractOffHeapCacheTest {
     @Nested
     class ExpirationAndMaintenance {
 
+        @Test
+        void rejectedExpiringPutDoesNotStartSweepsOfPermanentEntries() throws Exception {
+            final HeapOffHeapCache cache = new HeapOffHeapCache(mock(Logger.class));
+            try {
+                assertTrue(cache.put("permanent", new byte[1], 0, 0));
+                final AbstractOffHeapCache.Entry<byte[]> permanent = entriesOf(cache).get("permanent");
+                final ActivityPrint activity = Mockito.spy(permanent.activityPrint);
+                setEntryActivityPrint(permanent, activity);
+
+                assertFalse(cache.put("oversized", new byte[AbstractOffHeapCache.SEGMENT_SIZE + 1], 1_000L, 0));
+                runMaintenance(cache);
+                Mockito.verifyNoInteractions(activity);
+
+                assertTrue(cache.put("temporary", new byte[1], 1_000L, 0));
+                setActivityTime(entriesOf(cache).get("temporary").activityPrint, "createdTime", 0L);
+                runMaintenance(cache);
+                assertEquals(1, cache.size());
+                assertTrue(cache.containsKey("permanent"));
+                assertEquals(1, cache.stats().evictionCount());
+            } finally {
+                cache.close();
+            }
+        }
+
+        @Test
+        void failedMaintenanceDiagnosticsDoNotCancelSubsequentPasses() throws Exception {
+            final Logger logger = mock(Logger.class);
+            doThrow(new IllegalStateException("logging unavailable")).when(logger).warn(anyString(), any(Throwable.class));
+            final HeapOffHeapCache cache = new HeapOffHeapCache(logger);
+            try {
+                assertTrue(cache.put("occupant", new byte[1]));
+                cache.remove("occupant");
+                installFailingReclamation(cache).armed = true;
+                // Any exception escaping this task cancels scheduleWithFixedDelay permanently.
+                runMaintenance(cache);
+                verify(logger).warn(startsWith("Off-heap cache maintenance pass failed"), isA(OutOfMemoryError.class));
+                assertFalse(cache.stats().occupiedSlots().isEmpty());
+                runMaintenance(cache);
+                assertTrue(cache.stats().occupiedSlots().isEmpty());
+            } finally {
+                cache.close();
+            }
+        }
+
         /**
          * Idle-time expiry (as opposed to TTL expiry, which every other expiry test uses): an entry
          * whose {@code maxIdleTime} elapses without an access reads as absent, is removed lazily, and
@@ -4125,8 +4172,12 @@ class AbstractOffHeapCacheTest {
         };
 
         PromotionCopyOffHeapCache(final Map<String, byte[]> backing) {
-            super(1, DEFAULT_MAX_BLOCK_SIZE, 0, 60_000L, 60_000L, DEFAULT_VACATING_FACTOR, null, null, newInMemoryStore(backing), false,
-                    (activity, size, elapsed) -> true, (key, value, size) -> 2, LoggerFactory.getLogger(PromotionCopyOffHeapCache.class));
+            this(newInMemoryStore(backing), (key, value, size) -> 2, LoggerFactory.getLogger(PromotionCopyOffHeapCache.class));
+        }
+
+        PromotionCopyOffHeapCache(final OffHeapStore<String> store, final TriFunction<String, byte[], Integer, Integer> selector, final Logger logger) {
+            super(1, DEFAULT_MAX_BLOCK_SIZE, 0, 60_000L, 60_000L, DEFAULT_VACATING_FACTOR, null, null, store, false, (activity, size, elapsed) -> true,
+                    selector, logger);
         }
 
         @Override
@@ -4582,6 +4633,317 @@ class AbstractOffHeapCacheTest {
         @Override
         protected void copyFromMemory(final long startPtr, final byte[] bytes, final int destOffset, final int len) {
             System.arraycopy(memory, (int) startPtr, bytes, destOffset, len);
+        }
+    }
+
+    @Test
+    void diskRemovalWarningCanReadTheRetiredKeyAndCannotUndoRemoval() {
+        final Logger logger = mock(Logger.class);
+        final OffHeapStore<Object> store = mock(OffHeapStore.class);
+        when(store.put(any(), any(byte[].class))).thenReturn(true);
+        when(store.remove("k")).thenThrow(new IllegalStateException("try again")).thenReturn(true);
+
+        final HeapOffHeapCache cache = new HeapOffHeapCache(logger, store);
+        try {
+            final AtomicBoolean observed = new AtomicBoolean();
+            Mockito.doAnswer(call -> {
+                // Guard the read so a regression fails the test without blocking on our own write hold.
+                if (cache.size() == 0 && !cache.containsKey("k")) {
+                    observed.set(cache.getOrNull("k") == null);
+                }
+                Thread.interrupted(); // An appender waiting on its queue can clear the caller's flag.
+                throw new IllegalStateException("appender unavailable");
+            }).when(logger).warn(anyString(), any(Throwable.class));
+
+            assertTrue(cache.put("k", new byte[] { 1 }));
+            Thread.currentThread().interrupt();
+            try {
+                cache.remove("k");
+                assertTrue(Thread.currentThread().isInterrupted());
+            } finally {
+                Thread.interrupted();
+            }
+            assertTrue(observed.get(), "logging must see the completed retirement");
+            assertTrue(cache.keySet().isEmpty());
+            cache.clear();
+            verify(store, times(2)).remove("k");
+        } finally {
+            cache.close();
+        }
+    }
+
+    @ParameterizedTest
+    @ValueSource(booleans = { false, true })
+    void diskCleanupWarningsCanWaitForAnotherThreadToReadTheRemovedKey(final boolean expiry) throws Exception {
+        final Logger logger = mock(Logger.class);
+        final Map<String, byte[]> backing = new ConcurrentHashMap<>();
+        final IllegalStateException failure = new IllegalStateException("try again");
+        final OffHeapStore<String> store = newRemoveFailingStore(backing, new AtomicInteger(1), failure);
+        final PromotionCopyOffHeapCache cache = new PromotionCopyOffHeapCache(store, (key, value, size) -> 2, logger);
+        try {
+            // Exercise both warnings on the same failed removal.
+            final Field threshold = AbstractOffHeapCache.class.getDeclaredField("orphanedStoreKeysWarnAt");
+            threshold.setAccessible(true);
+            threshold.setInt(cache, 1);
+            final List<Boolean> observations = new ArrayList<>();
+            final Answer<Void> probe = call -> {
+                // A same-thread read can reenter the map's bin lock. A second thread would block on it.
+                final FutureTask<Boolean> read = new FutureTask<>(() -> cache.containsKey("k"));
+                Thread.startVirtualThread(read);
+                observations.add(read.get(5, TimeUnit.SECONDS));
+                return null;
+            };
+            Mockito.doAnswer(probe).when(logger).warn(contains("orphaned OffHeapStore bytes"));
+            Mockito.doAnswer(probe).when(logger).warn(anyString(), eq(failure));
+
+            assertTrue(cache.put("k", new byte[] { 1 }));
+            if (expiry) {
+                setActivityTime(entriesOf(cache).get("k").activityPrint, "createdTime", 0L);
+                assertNull(cache.getOrNull("k"));
+            } else {
+                cache.remove("k");
+            }
+
+            assertEquals(List.of(false, false), observations, "both warnings must see a completed removal without blocking the reader");
+            assertTrue(cache.keySet().isEmpty());
+            assertTrue(backing.containsKey("k"));
+            cache.clear();
+            assertTrue(backing.isEmpty());
+        } finally {
+            cache.close();
+        }
+    }
+
+    @Test
+    void diskCleanupWarningCanWaitForAReadBehindAQueuedClose() throws Exception {
+        final Logger logger = mock(Logger.class);
+        final OffHeapStore<Object> store = mock(OffHeapStore.class);
+        when(store.put(any(), any(byte[].class))).thenReturn(true);
+        final HeapOffHeapCache cache = new HeapOffHeapCache(logger, store);
+        final ReentrantReadWriteLock lifecycle = lifecycleLockOf(cache);
+        final FutureTask<Void> close = new FutureTask<>(cache::close, null);
+        try {
+            when(store.remove("k")).thenAnswer(_ -> {
+                final Thread writer = Thread.startVirtualThread(close);
+                awaitCondition("close queued behind removal", () -> lifecycle.hasQueuedThread(writer));
+                throw new IllegalStateException("store unavailable");
+            }).thenReturn(true);
+            final AtomicBoolean observed = new AtomicBoolean();
+            Mockito.doAnswer(_ -> {
+                // getOrNull needs a lifecycle read hold. A queued writer prevents a new reader
+                // from entering until the original remover drops its own read hold.
+                final FutureTask<?> reader = new FutureTask<>(() -> assertThrows(IllegalStateException.class, () -> cache.getOrNull("k")));
+                Thread.startVirtualThread(reader);
+                reader.get(5, TimeUnit.SECONDS);
+                observed.set(true);
+                return null;
+            }).when(logger).warn(anyString(), any(Throwable.class));
+
+            assertTrue(cache.put("k", new byte[] { 1 }));
+            cache.remove("k");
+            close.get(5, TimeUnit.SECONDS);
+            assertTrue(observed.get(), "the appender must be able to wait for the reader");
+            verify(store, times(2)).remove("k");
+        } finally {
+            cache.close();
+        }
+    }
+
+    @ParameterizedTest
+    @ValueSource(strings = { "clear", "maintenance", "close" })
+    void bulkCleanupSummarizesRepeatedFailuresAfterUnlocking(final String operation) throws Exception {
+        final Logger logger = mock(Logger.class);
+        final OffHeapStore<Object> store = mock(OffHeapStore.class);
+        when(store.put(any(), any(byte[].class))).thenReturn(true);
+        when(store.remove(any())).thenThrow(new IllegalStateException("offline")).thenThrow(new IllegalStateException("still offline")).thenReturn(true);
+        final HeapOffHeapCache cache = new HeapOffHeapCache(logger, store);
+        try {
+            final ReentrantReadWriteLock lifecycle = lifecycleLockOf(cache);
+            final List<String> messages = new ArrayList<>();
+            Mockito.doAnswer(call -> {
+                if (lifecycle.getReadHoldCount() == 0 && !lifecycle.isWriteLockedByCurrentThread()) {
+                    messages.add(call.getArgument(0));
+                }
+                return null;
+            }).when(logger).warn(anyString(), any(Throwable.class));
+
+            assertTrue(cache.put("one", new byte[] { 1 }));
+            assertTrue(cache.put("two", new byte[] { 2 }));
+            switch (operation) {
+                case "clear" -> cache.clear();
+                case "close" -> cache.close();
+                case "maintenance" -> {
+                    for (final var entry : entriesOf(cache).values()) {
+                        setActivityTime(entry.activityPrint, "createdTime", 0L);
+                    }
+                    runMaintenance(cache);
+                }
+                default -> throw new AssertionError(operation);
+            }
+            assertEquals(1, messages.size());
+            assertTrue(messages.getFirst().contains("2 occurrences"));
+            assertTrue(entriesOf(cache).isEmpty());
+        } finally {
+            cache.close();
+        }
+    }
+
+    @Test
+    void nestedRemovalDefersItsWarningUntilTheOuterReadUnlocks() throws Exception {
+        final Logger logger = mock(Logger.class);
+        final OffHeapStore<Object> store = mock(OffHeapStore.class);
+        when(store.put(any(), any(byte[].class))).thenReturn(true);
+        when(store.remove("nested")).thenThrow(new IllegalStateException("offline")).thenReturn(true);
+        final HeapOffHeapCache cache = new HeapOffHeapCache(logger, store);
+        try {
+            final ReentrantReadWriteLock lifecycle = lifecycleLockOf(cache);
+            final List<Integer> readHolds = new ArrayList<>();
+            Mockito.doAnswer(_ -> readHolds.add(lifecycle.getReadHoldCount())).when(logger).warn(anyString(), any(Throwable.class));
+            when(store.get("outer")).thenAnswer(_ -> {
+                cache.remove("nested");
+                assertTrue(readHolds.isEmpty());
+                return new byte[] { 1 };
+            });
+            assertTrue(cache.put("outer", new byte[] { 1 }));
+            assertTrue(cache.put("nested", new byte[] { 2 }));
+            assertArrayEquals(new byte[] { 1 }, cache.getOrNull("outer"));
+            assertEquals(List.of(0), readHolds);
+        } finally {
+            cache.close();
+        }
+    }
+
+    @ParameterizedTest
+    @ValueSource(booleans = { false, true })
+    void orphanThresholdWarningErrorPropagatesAfterBothWarningsAndRetirement(final boolean bothFail) throws Exception {
+        final Logger logger = mock(Logger.class);
+        final OffHeapStore<Object> store = mock(OffHeapStore.class);
+        final IllegalStateException failure = new IllegalStateException("store unavailable");
+        when(store.put(any(), any(byte[].class))).thenReturn(true);
+        when(store.remove("k")).thenThrow(failure).thenReturn(true);
+        final AssertionError diagnostic = new AssertionError("threshold warning failed");
+        doThrow(diagnostic).when(logger).warn(contains("orphaned OffHeapStore bytes"));
+        final AssertionError second = new AssertionError("removal warning failed");
+        if (bothFail) {
+            doThrow(second).when(logger).warn(anyString(), eq(failure));
+        }
+        final HeapOffHeapCache cache = new HeapOffHeapCache(logger, store);
+        try {
+            final Field threshold = AbstractOffHeapCache.class.getDeclaredField("orphanedStoreKeysWarnAt");
+            threshold.setAccessible(true);
+            threshold.setInt(cache, 1);
+            assertTrue(cache.put("k", new byte[] { 1 }));
+            assertSame(diagnostic, assertThrows(AssertionError.class, () -> cache.remove("k")));
+            assertEquals(bothFail ? List.of(second) : List.of(), List.of(diagnostic.getSuppressed()));
+            verify(logger).warn(anyString(), eq(failure));
+            assertFalse(cache.containsKey("k"));
+            cache.clear();
+            verify(store, times(2)).remove("k");
+        } finally {
+            cache.close();
+        }
+    }
+
+    @ParameterizedTest
+    @ValueSource(booleans = { false, true })
+    void diskCleanupWarningErrorLeavesTheReplacementOrPromotionReadable(final boolean promotion) throws Exception {
+        final Logger logger = mock(Logger.class);
+        final Map<String, byte[]> backing = new ConcurrentHashMap<>();
+        final IllegalStateException failure = new IllegalStateException("try again");
+        final AssertionError diagnostic = new AssertionError("appender unavailable");
+        final OffHeapStore<String> store = newRemoveFailingStore(backing, new AtomicInteger(1), failure);
+        final PromotionCopyOffHeapCache cache = new PromotionCopyOffHeapCache(store, null, logger);
+        try {
+            final AtomicBoolean visibleToAppender = new AtomicBoolean();
+            final ReentrantReadWriteLock lifecycle = lifecycleLockOf(cache);
+            Mockito.doAnswer(_ -> {
+                assertEquals(0, lifecycle.getReadHoldCount());
+                visibleToAppender.set(cache.containsKey("k"));
+                throw diagnostic;
+            }).when(logger).warn(anyString(), eq(failure));
+
+            final byte[] original = { 1, 2, 3 };
+            final byte[] replacement = { 4, 5 };
+            assertTrue(cache.put("filler", new byte[AbstractOffHeapCache.SEGMENT_SIZE]));
+            assertTrue(cache.put("k", original));
+            cache.remove("filler");
+            assertEquals(1, cache.stats().sizeOnDisk());
+
+            final Executable operation = promotion ? () -> cache.getOrNull("k") : () -> cache.put("k", replacement);
+            assertSame(diagnostic, assertThrows(AssertionError.class, operation));
+
+            assertTrue(visibleToAppender.get(), "the new mapping must be published before the warning");
+            assertTrue(cache.containsKey("k"));
+            assertArrayEquals(promotion ? original : replacement, cache.getOrNull("k"));
+            assertEquals(1, cache.size());
+            assertEquals(0, cache.stats().sizeOnDisk());
+            assertEquals(promotion ? 1 : 0, cache.stats().hitCountFromDisk());
+            assertEquals(promotion ? 2 : 3, cache.stats().putCount());
+            assertTrue(backing.containsKey("k"));
+            cache.clear();
+            assertTrue(backing.isEmpty());
+            assertTrue(cache.stats().occupiedSlots().isEmpty());
+        } finally {
+            cache.close();
+        }
+    }
+
+    @Test
+    void diskCleanupWarningErrorCannotMaskAFailedDiskOverwrite() throws Exception {
+        final Logger logger = mock(Logger.class);
+        final Map<String, byte[]> backing = new ConcurrentHashMap<>();
+        final IllegalStateException removalFailure = new IllegalStateException("try again");
+        final OffHeapStore<String> store = newRemoveFailingStore(backing, new AtomicInteger(1), removalFailure);
+        final PromotionCopyOffHeapCache cache = new PromotionCopyOffHeapCache(store, (key, value, size) -> 2, logger);
+        try {
+            final AssertionError diagnostic = new AssertionError("appender unavailable");
+            final AtomicBoolean unlinked = new AtomicBoolean();
+            Mockito.doAnswer(_ -> {
+                unlinked.set(cache.keySet().isEmpty());
+                throw diagnostic;
+            }).when(logger).warn(anyString(), eq(removalFailure));
+
+            assertTrue(cache.put("k", new byte[] { 1 }));
+            // An invalid lifetime fails entry construction after the store has overwritten the prior bytes.
+            final Method putToDisk = putToDiskMethod();
+            final Throwable failure = assertThrows(java.lang.reflect.InvocationTargetException.class,
+                    () -> putToDisk.invoke(cache, "k", Type.of(byte[].class), new byte[] { 2 }, 0L, 60_000L, true)).getCause();
+
+            org.junit.jupiter.api.Assertions.assertInstanceOf(IllegalArgumentException.class, failure);
+            assertArrayEquals(new Throwable[] { diagnostic }, failure.getSuppressed());
+            assertTrue(unlinked.get(), "the overwritten entry must be unlinked before the warning");
+            assertNull(cache.getOrNull("k"));
+            cache.clear();
+            assertTrue(backing.isEmpty());
+        } finally {
+            cache.close();
+        }
+    }
+
+    @Test
+    void failingRetrySummaryCannotHideAStoreErrorOrLoseTheKeys() {
+        final Logger logger = mock(Logger.class);
+        final OffHeapStore<Object> store = mock(OffHeapStore.class);
+        final AssertionError fatal = new AssertionError("disk error");
+        when(store.put(any(), any(byte[].class))).thenReturn(true);
+        when(store.remove("one")).thenThrow(new IllegalStateException()).thenThrow(fatal).thenReturn(true);
+        when(store.remove("two")).thenThrow(new IllegalStateException()).thenThrow(new IllegalStateException()).thenReturn(true);
+        final IllegalStateException diagnostic = new IllegalStateException("appender unavailable");
+        doThrow(diagnostic).when(logger).warn(contains("orphaned OffHeapStore bytes"), any(Throwable.class));
+
+        final HeapOffHeapCache cache = new HeapOffHeapCache(logger, store);
+        try {
+            for (final String key : List.of("one", "two")) {
+                assertTrue(cache.put(key, new byte[] { 1 }));
+                cache.remove(key);
+            }
+            assertSame(fatal, assertThrows(AssertionError.class, cache::clear));
+            assertArrayEquals(new Throwable[] { diagnostic }, fatal.getSuppressed());
+            cache.clear();
+            verify(store, times(3)).remove("one");
+            verify(store, times(3)).remove("two");
+        } finally {
+            cache.close();
         }
     }
 
@@ -6238,6 +6600,79 @@ class AbstractOffHeapCacheTest {
      */
     @Nested
     class ReadsDuringReplacement {
+
+        @Test
+        void waitingWriterAndReaderRestoreTheirInterruptStatusAfterHandoff() throws Exception {
+            final AbstractOffHeapCache.Entry<byte[]> entry = new AbstractOffHeapCache.Entry<>(N.typeOf(byte[].class), 1, 60_000, 60_000, true);
+            final FutureTask<Boolean> writer = new FutureTask<>(() -> {
+                synchronized (entry) {
+                    Thread.currentThread().interrupt();
+                    entry.lockWrite();
+                    try {
+                        return Thread.currentThread().isInterrupted();
+                    } finally {
+                        entry.unlockWrite();
+                    }
+                }
+            });
+            final FutureTask<Boolean> reader = new FutureTask<>(() -> {
+                Thread.currentThread().interrupt();
+                assertTrue(entry.tryBeginRead());
+                try {
+                    return Thread.currentThread().isInterrupted();
+                } finally {
+                    entry.endRead();
+                }
+            });
+
+            // Hold the first read until both waiters have consumed the interrupt and gone back to sleep.
+            assertTrue(entry.tryBeginRead());
+            try {
+                final Thread first = Thread.startVirtualThread(writer);
+                awaitCondition("writer waiting for initial reader", () -> first.getState() == Thread.State.WAITING);
+                final Thread second = Thread.startVirtualThread(reader);
+                awaitCondition("reader waiting for exclusive writer", () -> second.getState() == Thread.State.WAITING);
+            } finally {
+                entry.endRead();
+            }
+            assertTrue(writer.get(5, TimeUnit.SECONDS));
+            assertTrue(reader.get(5, TimeUnit.SECONDS));
+        }
+
+        @Test
+        void delayedExpiryCleanupReadsTheSuccessorWhenTheRetiredEntryExpiresAgain() throws Exception {
+            final HashedKey key = new HashedKey(1);
+            final HeapOffHeapCache cache = new HeapOffHeapCache(mock(Logger.class));
+            final ExecutorService executor = Executors.newSingleThreadExecutor();
+            try {
+                assertTrue(cache.put(key, new byte[] { 1 }, 0, 60_000L));
+                final AbstractOffHeapCache.Entry<byte[]> old = entriesOf(cache).get(key);
+                final ActivityPrint activity = Mockito.spy(old.activityPrint);
+                setEntryActivityPrint(old, activity);
+                setActivityTime(activity, "lastAccessTime", 0L);
+                final Thread writer = Thread.currentThread();
+                Mockito.doAnswer(call -> {
+                    key.parkNextHashByAThreadOtherThan(writer);
+                    return call.callRealMethod();
+                }).when(activity).isExpired();
+
+                // Park after observing an idle timeout but before taking the map bin lock.
+                final Future<byte[]> read = executor.submit(() -> cache.getOrNull(key));
+                assertTrue(key.parked.await(5, TimeUnit.SECONDS));
+                old.touch(); // an earlier in-flight reader refreshed it before replacement
+                assertTrue(cache.put(key, new byte[] { 2 }));
+                setActivityTime(activity, "lastAccessTime", 0L); // time elapsed after replacement
+                key.release.countDown();
+
+                assertArrayEquals(new byte[] { 2 }, read.get(5, TimeUnit.SECONDS));
+                assertEquals(0, cache.stats().missCount());
+                assertEquals(0, cache.stats().evictionCount());
+            } finally {
+                key.release.countDown();
+                executor.shutdownNow();
+                cache.close();
+            }
+        }
 
         /**
          * Memory-to-memory replacement: the writer is parked inside its compute right after it has

@@ -331,7 +331,7 @@ class OffHeapCacheRandomizedTest {
                 dataSize += entry.size;
 
                 if (entry.isMemory()) {
-                    final long[] entrySlots = entry.allSlots();
+                    final long[] entrySlots = entry.extraSlots == null ? new long[] { entry.firstSlot } : entry.extraSlots;
                     final List<Integer> actualSlotSizes = new ArrayList<>();
 
                     for (final long slot : entrySlots) {

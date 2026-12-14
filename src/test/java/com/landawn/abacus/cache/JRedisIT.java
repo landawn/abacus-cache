@@ -8,6 +8,7 @@ import static org.junit.jupiter.api.Assertions.assertAll;
 import static org.junit.jupiter.api.Assertions.assertArrayEquals;
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
+import static org.junit.jupiter.api.Assertions.assertNull;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
@@ -40,6 +41,42 @@ class JRedisIT {
     @EnabledIfSystemProperty(named = CLUSTER, matches = ".+")
     void clusterSlots() {
         exercise(new JRedisCluster<>(System.getProperty(CLUSTER), 5000), true);
+    }
+
+    @Test
+    @EnabledIfSystemProperty(named = CLUSTER, matches = ".+")
+    void clusterSameSlotReadsSpanTwoFullBatchesAndANonStringTail() {
+        final String prefix = "abacus-it:{" + UUID.randomUUID() + "}:";
+        final String first = prefix + "first";
+        final String second = prefix + "second";
+        final String hash = prefix + "hash";
+        final byte[] hashBytes = hash.getBytes(StandardCharsets.UTF_8);
+        final JRedisCluster<String> client = new JRedisCluster<>(System.getProperty(CLUSTER), 5000);
+        try {
+            assertTrue(client.put(first, "a", 120_000));
+            assertTrue(client.put(second, "b", 120_000));
+            client.clientFor(hashBytes).hset(hashBytes, new byte[] { 1 }, new byte[] { 2 });
+            client.clientFor(hashBytes).pexpire(hashBytes, 120_000);
+            assertThrows(JedisDataException.class, () -> client.getBulk(hash));
+
+            final List<String> keys = new ArrayList<>(JRedis.MGET_BATCH_SIZE * 2 + 2);
+            for (int i = 0; i < JRedis.MGET_BATCH_SIZE * 2; i++) {
+                keys.add(prefix + i);
+            }
+            keys.set(0, first);
+            keys.set(JRedis.MGET_BATCH_SIZE, second);
+            keys.add(first); // A duplicate must not shift the batch boundary.
+            keys.add(hash);
+            // The single-key tail of a multi-key slot stays on MGET. A GET would
+            // report WRONGTYPE for the hash instead of omitting it as a miss.
+            assertEquals(Map.of(first, "a", second, "b"), client.getBulk(keys));
+        } finally {
+            try {
+                assertAll(() -> client.remove(first), () -> client.remove(second), () -> client.remove(hash));
+            } finally {
+                client.disconnect();
+            }
+        }
     }
 
     @Test
@@ -84,14 +121,20 @@ class JRedisIT {
         final long ttl = 120_001;
 
         try {
-            assertTrue(client.put(first, original, ttl));
+            assertFalse(client.replace(first, original, ttl));
+            assertTrue(client.add(first, null, ttl));
+            assertTrue(client.containsKey(first));
+            assertNull(client.get(first));
+            assertTrue(client.getBulk(first, second).isEmpty());
+            assertFalse(client.add(first, original, ttl));
+            assertTrue(client.replace(first, original, ttl));
             assertTrue(client.put(second, id, ttl));
             assertArrayEquals(original, (Object[]) client.get(first));
             final long remaining = client.clientFor(firstBytes).pttl(firstBytes);
             assertTrue(remaining > 0 && remaining <= ttl, "expected a positive millisecond expiry, got " + remaining);
 
             // Force more than one MGET batch on one- or two-shard configurations without
-            // writing thousands of entries. Cluster commands use one GET per distinct key.
+            // writing thousands of entries. Cluster reads group keys by hash slot.
             final List<String> keys = new ArrayList<>();
             keys.add(first);
             for (int i = 0, count = cluster ? 8 : JRedis.MGET_BATCH_SIZE * 3; i < count; i++) {

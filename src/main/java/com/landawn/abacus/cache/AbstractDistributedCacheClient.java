@@ -22,6 +22,7 @@ import java.util.Map;
 import java.util.function.BiConsumer;
 import java.util.function.Predicate;
 
+import com.landawn.abacus.logging.Logger;
 import com.landawn.abacus.util.N;
 
 /**
@@ -206,6 +207,38 @@ public abstract class AbstractDistributedCacheClient<T> implements DistributedCa
         checkUtf8Surrogates(key, index);
     }
 
+    static void warnOnFailure(final Logger logger, final String message, final Exception failure) {
+        reportFailure(failure, () -> {
+            if (logger.isWarnEnabled()) {
+                logger.warn(message, failure);
+            }
+        });
+    }
+
+    // A broken appender must not mask a command failure, turn a cache miss into an
+    // exception, or strand other pools during shutdown. Preserve any pending interrupt.
+    static void reportFailure(final Exception failure, final Runnable report) {
+        boolean interrupted = failure instanceof InterruptedException || Thread.currentThread().isInterrupted();
+        try {
+            report.run();
+        } catch (final Exception diagnostic) {
+            interrupted |= diagnostic instanceof InterruptedException;
+            if (diagnostic != failure) {
+                // A client may reuse one exception across concurrent requests. Keep at most
+                // one diagnostic, and give any existing backend evidence priority.
+                synchronized (failure) {
+                    if (failure.getSuppressed().length == 0) {
+                        failure.addSuppressed(diagnostic);
+                    }
+                }
+            }
+        } finally {
+            if (interrupted && !Thread.currentThread().isInterrupted()) {
+                Thread.currentThread().interrupt();
+            }
+        }
+    }
+
     /**
      * Searches causes and suppressed failures, including any backend-specific failures added by
      * {@code collectRelated}. Identity tracking handles cycles, and an explicit stack avoids
@@ -240,7 +273,7 @@ public abstract class AbstractDistributedCacheClient<T> implements DistributedCa
 
         while (!pending.isEmpty()) {
             final Throwable current = pending.pop();
-            if (current == null || visited.put(current, Boolean.TRUE) != null) {
+            if (visited.put(current, Boolean.TRUE) != null) {
                 continue;
             }
 

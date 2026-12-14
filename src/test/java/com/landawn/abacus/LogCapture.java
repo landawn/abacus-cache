@@ -5,12 +5,15 @@ import java.util.concurrent.CopyOnWriteArrayList;
 
 import org.apache.logging.log4j.Level;
 import org.apache.logging.log4j.LogManager;
+import org.apache.logging.log4j.LoggingException;
+import org.apache.logging.log4j.core.Filter;
 import org.apache.logging.log4j.core.LogEvent;
 import org.apache.logging.log4j.core.LoggerContext;
 import org.apache.logging.log4j.core.appender.AbstractAppender;
 import org.apache.logging.log4j.core.config.Configuration;
 import org.apache.logging.log4j.core.config.LoggerConfig;
 import org.apache.logging.log4j.core.config.Property;
+import org.apache.logging.log4j.core.filter.AbstractFilter;
 import org.apache.logging.log4j.core.layout.PatternLayout;
 
 /** Captures one class's diagnostics and restores its exact logger configuration on close. */
@@ -42,6 +45,21 @@ public final class LogCapture implements AutoCloseable {
 
     public List<String> messages() {
         return events.stream().map(event -> event.getMessage().getFormattedMessage()).toList();
+    }
+
+    public void addFilter(final Filter filter) {
+        configuration.getLoggerConfig(loggerName).addFilter(filter);
+    }
+
+    public LoggingException failOnWrite() {
+        final LoggingException failure = new LoggingException("logger failed");
+        addFilter(new AbstractFilter() {
+            @Override
+            public Result filter(final LogEvent event) {
+                throw failure;
+            }
+        });
+        return failure;
     }
 
     @Override

@@ -14,6 +14,8 @@
 
 package com.landawn.abacus.cache;
 
+import java.lang.invoke.MethodHandles;
+import java.lang.invoke.VarHandle;
 import java.util.Set;
 import java.util.concurrent.RejectedExecutionException;
 
@@ -74,9 +76,11 @@ import com.landawn.abacus.util.N;
  */
 public class LocalCache<K, V> extends AbstractCache<K, V> {
 
+    private static final VarHandle CLOSING = fieldHandle(MethodHandles.lookup(), "closing", boolean.class);
+
     private volatile KeyedObjectPool<K, PoolableAdapter<V>> pool;
 
-    // Written under this; read volatile by openPool() so new operations are rejected as soon as shutdown starts.
+    // Read by openPool() so new operations are rejected as soon as shutdown starts.
     private volatile boolean closing;
 
     /**
@@ -707,8 +711,10 @@ public class LocalCache<K, V> extends AbstractCache<K, V> {
      * reconfiguration) when it is retired.
      *
      * <p>One caller performs shutdown. Concurrent or recursive calls return immediately while
-     * that attempt is in progress, even if it later fails. The pool coordinates entry operations
-     * with shutdown. Stop submitting work before closing the cache.
+     * that attempt is in progress, even if it later fails. New entry operations and calls to
+     * {@link #setProperty(String, Object)} and {@link #removeProperty(String)} are rejected during
+     * shutdown. If the pool stays open after a failed attempt, they become available again.
+     * Stop submitting work before closing the cache.
      *
      * <p><b>Usage Examples:</b>
      * <pre>{@code
@@ -730,18 +736,17 @@ public class LocalCache<K, V> extends AbstractCache<K, V> {
      */
     @Override
     public void close() {
-        final KeyedObjectPool<K, PoolableAdapter<V>> current;
-        synchronized (this) {
-            current = pool;
-            if (current == null || closing) {
-                return;
-            }
-            closing = true;
+        // A caller can hold the public cache monitor while waiting for a worker to
+        // close it. Claim this attempt without taking that monitor or blocking a peer.
+        if (!CLOSING.compareAndSet(this, false, true)) {
+            return;
         }
 
-        // Never hold our monitor across pool callbacks. A custom pool can wait for a
-        // worker that calls close() on this cache as part of its own shutdown.
+        final KeyedObjectPool<K, PoolableAdapter<V>> current = pool;
         try {
+            if (current == null) {
+                return;
+            }
             // Pool.close() is idempotent. A failing state probe must not prevent the
             // owner from releasing the pool, so only ask for its state after a failure.
             current.close();
@@ -760,9 +765,7 @@ public class LocalCache<K, V> extends AbstractCache<K, V> {
             }
             throw failure;
         } finally {
-            synchronized (this) {
-                closing = false;
-            }
+            closing = false;
         }
     }
 
@@ -793,6 +796,13 @@ public class LocalCache<K, V> extends AbstractCache<K, V> {
     public boolean isClosed() {
         final KeyedObjectPool<K, PoolableAdapter<V>> current = pool;
         return current == null || current.isClosed();
+    }
+
+    @Override
+    boolean isClosingOrClosed() {
+        // A failed pool shutdown can be retried. Block property writes during the attempt
+        // without reporting a permanent transition through isClosed() until it commits.
+        return closing || isClosed();
     }
 
     /**

@@ -108,10 +108,6 @@ public class KryoTranscoder<T> implements Transcoder<T> {
 
     private final int maxSize;
 
-    // Caches the Kryo encoding of an empty byte[] for the default shared parser so value-less
-    // lock acquisitions (MemcachedLock.tryLock) skip Kryo pool locking and stream allocation.
-    private volatile byte[] cachedEmptyByteArrayEncoded;
-
     /**
      * Creates a new {@code KryoTranscoder} configured with the default maximum size.
      * The default value is {@link CachedData#MAX_SIZE}. Objects whose serialized form
@@ -337,26 +333,23 @@ public class KryoTranscoder<T> implements Transcoder<T> {
      */
     @Override
     public CachedData encode(final T o) throws IllegalArgumentException, RuntimeException, StackOverflowError {
-        if (customParser == null && o instanceof final byte[] bytes && bytes.length == 0) {
-            byte[] cached = cachedEmptyByteArrayEncoded;
-            if (cached == null) {
-                cached = encodeStreaming(o);
-                cachedEmptyByteArrayEncoded = cached;
-            }
-            // Clone so callers mutating CachedData.getData() cannot corrupt the cached template.
-            return new CachedData(0, cached.clone(), maxSize);
-        }
-
+        // Even an empty array must go through the current serializer on every call.
         return new CachedData(0, encodeStreaming(o), maxSize);
     }
 
     private byte[] encodeStreaming(final T o) throws IllegalArgumentException, RuntimeException, StackOverflowError {
+        final KryoParser parser = parser();
         final SizeLimitedOutputStream output = new SizeLimitedOutputStream(maxSize);
+        if (customParser == null && o instanceof final byte[] bytes && bytes.length >= SizeLimitedOutputStream.INITIAL_CHUNK_SIZE) {
+            // The stock serializer's size is known. Let Kryo write the actual wire format
+            // into one final array, avoiding a second payload-sized copy after chunking.
+            output.reserve(CacheKryo.byteArrayPayloadSize(parser, bytes.length));
+        }
 
         try {
             // writeClass=true preserves KryoParser.encode's wire format, while the streaming path
             // stops oversized values before they can grow an unrestricted buffer and a full copy.
-            parser().serialize(o, ENCODING_CONFIG, output);
+            parser.serialize(o, ENCODING_CONFIG, output);
             return output.toByteArray();
         } catch (final RuntimeException e) {
             final IllegalArgumentException sizeFailure = output.sizeFailure;
@@ -414,7 +407,8 @@ public class KryoTranscoder<T> implements Transcoder<T> {
      * (the common case) arrives in one write, whose exact-size copy becomes the payload itself. Later
      * writes accumulate into chunks that start at 8 KiB and double up to 1 MiB within the
      * remaining {@code maxSize} budget. A short final flush at a chunk boundary gets an
-     * exact-size chunk. The chunks are joined once at the end.
+     * exact-size chunk. The chunks are joined once at the end. For a known byte-array payload
+     * size, {@link #reserve(long)} allocates the final array up front.
      */
     private static final class SizeLimitedOutputStream extends OutputStream {
         private static final int INITIAL_CHUNK_SIZE = 8192;
@@ -431,6 +425,13 @@ public class KryoTranscoder<T> implements Transcoder<T> {
 
         SizeLimitedOutputStream(final int maxSize) {
             this.maxSize = maxSize;
+        }
+
+        void reserve(final long expectedSize) {
+            if (expectedSize > 0) {
+                checkSize(expectedSize);
+                activeChunk = new byte[(int) expectedSize];
+            }
         }
 
         @Override
@@ -451,7 +452,7 @@ public class KryoTranscoder<T> implements Transcoder<T> {
                 return;
             }
 
-            if (size == 0) {
+            if (size == 0 && activeChunk == null) {
                 firstChunk = Arrays.copyOfRange(data, offset, offset + length);
                 size = length;
                 return;
@@ -531,7 +532,7 @@ public class KryoTranscoder<T> implements Transcoder<T> {
             return payload;
         }
 
-        private void checkSize(final int length) {
+        private void checkSize(final long length) {
             if (sizeFailure == null) {
                 if (length <= maxSize - size) {
                     return;
@@ -543,7 +544,7 @@ public class KryoTranscoder<T> implements Transcoder<T> {
                 fullChunks = null;
                 // Serialization stops here, so the full size is unknown; report what it reached.
                 sizeFailure = new IllegalArgumentException(
-                        "Encoded data size (at least " + ((long) size + length) + " bytes) exceeds maxSize (" + maxSize + " bytes)");
+                        "Encoded data size (at least " + (size + length) + " bytes) exceeds maxSize (" + maxSize + " bytes)");
                 throw sizeFailure;
             }
 

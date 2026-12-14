@@ -49,6 +49,67 @@ class OffHeapCacheContractTest {
 
     // Serialization and allocation
 
+    @ParameterizedTest
+    @EnumSource(OffHeapBackend.class)
+    void repeatedAllocationCannotCreateAnUntrackedNativeRegion(final OffHeapBackend backend) {
+        final AbstractOffHeapCache<String, byte[]> cache = backend.create(1, 0);
+        try {
+            assertTrue(cache.put("key", new byte[] { 23 }));
+            assertThrows(IllegalStateException.class, () -> cache.allocate(0));
+            assertThrows(IllegalStateException.class, () -> cache.allocate(64));
+            assertArrayEquals(new byte[] { 23 }, cache.getOrNull("key"));
+        } finally {
+            cache.close();
+        }
+        assertThrows(IllegalStateException.class, () -> cache.allocate(64));
+    }
+
+    @ParameterizedTest
+    @EnumSource(OffHeapBackend.class)
+    void emptyBufferRequiresNoAccessToItsBackingMemory(final OffHeapBackend backend) {
+        final ByteBuffer empty;
+        try (Arena arena = Arena.ofConfined()) {
+            empty = arena.allocate(8).asByteBuffer();
+        }
+
+        final AbstractOffHeapCache<String, ByteBuffer> cache = backend.create(1, 0);
+        try {
+            assertTrue(cache.put("empty", empty));
+            assertEquals(0, cache.getOrNull("empty").capacity());
+            assertEquals(0, cache.stats().dataSize());
+        } finally {
+            cache.close();
+        }
+    }
+
+    @ParameterizedTest
+    @EnumSource(OffHeapBackend.class)
+    void slicedDirectBuffersCopyTheWrittenPrefixAcrossFragments(final OffHeapBackend backend) {
+        final int block = AbstractOffHeapCache.DEFAULT_MAX_BLOCK_SIZE;
+        final int size = 4 * block + 19;
+        final byte[] expected = new byte[size];
+        for (int i = 0; i < size; i++) {
+            expected[i] = (byte) (i + 31 * (i / block));
+        }
+        final ByteBuffer source = ByteBuffer.allocateDirect(size + 32).slice(11, size + 9).put(expected).asReadOnlyBuffer();
+        source.position(7).mark().position(size);
+
+        final AbstractOffHeapCache<String, ByteBuffer> cache = backend.create(2, 0);
+        try {
+            assertTrue(cache.put("first", ByteBuffer.allocate(block).position(block)));
+            assertTrue(cache.put("second", ByteBuffer.allocate(block).position(block)));
+            cache.remove("first"); // the first and second full chunks will occupy non-adjacent slots
+            assertTrue(cache.put("key", source));
+            assertEquals(size, source.position());
+            assertEquals(size + 9, source.limit());
+            assertEquals(7, source.reset().position());
+            assertArrayEquals(expected, cache.getOrNull("key").array());
+            assertArrayEquals(new byte[block], cache.getOrNull("second").array());
+        } finally {
+            cache.close();
+        }
+    }
+
     @ParameterizedTest(name = "{0}: {1} bytes")
     @MethodSource("boundarySizes")
     void putAtAllocationBoundariesPreservesEveryByte(final OffHeapBackend backend, final int size) {
@@ -60,6 +121,59 @@ class OffHeapCacheContractTest {
             }
             assertTrue(cache.put("key", value));
             assertArrayEquals(value, cache.get("key").orElse(null));
+        } finally {
+            cache.close();
+        }
+    }
+
+    @ParameterizedTest
+    @EnumSource(OffHeapBackend.class)
+    void directBufferFillsAlternatingHolesWithoutOverwritingLiveNeighbors(final OffHeapBackend backend) {
+        final int block = AbstractOffHeapCache.DEFAULT_MAX_BLOCK_SIZE;
+        final int slots = AbstractOffHeapCache.SEGMENT_SIZE / block;
+        final byte[] expected = new byte[slots / 2 * block];
+        for (int i = 0; i < expected.length; i++) {
+            expected[i] = (byte) (1 + i / block);
+        }
+        final ByteBuffer filler = ByteBuffer.allocate(block).position(block);
+        final AbstractOffHeapCache<String, ByteBuffer> cache = backend.create(1, 0);
+        try {
+            for (int i = 0; i < slots; i++) {
+                assertTrue(cache.put("slot" + i, filler));
+            }
+            for (int i = 0; i < slots; i += 2) {
+                cache.remove("slot" + i);
+            }
+            assertTrue(cache.put("target", ByteBuffer.allocateDirect(expected.length).put(expected)));
+            assertArrayEquals(expected, cache.getOrNull("target").array());
+            for (int i = 1; i < slots; i += 2) {
+                assertArrayEquals(filler.array(), cache.getOrNull("slot" + i).array());
+            }
+        } finally {
+            cache.close();
+        }
+    }
+
+    @ParameterizedTest
+    @EnumSource(OffHeapBackend.class)
+    void contiguousCopiesRespectTheSliceOffsetAndShortLastBlockAcrossSegments(final OffHeapBackend backend) {
+        final int block = AbstractOffHeapCache.DEFAULT_MAX_BLOCK_SIZE;
+        // The short last block rounds up to a full slot in the second segment.
+        final int size = AbstractOffHeapCache.SEGMENT_SIZE + 3 * block - 17;
+        final byte[] input = new byte[size + 50];
+        for (int i = 0; i < input.length; i++) {
+            input[i] = (byte) (i + 31 * (i / block));
+        }
+        final ByteBuffer slice = ByteBuffer.wrap(input).slice(23, size + 9).position(size);
+        final AbstractOffHeapCache<String, ByteBuffer> cache = backend.create(2, 0);
+        try {
+            assertTrue(cache.put("before", ByteBuffer.allocate(block).position(block)));
+            assertTrue(cache.put("target", slice));
+            assertTrue(cache.put("after", ByteBuffer.allocate(block).position(block)));
+            assertEquals(size, slice.position());
+            assertArrayEquals(Arrays.copyOfRange(input, 23, 23 + size), cache.getOrNull("target").array());
+            assertArrayEquals(new byte[block], cache.getOrNull("before").array());
+            assertArrayEquals(new byte[block], cache.getOrNull("after").array());
         } finally {
             cache.close();
         }

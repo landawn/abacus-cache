@@ -15,6 +15,8 @@
 package com.landawn.abacus.cache;
 
 import java.io.InterruptedIOException;
+import java.lang.invoke.MethodHandles;
+import java.lang.invoke.VarHandle;
 import java.net.SocketException;
 import java.net.SocketTimeoutException;
 import java.nio.channels.ClosedByInterruptException;
@@ -79,7 +81,11 @@ public class DistributedCache<K, V> extends AbstractCache<K, V> {
      */
     protected static final long DEFAULT_RETRY_DELAY = 1000;
 
-    private final DistributedCacheClient<V> client;
+    private static final VarHandle CLIENT = fieldHandle(MethodHandles.lookup(), "client", DistributedCacheClient.class);
+
+    // Null is the terminal state. A retained wrapper must not pin a disconnected client's
+    // connection pools, buffers, or application-provided serializers.
+    private volatile DistributedCacheClient<V> client;
 
     private final String keyPrefix;
 
@@ -106,8 +112,6 @@ public class DistributedCache<K, V> extends AbstractCache<K, V> {
     // Publish the count, timestamp and sequence together. With independent atomics, a concurrent
     // success could clear a newly written timestamp while leaving a positive failure count.
     private final AtomicReference<CircuitBreakerState> circuitBreaker = new AtomicReference<>(INITIAL_STATE);
-
-    private volatile boolean isClosed = false;
 
     /**
      * Takes ownership of the client and uses the default circuit breaker with no key prefix.
@@ -268,7 +272,7 @@ public class DistributedCache<K, V> extends AbstractCache<K, V> {
     @MayReturnNull
     @Override
     public V getOrNull(final K key) throws IllegalStateException, IllegalArgumentException, RuntimeException {
-        assertNotClosed();
+        openClient();
 
         // Subclasses can add validation in generateKey(). Run that hook before the circuit
         // check, but avoid allocating encoded keys on the built-in fail-fast path.
@@ -276,7 +280,7 @@ public class DistributedCache<K, V> extends AbstractCache<K, V> {
         final String keyString = defaultKeyGeneration ? toValidatedKeyString(key) : generateKey(N.checkArgNotNull(key, cs.key));
         // A key's toString or a routing override may have closed the cache. Keep this
         // outside the read-failure handler so that shutdown cannot become a cache miss.
-        assertNotClosed();
+        final DistributedCacheClient<V> currentClient = openClient();
 
         // Read count + timestamp as one coherent snapshot. Elapsed time is measured with
         // System.nanoTime(), so wall-clock corrections cannot extend the fail-fast window.
@@ -316,7 +320,7 @@ public class DistributedCache<K, V> extends AbstractCache<K, V> {
             final V result;
 
             try {
-                result = client.get(cacheKey);
+                result = currentClient.get(cacheKey);
             } catch (final IllegalArgumentException e) {
                 // A hot invalid key (e.g. over Memcached's length limit) should not disable every read.
                 throw e;
@@ -324,21 +328,17 @@ public class DistributedCache<K, V> extends AbstractCache<K, V> {
                 // A custom client can propagate a checked interruption directly. Unlike a
                 // wrapped worker failure, that exception normally clears this thread's flag.
                 if (e instanceof InterruptedException || isCausedByCallerInterrupt(e)) {
-                    try {
+                    AbstractDistributedCacheClient.reportFailure(e, () -> {
                         if (logger.isDebugEnabled()) {
                             logger.debug("Distributed cache read failed on an interrupted thread (treated as cache miss; not counted by the circuit breaker)",
                                     e);
                         }
-                    } finally {
-                        if (!Thread.currentThread().isInterrupted()) {
-                            Thread.currentThread().interrupt();
-                        }
-                    }
+                    });
 
                     return null;
                 }
 
-                if (isClosed) {
+                if (client == null) {
                     // close() marks the cache closed before it disconnects the client, so a read still
                     // in flight then typically fails because of that disconnect. The breaker no longer
                     // matters (every later operation throws), and counting such failures could log a
@@ -346,8 +346,11 @@ public class DistributedCache<K, V> extends AbstractCache<K, V> {
                     return null;
                 }
 
-                recordReadFailure(e, claimedProbe);
+                final CircuitBreakerState previous = recordReadFailure(claimedProbe);
+                // The state update released our probe. Logging may block past the
+                // next retry window or throw. Never release a later reader's probe.
                 probeHandled = true;
+                AbstractDistributedCacheClient.reportFailure(e, () -> logReadFailure(e, previous));
                 return null;
             }
 
@@ -389,7 +392,7 @@ public class DistributedCache<K, V> extends AbstractCache<K, V> {
         }
     }
 
-    private void recordReadFailure(final Exception failure, final boolean claimedProbe) {
+    private CircuitBreakerState recordReadFailure(final boolean claimedProbe) {
         // Publish the new timestamp and capped count in one CAS update. Besides preventing
         // a torn state, this keeps the counter from overflowing after prolonged outages.
         // Sample the clock inside the update function so a delayed failure cannot overwrite
@@ -397,10 +400,12 @@ public class DistributedCache<K, V> extends AbstractCache<K, V> {
         // A CAS retry after another update also samples the clock again.
         // Preserve probeInFlight unless this failing request is the active probe itself, so an
         // older pre-open request failing late cannot release another thread's half-open probe gate.
-        final CircuitBreakerState previousState = circuitBreaker.getAndUpdate(
+        return circuitBreaker.getAndUpdate(
                 current -> new CircuitBreakerState(current.failedCount < maxFailuresBeforeCircuitOpen ? current.failedCount + 1 : current.failedCount,
                         System.nanoTime(), current.failureSequence + 1, !claimedProbe && current.probeInFlight));
+    }
 
+    private void logReadFailure(final Exception failure, final CircuitBreakerState previousState) {
         // Swallowed by design: the circuit breaker handles recovery, so callers see a cache
         // miss rather than an exception. Logged at debug with the post-failure count to aid
         // diagnosis without flooding logs while the circuit is open.
@@ -460,13 +465,12 @@ public class DistributedCache<K, V> extends AbstractCache<K, V> {
     @Override
     public boolean put(final K key, final V value, final long liveTime, final long maxIdleTime)
             throws IllegalStateException, IllegalArgumentException, UnsupportedOperationException, RuntimeException, StackOverflowError {
-        assertNotClosed();
+        openClient();
 
         N.checkArgNotNull(key, cs.key);
 
         final String cacheKey = generateKey(key);
-        assertNotClosed();
-        return client.put(cacheKey, value, liveTime);
+        return openClient().put(cacheKey, value, liveTime);
     }
 
     /**
@@ -488,13 +492,12 @@ public class DistributedCache<K, V> extends AbstractCache<K, V> {
      */
     @Override
     public void remove(final K key) throws IllegalStateException, IllegalArgumentException, UnsupportedOperationException, RuntimeException {
-        assertNotClosed();
+        openClient();
 
         N.checkArgNotNull(key, cs.key);
 
         final String cacheKey = generateKey(key);
-        assertNotClosed();
-        client.remove(cacheKey);
+        openClient().remove(cacheKey);
     }
 
     /**
@@ -564,9 +567,7 @@ public class DistributedCache<K, V> extends AbstractCache<K, V> {
      */
     @Override
     public void clear() throws IllegalStateException, UnsupportedOperationException, RuntimeException {
-        assertNotClosed();
-
-        client.flushAll();
+        openClient().flushAll();
     }
 
     /**
@@ -593,28 +594,20 @@ public class DistributedCache<K, V> extends AbstractCache<K, V> {
      */
     @Override
     public void close() throws Error {
-        // A client can wait for a completion callback that calls close() on another thread.
-        // Only claim shutdown under the lock. Never hold it while executing client code.
-        synchronized (this) {
-            if (isClosed) {
-                return;
-            }
-            isClosed = true;
+        // Detach exactly once without taking the public monitor. A client can wait
+        // for a completion callback that calls close() again on another thread.
+        final DistributedCacheClient<?> currentClient = (DistributedCacheClient<?>) CLIENT.getAndSet(this, null);
+        if (currentClient == null) {
+            return;
         }
 
-        boolean interrupted = Thread.currentThread().isInterrupted();
+        final boolean interrupted = Thread.currentThread().isInterrupted();
         try {
-            client.disconnect();
+            currentClient.disconnect();
         } catch (final Exception e) {
-            // Restore the flag after logging, including an interruption that occurred during disconnect
-            // (whether surfaced as InterruptedException or left set on the thread before throwing).
-            interrupted |= e instanceof InterruptedException || Thread.currentThread().isInterrupted();
-            // Even if disconnect fails, the cache remains closed; not rethrown to keep close() idempotent.
-            // Logged at warn because a failed disconnect may leak client-side connections/resources.
-            if (logger.isWarnEnabled()) {
-                logger.warn("Failed to disconnect distributed cache client " + client.getClass().getName()
-                        + "; this cache is closed but client resources may remain allocated", e);
-            }
+            // The cache remains closed. Reporting also restores any interrupt raised during disconnect.
+            AbstractDistributedCacheClient.warnOnFailure(logger, "Failed to disconnect distributed cache client " + currentClient.getClass().getName()
+                    + "; this cache is closed but client resources may remain allocated", e);
         } finally {
             if (interrupted && !Thread.currentThread().isInterrupted()) {
                 Thread.currentThread().interrupt();
@@ -631,7 +624,7 @@ public class DistributedCache<K, V> extends AbstractCache<K, V> {
      */
     @Override
     public boolean isClosed() {
-        return isClosed;
+        return client == null;
     }
 
     /**
@@ -694,9 +687,22 @@ public class DistributedCache<K, V> extends AbstractCache<K, V> {
      * @see #close()
      */
     protected void assertNotClosed() throws IllegalStateException {
-        if (isClosed) {
+        if (client == null) {
             throw new IllegalStateException("This cache has been closed");
         }
+    }
+
+    private DistributedCacheClient<V> openClient() {
+        // Preserve subclass checks, then validate and use the same snapshot. A callback
+        // or concurrent close can detach the client during the overridable check.
+        if (getClass() != DistributedCache.class) {
+            assertNotClosed();
+        }
+        final DistributedCacheClient<V> current = client;
+        if (current == null) {
+            throw new IllegalStateException("This cache has been closed");
+        }
+        return current;
     }
 
     /** Removes only the failures that this read observed when it passed the circuit check. */

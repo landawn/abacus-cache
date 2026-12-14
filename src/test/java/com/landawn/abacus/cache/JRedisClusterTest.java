@@ -187,6 +187,33 @@ class JRedisClusterTest {
     }
 
     @Test
+    void duplicateSingleKeyAndEmptyBulkRequestsKeepTheSingleGetContract() {
+        assertEquals(Map.of(), cache.getBulk(List.of()));
+        Mockito.verifyNoInteractions(mockCluster);
+
+        final String key = "tag:{\uD83D\uDE80}";
+        when(mockCluster.get(utf8(key))).thenReturn(cache.encode("value"));
+        assertEquals(Map.of(key, "value"), cache.getBulk(key, key));
+        verify(mockCluster).get(utf8(key));
+        Mockito.verifyNoMoreInteractions(mockCluster);
+    }
+
+    @Test
+    void builtInCounterValidatesTheOriginalKeyAndDeltaBeforeDispatch() {
+        final String key = "counter:\uD83D\uDE80";
+        assertThrows(IllegalArgumentException.class, () -> cache.incr(key, -1));
+        assertThrows(IllegalArgumentException.class, () -> cache.decr("counter:\uD83D", 1));
+        Mockito.verifyNoInteractions(mockCluster);
+
+        when(mockCluster.incrBy(utf8(key), 0L)).thenReturn(8L);
+        when(mockCluster.decrBy(utf8(key), 3L)).thenReturn(5L);
+        assertEquals(8L, cache.incr(key, 0));
+        assertEquals(5L, cache.decr(key, 3));
+        verify(mockCluster).incrBy(utf8(key), 0L);
+        verify(mockCluster).decrBy(utf8(key), 3L);
+    }
+
+    @Test
     void bulkReadsValidateAllKeysFirstAndEncodeEmptyAndUnicodeKeysOnDemand() {
         assertThrows(IllegalArgumentException.class, () -> cache.getBulk("a", "\uD800"));
         Mockito.verifyNoInteractions(mockCluster);
@@ -654,6 +681,23 @@ class JRedisClusterTest {
         assertEquals(java.util.Map.of("{tenant}:a", "val:{tenant}:a", "{tenant}:b", "val:{tenant}:b", "{other}:solo", "val:solo"), result);
         verify(mockCluster, times(1)).mget(any(byte[][].class));
         verify(mockCluster, times(1)).get(utf8("{other}:solo"));
+    }
+
+    @Test
+    void getBulkChecksClusterReplyCountBeforeDecodingAndConsumesSequentialRepliesInOrder() {
+        final byte[] invalid = { 1 }; // Decoding this unmatched value would fail before checking the reply count.
+        final List<byte[]> replies = new java.util.LinkedList<>(java.util.Arrays.asList(cache.encode("first"), null, cache.encode("last"))) {
+            @Override
+            public byte[] get(final int index) {
+                throw new AssertionError("indexed access makes linked replies quadratic");
+            }
+        };
+        when(mockCluster.mget(any(byte[][].class))).thenReturn(null).thenReturn(List.of(invalid)).thenReturn(replies);
+
+        for (int i = 0; i < 2; i++) {
+            assertThrows(JedisException.class, () -> cache.getBulk("{tag}:a", "{tag}:b", "{tag}:c"));
+        }
+        assertEquals(Map.of("{tag}:a", "first", "{tag}:c", "last"), cache.getBulk("{tag}:a", "{tag}:b", "{tag}:c"));
     }
 
     @Test

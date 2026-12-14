@@ -109,6 +109,8 @@ import lombok.experimental.Accessors;
  *     nanosecond precision for top-level {@link java.sql.Timestamp} values and {@code Timestamp[]}
  *     arrays. These date formats require integer JSON components. A timestamp array can
  *     contain explicit nulls. Missing elements and fractional fields fail decoding.
+ *     Arrays of {@link java.time.Instant}, {@link java.time.OffsetDateTime} and
+ *     {@link java.time.ZonedDateTime} retain nanoseconds and any offset or zone ID.
  *     Arrays of date subclasses require custom callbacks. Other nested dates
  *     follow the JSON parser's formatting rules. When only one callback is customized, the
  *     other uses the ordinary JSON parser format without the cache's scalar wrappers.</li>
@@ -536,23 +538,29 @@ public class ForeignMemoryOffHeapCache<K, V> extends AbstractOffHeapCache<K, V> 
     }
 
     @Override
-    boolean supportsDirectBufferCopy() {
-        // Subclasses may override copyToMemory(...); route directly only on exact ForeignMemoryOffHeapCache.
-        return getClass() == ForeignMemoryOffHeapCache.class;
-    }
-
-    @Override
-    void copyBufferToMemory(final long startPtr, final ByteBuffer src, final int srcOffset, final int len) {
-        if (getClass() != ForeignMemoryOffHeapCache.class) {
-            super.copyBufferToMemory(startPtr, src, srcOffset, len);
+    void copyBufferToMemory(final ByteBuffer src, final int size, final long firstSlot, final long[] slots) {
+        // Subclasses may override the array copy hook. Empty values need no source access,
+        // even when the buffer's backing arena is already closed.
+        if (getClass() != ForeignMemoryOffHeapCache.class || size == 0) {
+            super.copyBufferToMemory(src, size, firstSlot, slots);
             return;
         }
 
-        // Wrap the source ByteBuffer slice (works for direct, heap, and read-only buffers without
-        // mutating src's position/limit/mark or allocating a temporary heap array) and copy straight
-        // into the target native MemorySegment.
-        final MemorySegment srcSegment = MemorySegment.ofBuffer(src.slice(srcOffset, len));
-        MemorySegment.copy(srcSegment, 0L, buffer, startPtr - baseAddress, len);
+        // One source view is enough even if every destination slot is separated by a
+        // live entry. Slicing per run would allocate a pair of views for every gap.
+        final MemorySegment source = MemorySegment.ofBuffer(src.slice(0, size));
+        if (slots == null) {
+            MemorySegment.copy(source, 0L, buffer, chunkAddress(firstSlot, size) - baseAddress, size);
+            return;
+        }
+
+        for (int i = 0, copied = 0; i < slots.length;) {
+            final int end = contiguousSlotEnd(slots, i);
+            final int length = end == slots.length ? size - copied : (end - i) * maxBlockSize;
+            MemorySegment.copy(source, copied, buffer, chunkAddress(slots[i], length) - baseAddress, length);
+            copied += length;
+            i = end;
+        }
     }
 
     /**

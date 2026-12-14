@@ -29,6 +29,7 @@ import java.util.function.LongSupplier;
 import java.util.function.Supplier;
 
 import com.landawn.abacus.annotation.MayReturnNull;
+import com.landawn.abacus.logging.Logger;
 import com.landawn.abacus.parser.KryoParser;
 import com.landawn.abacus.parser.ParserFactory;
 import com.landawn.abacus.util.AddrUtil;
@@ -192,6 +193,7 @@ abstract class AbstractJedisCacheClient<T> extends AbstractDistributedCacheClien
      */
     static List<InetSocketAddress> resolveServerAddresses(final String serverUrl) throws IllegalArgumentException {
         N.checkArgNotBlank(serverUrl, cs.serverUrl);
+        CacheFactory.checkServerListCharacters(serverUrl);
 
         final List<String> tokens = AddrUtil.getServerList(serverUrl);
         if (N.isEmpty(tokens)) {
@@ -226,9 +228,12 @@ abstract class AbstractJedisCacheClient<T> extends AbstractDistributedCacheClien
                 throw new IllegalArgumentException("Invalid host:port address '" + token + "' in serverUrl: " + serverUrl);
             }
             host = token.substring(0, colon);
-            // Reject unbracketed IPv6 literals, URI schemes (e.g. redis://host:6379), and extra colons.
-            if (host.indexOf(':') >= 0 || host.indexOf('[') >= 0 || host.indexOf(']') >= 0) {
-                throw new IllegalArgumentException("Invalid host '" + token + "' in serverUrl: " + serverUrl);
+            // Only a host belongs here. createUnresolved accepts URI components and
+            // malformed literals verbatim, deferring the error until the first command.
+            for (int i = 0; i < host.length(); i++) {
+                if (":[]/\\?#@%".indexOf(host.charAt(i)) >= 0) {
+                    throw new IllegalArgumentException("Invalid host in serverUrl: " + token);
+                }
             }
             portText = token.substring(colon + 1);
         }
@@ -483,7 +488,7 @@ abstract class AbstractJedisCacheClient<T> extends AbstractDistributedCacheClien
         final Function<String, byte[]> encoder = usesBuiltInEncoding() ? AbstractJedisCacheClient::validateBulkKey : this::snapshotKey;
         int index = 0;
 
-        while (it.hasNext()) {
+        do {
             final String key = it.next();
             assertNotShutdown();
             if (key == null) {
@@ -493,7 +498,7 @@ abstract class AbstractJedisCacheClient<T> extends AbstractDistributedCacheClien
             // One hash lookup per key; a throwing getKeyBytes leaves the snapshot unchanged.
             keyBytesSnapshot.computeIfAbsent(key, encoder);
             index++;
-        }
+        } while (it.hasNext());
 
         return keyBytesSnapshot;
     }
@@ -524,6 +529,10 @@ abstract class AbstractJedisCacheClient<T> extends AbstractDistributedCacheClien
         // A bulk request can run caller code both when iterating the keys and when
         // encoding them. Either callback can disconnect before the next key is read.
         assertNotShutdown();
+        // A routing prefix added by an override can turn null into the literal "null",
+        // and String.getBytes replaces unpaired surrogates with '?'. Validate before
+        // either conversion can alias another key, even if the override skips super.
+        checkUtf8Key(key);
         final byte[] bytes = getKeyBytes(key);
         assertNotShutdown();
         if (bytes == null) {
@@ -562,6 +571,23 @@ abstract class AbstractJedisCacheClient<T> extends AbstractDistributedCacheClien
         }
 
         return result;
+    }
+
+    /** MGET replies are positional. Validate the full batch before decoding any entry. */
+    final void readBatch(final UnifiedJedis client, final byte[][] encoded, final Iterator<String> names, final Map<String, T> result) {
+        final List<byte[]> values = dispatch(() -> client.mget(encoded));
+        if (values == null || values.size() != encoded.length) {
+            throw new JedisException("Expected " + encoded.length + " MGET results, received " + (values == null ? "null" : values.size()));
+        }
+
+        for (final byte[] bytes : values) {
+            // A nil reply still consumes a key. Iteration also keeps sequential lists linear.
+            final String key = names.next();
+            final T decoded = decode(bytes);
+            if (decoded != null) {
+                result.put(key, decoded);
+            }
+        }
     }
 
     /**
@@ -1063,6 +1089,15 @@ abstract class AbstractJedisCacheClient<T> extends AbstractDistributedCacheClien
             throw e;
         } finally {
             commands.leave(failure);
+        }
+    }
+
+    static void closeClient(final UnifiedJedis client, final Logger logger, final String message) {
+        try {
+            client.close();
+        } catch (final Exception failure) {
+            // A supplied client may propagate a checked exception from another JVM language.
+            warnOnFailure(logger, message, failure);
         }
     }
 

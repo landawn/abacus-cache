@@ -691,7 +691,7 @@ public interface Cache<K, V> {
      * metadata attached to the cache. The same instance is returned for the lifetime of the cache.
      * Thread-safety of the bag and its collection-view iterators is implementation-defined.
      * Implementations based on {@link AbstractCache} synchronize individual map operations and
-     * provide {@link Properties#copy()} for stable traversal, but their live-view iterators,
+     * provide {@link Properties#copy()} and snapshot-based {@code forEach} for stable traversal, but their live-view iterators,
      * spliterators, and streams still must not race with mutation.
      *
      * <p><b>Usage Examples:</b>

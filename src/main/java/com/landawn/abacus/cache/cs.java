@@ -111,8 +111,6 @@ public final class cs { // NOSONAR
     public static final String testerForLoadingItemFromDiskToMemory = "testerForLoadingItemFromDiskToMemory";
     /** Parameter name {@code "timeout"}. */
     public static final String timeout = "timeout";
-    /** Parameter name {@code "transcoder"}. */
-    public static final String transcoder = "transcoder";
     /** Parameter name {@code "value"}. */
     public static final String value = "value";
 

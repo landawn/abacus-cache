@@ -343,6 +343,57 @@ class CaffeineCacheTest {
         }
     }
 
+    @ParameterizedTest
+    @ValueSource(booleans = { false, true })
+    void putAllCleansUpOnlyTheWriteThatRacedWithClose(final boolean failAfterPublishing) {
+        final com.github.benmanes.caffeine.cache.Cache<String, String> real = Caffeine.newBuilder().build();
+        final var delegate = Mockito.spy(real);
+        final CaffeineCache<String, String> cache = new CaffeineCache<>(delegate, true);
+        final Map<String, String> batch = new java.util.LinkedHashMap<>();
+        batch.put("first", "shared");
+        batch.put("second", "late");
+        batch.put("third", "skipped");
+        final RuntimeException failure = new RuntimeException("failed after publishing");
+
+        doAnswer(invocation -> {
+            cache.close();
+            assertNull(real.getIfPresent("first"));
+            // The delegate can be repopulated with the very same object, e.g. an interned string.
+            real.put("first", "shared");
+            real.put("second", "late");
+            if (failAfterPublishing) {
+                throw failure;
+            }
+            return null;
+        }).when(delegate).put("second", "late");
+
+        final RuntimeException thrown = assertThrows(RuntimeException.class, () -> cache.putAll(batch));
+        if (failAfterPublishing) {
+            assertSame(failure, thrown);
+        } else {
+            assertInstanceOf(IllegalStateException.class, thrown);
+        }
+        assertEquals(Map.of("first", "shared"), real.asMap());
+        verify(delegate, never()).put("third", "skipped");
+    }
+
+    @Test
+    void putAllStopsIfAnOwnedDelegateIsDetachedDuringSourceTraversal() {
+        final com.github.benmanes.caffeine.cache.Cache<String, String> delegate = Caffeine.newBuilder().build();
+        final CaffeineCache<String, String> cache = new CaffeineCache<>(delegate, true);
+        final Map<String, String> batch = new java.util.LinkedHashMap<>() {
+            @Override
+            public Set<Map.Entry<String, String>> entrySet() {
+                cache.close();
+                delegate.put("key", "newer");
+                return super.entrySet();
+            }
+        };
+        batch.put("key", "stale");
+        assertThrows(IllegalStateException.class, () -> cache.putAll(batch));
+        assertEquals("newer", delegate.getIfPresent("key"));
+    }
+
     @Test
     void bulkAndConditionalOperationsWorkAndUpdatePutCount() {
         final CaffeineCache<String, String> cache = newCache();
@@ -543,6 +594,25 @@ class CaffeineCacheTest {
     }
 
     // Concurrency
+
+    @Test
+    void subclassCloseDuringAdmissionDoesNotAllowAnotherOperationOrPropertyWrite() {
+        final com.github.benmanes.caffeine.cache.Cache<String, String> delegate = Caffeine.newBuilder().build();
+        final CaffeineCache<String, String> cache = new CaffeineCache<>(delegate) {
+            @Override
+            protected void assertNotClosed() {
+                super.assertNotClosed();
+                close();
+            }
+        };
+        cache.setProperty("region", "east");
+        assertThrows(IllegalStateException.class, () -> cache.put("k", "v"));
+        assertTrue(cache.isClosed());
+        assertNull(delegate.getIfPresent("k"));
+        assertThrows(IllegalStateException.class, () -> cache.getOrNull("k"));
+        assertThrows(IllegalStateException.class, () -> cache.removeProperty("region"));
+        assertEquals("east", cache.getProperty("region"));
+    }
 
     @SuppressWarnings("unchecked")
     @Test
@@ -834,6 +904,41 @@ class CaffeineCacheTest {
         } finally {
             allowPutToFinish.countDown();
             putThread.join(5_000L);
+            cache.close();
+        }
+    }
+
+    @ParameterizedTest
+    @ValueSource(strings = { "putIfAbsent", "replace", "compareAndReplace" })
+    @SuppressWarnings("unchecked")
+    void failingConditionalWriteRacingCloseDiscardsItsLatePublication(final String operation) {
+        final com.github.benmanes.caffeine.cache.Cache<String, String> delegate = mock(com.github.benmanes.caffeine.cache.Cache.class);
+        final ConcurrentMap<String, String> map = Mockito.spy(new ConcurrentHashMap<>());
+        final CaffeineCache<String, String> cache = new CaffeineCache<>(delegate, true);
+        Mockito.when(delegate.asMap()).thenReturn(map);
+        stubQuietProbe(delegate, map);
+        final IllegalStateException failure = new IllegalStateException("post-write failure");
+        final org.mockito.stubbing.Answer<Object> publishAndFail = _ -> {
+            cache.close();
+            map.put("k", "late");
+            throw failure;
+        };
+        doAnswer(publishAndFail).when(map).putIfAbsent("k", "late");
+        doAnswer(publishAndFail).when(map).replace("k", "late");
+        doAnswer(publishAndFail).when(map).replace("k", "old", "late");
+        try {
+            assertSame(failure, assertThrows(IllegalStateException.class, () -> {
+                switch (operation) {
+                    case "putIfAbsent" -> cache.putIfAbsent("k", "late");
+                    case "replace" -> cache.replace("k", "late");
+                    case "compareAndReplace" -> cache.replace("k", "old", "late");
+                    default -> throw new AssertionError(operation);
+                }
+            }));
+            assertTrue(cache.isClosed());
+            assertTrue(map.isEmpty());
+            verify(map).remove("k", "late");
+        } finally {
             cache.close();
         }
     }

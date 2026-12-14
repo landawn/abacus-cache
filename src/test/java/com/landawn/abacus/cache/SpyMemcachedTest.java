@@ -44,6 +44,7 @@ import java.util.Map;
 import java.util.Set;
 import java.util.concurrent.ExecutionException;
 import java.util.concurrent.Future;
+import java.util.concurrent.FutureTask;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.TimeoutException;
 import java.util.concurrent.atomic.AtomicReference;
@@ -206,6 +207,16 @@ class SpyMemcachedTest {
             verify(connections.constructed().getFirst()).shutdown();
         } finally {
             construction = Mockito.mockConstruction(MemcachedClient.class);
+        }
+    }
+
+    @ParameterizedTest
+    @ValueSource(strings = { "\0localhost:11211", "localhost:11211\u3000localhost:11212", "localhost:11211\uD800" })
+    void malformedServerListIsRejectedBeforeAddressParsing(final String address) {
+        try (MockedStatic<AddrUtil> resolver = Mockito.mockStatic(AddrUtil.class)) {
+            assertThrows(IllegalArgumentException.class, () -> new SpyMemcached<>(address));
+            assertThrows(IllegalArgumentException.class, () -> SpyMemcached.createSpyMemcachedClient(address, new DefaultConnectionFactory()));
+            resolver.verifyNoInteractions();
         }
     }
 
@@ -943,6 +954,26 @@ class SpyMemcachedTest {
     }
 
     // Lifecycle
+
+    @ParameterizedTest
+    @ValueSource(booleans = { false, true })
+    void disconnectDoesNotAcquireThePublicClientMonitor(final boolean graceful) throws Exception {
+        final FutureTask<Void> close = new FutureTask<>(() -> {
+            if (graceful) {
+                cache.disconnect(1_000L);
+            } else {
+                cache.disconnect();
+            }
+            return null;
+        });
+        // MemcachedLock exposes its client. Closing the lock must not invert its private
+        // close monitor with an application lock taken on that client.
+        synchronized (cache) {
+            Thread.startVirtualThread(close);
+            close.get(3, TimeUnit.SECONDS);
+        }
+        assertTrue(cache.isDisconnected());
+    }
 
     @Test
     void disconnectIsIdempotent() {

@@ -83,7 +83,7 @@ public final class CacheFactory {
 
     /**
      * Creates a local cache with configurable expiration and periodic maintenance. An entry
-     * expires when it reaches either its lifetime since insertion or its time since last access.
+     * expires when its age or time since last access exceeds the corresponding limit.
      * Both limits can be disabled independently.
      *
      * @param <K> the type of keys maintained by the cache
@@ -444,7 +444,9 @@ public final class CacheFactory {
      *
      * <p>Use {@code Memcached}, {@code Redis} (standalone shards) or {@code RedisCluster}
      * followed by a parenthesized server list, optional key prefix and optional timeout.
-     * Put space-separated {@code host:port} addresses in the first argument. Use brackets
+     * Put space-separated {@code host:port} addresses in the first argument. Use ASCII whitespace
+     * for separators. Control characters other than ASCII whitespace, non-ASCII spaces and
+     * unpaired UTF-16 surrogates are invalid anywhere in a built-in specification. Use brackets
      * around IPv6 literals. In Memcached and standalone Redis specifications, a comma starts
      * the next argument, so a second address after a comma becomes the prefix.
      *
@@ -542,6 +544,9 @@ public final class CacheFactory {
             }
 
             // Validate all options before a client can start a thread or discover cluster topology.
+            // The parser strips Unicode whitespace from unquoted field boundaries. Inspect
+            // the original text too, so a malformed host or prefix cannot silently change.
+            checkConfigurationCharacters(provider, "provider specification");
             final ProviderParameters options = parseProviderParameters(className, attrResult.getParameters(), cluster);
             final DistributedCacheClient<V> client;
 
@@ -689,8 +694,8 @@ public final class CacheFactory {
      * {@code JRedisCluster} discovers cluster topology), so any constructor failure after that point
      * must not leave a live client thread/socket behind. Callers validate the key prefix with
      * {@link DistributedCache#checkKeyPrefix(String)} before building the client, so this cleanup is a
-     * safeguard for unexpected failures (for example, an {@link Error}). It leaves the caller's
-     * interrupt status as it found it.
+     * safeguard for unexpected failures (for example, an {@link Error}). It preserves a pending
+     * interrupt and restores the interrupt flag if construction or cleanup throws {@link InterruptedException}.
      *
      * @param client the freshly constructed client to wrap
      * @param keyPrefix the key prefix, already validated, or {@code null} for no prefix
@@ -702,16 +707,19 @@ public final class CacheFactory {
             throws IllegalArgumentException {
         try {
             return new DistributedCache<>(client, keyPrefix);
-        } catch (final RuntimeException | Error e) {
+        } catch (final Throwable e) {
             // A pending interrupt must survive this cleanup. Disconnecting a Jedis client closes its
             // connection pools; closing the JVM's last commons-pool2 pool cancels the shared evictor,
             // whose EvictionTimer.cancel swallows the InterruptedException of its termination wait
             // and so clears the caller's interrupt status.
-            final boolean interrupted = Thread.currentThread().isInterrupted();
+            boolean interrupted = e instanceof InterruptedException || Thread.currentThread().isInterrupted();
 
             try {
                 client.disconnect();
-            } catch (final RuntimeException | Error disconnectFailure) {
+            } catch (final Throwable disconnectFailure) {
+                // A client implemented in another JVM language can throw an undeclared
+                // InterruptedException. Preserve the original failure and the interrupt.
+                interrupted |= disconnectFailure instanceof InterruptedException;
                 // Throwable.addSuppressed rejects self-suppression. A VM under severe resource
                 // pressure may reuse an Error instance, so cleanup must never replace the
                 // construction failure with IllegalArgumentException.
@@ -1030,8 +1038,25 @@ public final class CacheFactory {
         return start == 0 && end == value.length() ? value : value.substring(start, end);
     }
 
-    private static boolean isAsciiWhitespace(final char ch) {
+    private static boolean isAsciiWhitespace(final int ch) {
         return ch == ' ' || ch == '\t' || ch == '\n' || ch == '\r' || ch == '\f' || ch == '\u000B';
+    }
+
+    // Address splitters can silently trim controls such as NUL, yet treat a non-ASCII
+    // space as part of a hostname. Reject both before splitting or resolving any endpoint.
+    static void checkServerListCharacters(final String serverUrl) {
+        checkConfigurationCharacters(serverUrl, cs.serverUrl);
+    }
+
+    private static void checkConfigurationCharacters(final String value, final String name) {
+        N.checkArgNotNull(value, name);
+        for (int i = 0; i < value.length();) {
+            final int ch = value.codePointAt(i);
+            if (!isAsciiWhitespace(ch) && (Character.isISOControl(ch) || Character.isSpaceChar(ch) || Character.getType(ch) == Character.SURROGATE)) {
+                throw new IllegalArgumentException("Invalid character in " + name + " at index " + i);
+            }
+            i += Character.charCount(ch);
+        }
     }
 
     private static boolean isSignedDecimalDigits(final String value) {

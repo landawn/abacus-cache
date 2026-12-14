@@ -294,8 +294,7 @@ public interface OffHeapStore<K> extends AutoCloseable {
      *
      * <p>This {@code default} implementation does nothing, which is appropriate for stores that hold
      * no resources requiring explicit release. Implementations that open files, mmap regions, or
-     * connections should override it. The method is expected to be idempotent (safe to call more
-     * than once). During normal cache shutdown this is the cache's last cleanup step, so every other
+     * connections should override it. During normal cache shutdown this is the cache's last cleanup step, so every other
      * step has already run; an unchecked exception raised here propagates from the cache's
      * {@code close()} (or is attached as a suppressed exception when an earlier cleanup step already
      * failed). If cache construction fails after the cache's native memory was allocated, the cache

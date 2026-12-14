@@ -16,8 +16,6 @@ package com.landawn.abacus.cache;
 
 import java.lang.invoke.MethodHandles;
 import java.lang.invoke.VarHandle;
-import java.util.ArrayList;
-import java.util.List;
 import java.util.Map;
 import java.util.Set;
 import java.util.concurrent.atomic.LongAdder;
@@ -46,6 +44,7 @@ import com.landawn.abacus.util.N;
  * <p>The adapter also exposes {@link #putIfAbsent(Object, Object)}, {@link #remove(Object, Object)},
  * {@link #replace(Object, Object)}, {@link #replace(Object, Object, Object)}, {@link #getAll(Set)},
  * {@link #putAll(Map)}, and {@link #removeAll(Set)}.
+ * Keep bulk inputs and their contents stable until the call returns.
  *
  * <p><b>Application-wide usage example:</b>
  * <pre>{@code
@@ -79,15 +78,7 @@ import com.landawn.abacus.util.N;
  */
 public class CaffeineCache<K, V> extends AbstractCache<K, V> {
 
-    private static final VarHandle CACHE_IMPL;
-
-    static {
-        try {
-            CACHE_IMPL = MethodHandles.lookup().findVarHandle(CaffeineCache.class, "cacheImpl", Cache.class);
-        } catch (final ReflectiveOperationException e) {
-            throw new ExceptionInInitializerError(e);
-        }
-    }
+    private static final VarHandle CACHE_IMPL = fieldHandle(MethodHandles.lookup(), "cacheImpl", Cache.class);
 
     /**
      * The underlying Caffeine cache instance that this wrapper delegates supported operations to,
@@ -222,7 +213,8 @@ public class CaffeineCache<K, V> extends AbstractCache<K, V> {
      * published the mapping; the wrapper also attempts cleanup in that case and rethrows the
      * delegate's original failure, attaching any cleanup failure as a suppressed exception.
      * Cleanup checks the mapped value's identity without recording a read or extending its
-     * lifetime and skips a different instance, even one that compares equal. When wrapping an
+     * lifetime. A different instance at that check is skipped, though a subsequent equal
+     * replacement can still race with Caffeine's conditional removal. When wrapping an
      * {@code AsyncCache.synchronous()} view with {@code invalidateOnClose = true}, avoid writing
      * directly to the delegate concurrently with {@code close()}, as Caffeine's conditional
      * {@code asMap().remove(key, value)} joins any newly installed in-flight future for that key.
@@ -268,30 +260,37 @@ public class CaffeineCache<K, V> extends AbstractCache<K, V> {
         N.checkArgNotNull(key, cs.key);
         N.checkArgNotNull(value, cs.value);
 
+        putEntry(cache, key, value);
+        return true;
+    }
+
+    private void putEntry(final Cache<K, V> cache, final K key, final V value) {
         try {
             cache.put(key, value);
         } catch (final Throwable failure) {
             // A delegate can publish the mapping and then fail during post-write processing.
-            if (invalidateOnClose && cacheImpl == null) {
-                discardLateWrite(cache, key, value, failure);
-            }
+            discardIfClosed(cache, key, value, failure);
             throw failure;
         }
 
-        // When invalidateOnClose is enabled, close() may have invalidated everything between
-        // the initial check and this write; clean up the late write and fail the caller.
+        recordWrite(cache, key, value);
+    }
+
+    private void recordWrite(final Cache<K, V> cache, final K key, final V value) {
+        // close() may have invalidated the delegate between admission and publication.
         if (invalidateOnClose && cacheImpl == null) {
             final IllegalStateException closedException = new IllegalStateException("This cache has been closed");
-            discardLateWrite(cache, key, value, closedException);
+            discardIfClosed(cache, key, value, closedException);
             throw closedException;
         }
 
         putCount.increment();
-
-        return true;
     }
 
-    private void discardLateWrite(final Cache<K, V> cache, final K key, final V value, final Throwable failure) {
+    private void discardIfClosed(final Cache<K, V> cache, final K key, final V value, final Throwable failure) {
+        if (!invalidateOnClose || cacheImpl != null) {
+            return;
+        }
         // A quiet identity check preserves a newer value's expiration and load statistics.
         // The conditional remove still cannot distinguish an equal replacement after the probe.
         try {
@@ -303,15 +302,6 @@ public class CaffeineCache<K, V> extends AbstractCache<K, V> {
             if (cleanupFailure != failure) {
                 failure.addSuppressed(cleanupFailure);
             }
-        }
-    }
-
-    private void discardWrittenEntries(final Cache<K, V> cache, final List<Map.Entry<? extends K, ? extends V>> written, final Throwable failure) {
-        if (written == null) {
-            return;
-        }
-        for (final Map.Entry<? extends K, ? extends V> entry : written) {
-            discardLateWrite(cache, entry.getKey(), entry.getValue(), failure);
         }
     }
 
@@ -332,7 +322,7 @@ public class CaffeineCache<K, V> extends AbstractCache<K, V> {
      * @param value the value to associate if the key is absent (must not be {@code null})
      * @return the previous value associated with {@code key}, or {@code null} if there was no mapping
      * @throws IllegalStateException if the cache has been closed, or (when {@code invalidateOnClose}
-     *         is {@code true}) if a concurrent {@link #close()} completes before this insertion finishes
+     *         is {@code true}) if the wrapper observes a concurrent {@link #close()} after inserting the value
      * @throws IllegalArgumentException if {@code key} or {@code value} is {@code null}
      * @throws RuntimeException if a configured ticker, weigher, or expiry callback fails
      */
@@ -347,19 +337,12 @@ public class CaffeineCache<K, V> extends AbstractCache<K, V> {
         try {
             previous = cache.asMap().putIfAbsent(key, value);
         } catch (final Throwable failure) {
-            if (invalidateOnClose && cacheImpl == null) {
-                discardLateWrite(cache, key, value, failure);
-            }
+            discardIfClosed(cache, key, value, failure);
             throw failure;
         }
 
         if (previous == null) {
-            if (invalidateOnClose && cacheImpl == null) {
-                final IllegalStateException closedException = new IllegalStateException("This cache has been closed");
-                discardLateWrite(cache, key, value, closedException);
-                throw closedException;
-            }
-            putCount.increment();
+            recordWrite(cache, key, value);
         }
         return previous;
     }
@@ -445,7 +428,7 @@ public class CaffeineCache<K, V> extends AbstractCache<K, V> {
      * @param value the replacement value (must not be {@code null})
      * @return the previous value associated with {@code key}, or {@code null} if there was no mapping
      * @throws IllegalStateException if the cache has been closed, or (when {@code invalidateOnClose}
-     *         is {@code true}) if a concurrent {@link #close()} completes before this replacement finishes
+     *         is {@code true}) if the wrapper observes a concurrent {@link #close()} after replacing the value
      * @throws IllegalArgumentException if {@code key} or {@code value} is {@code null}
      * @throws RuntimeException if a configured ticker, weigher, or expiry callback fails
      */
@@ -460,19 +443,12 @@ public class CaffeineCache<K, V> extends AbstractCache<K, V> {
         try {
             previous = cache.asMap().replace(key, value);
         } catch (final Throwable failure) {
-            if (invalidateOnClose && cacheImpl == null) {
-                discardLateWrite(cache, key, value, failure);
-            }
+            discardIfClosed(cache, key, value, failure);
             throw failure;
         }
 
         if (previous != null) {
-            if (invalidateOnClose && cacheImpl == null) {
-                final IllegalStateException closedException = new IllegalStateException("This cache has been closed");
-                discardLateWrite(cache, key, value, closedException);
-                throw closedException;
-            }
-            putCount.increment();
+            recordWrite(cache, key, value);
         }
         return previous;
     }
@@ -494,7 +470,7 @@ public class CaffeineCache<K, V> extends AbstractCache<K, V> {
      * @param newValue the replacement value (must not be {@code null})
      * @return {@code true} if the value was replaced, {@code false} otherwise
      * @throws IllegalStateException if the cache has been closed, or (when {@code invalidateOnClose}
-     *         is {@code true}) if a concurrent {@link #close()} completes before this replacement finishes
+     *         is {@code true}) if the wrapper observes a concurrent {@link #close()} after replacing the value
      * @throws IllegalArgumentException if {@code key}, {@code oldValue}, or {@code newValue} is {@code null}
      * @throws RuntimeException if a configured ticker, weigher, or expiry callback fails
      */
@@ -509,19 +485,12 @@ public class CaffeineCache<K, V> extends AbstractCache<K, V> {
         try {
             replaced = cache.asMap().replace(key, oldValue, newValue);
         } catch (final Throwable failure) {
-            if (invalidateOnClose && cacheImpl == null) {
-                discardLateWrite(cache, key, newValue, failure);
-            }
+            discardIfClosed(cache, key, newValue, failure);
             throw failure;
         }
 
         if (replaced) {
-            if (invalidateOnClose && cacheImpl == null) {
-                final IllegalStateException closedException = new IllegalStateException("This cache has been closed");
-                discardLateWrite(cache, key, newValue, closedException);
-                throw closedException;
-            }
-            putCount.increment();
+            recordWrite(cache, key, newValue);
         }
         return replaced;
     }
@@ -567,7 +536,7 @@ public class CaffeineCache<K, V> extends AbstractCache<K, V> {
      *
      * @param entries the key-value pairs to store (must not be {@code null} and must not contain {@code null} keys or values)
      * @throws IllegalStateException if the cache has been closed, or (when {@code invalidateOnClose}
-     *         is {@code true}) if a concurrent {@link #close()} completes before this batch finishes
+     *         is {@code true}) if the wrapper observes a concurrent {@link #close()} before or after an individual write
      * @throws IllegalArgumentException if {@code entries} is {@code null} or contains a {@code null} key or value
      * @throws RuntimeException if a configured ticker, weigher, or expiry callback fails
      */
@@ -577,45 +546,17 @@ public class CaffeineCache<K, V> extends AbstractCache<K, V> {
         N.checkArgNotNull(entries, cs.entries);
         validateNonNullEntries(entries);
 
-        if (entries.isEmpty()) {
-            return;
-        }
-
-        // Write individually (matching Caffeine's own default Cache.putAll) so putCount accurately
-        // tracks entries stored before a mid-batch callback failure and concurrent invalidateOnClose
-        // stops promptly and discards all entries written by this call.
-        final List<Map.Entry<? extends K, ? extends V>> written = invalidateOnClose ? new ArrayList<>(entries.size()) : null;
+        // Each completed write observed the delegate still attached. close() detaches before
+        // invalidating, so only the current write can land late. Revisiting earlier keys could
+        // remove values installed after invalidation, even if they reuse the same object.
         for (final Map.Entry<? extends K, ? extends V> entry : entries.entrySet()) {
             final K key = entry.getKey();
             final V value = entry.getValue();
-            if (key == null) {
-                throw new IllegalArgumentException("null key is found in entries");
-            }
-            if (value == null) {
-                throw new IllegalArgumentException("null value is found in entries");
-            }
-
-            try {
-                cache.put(key, value);
-            } catch (final Throwable failure) {
-                if (invalidateOnClose && cacheImpl == null) {
-                    discardLateWrite(cache, key, value, failure);
-                    discardWrittenEntries(cache, written, failure);
-                }
-                throw failure;
-            }
-
             if (invalidateOnClose && cacheImpl == null) {
-                final IllegalStateException closedException = new IllegalStateException("This cache has been closed");
-                discardLateWrite(cache, key, value, closedException);
-                discardWrittenEntries(cache, written, closedException);
-                throw closedException;
+                throw new IllegalStateException("This cache has been closed");
             }
-
-            if (written != null) {
-                written.add(entry);
-            }
-            putCount.increment();
+            validateEntry(key, value);
+            putEntry(cache, key, value);
         }
     }
 
@@ -804,12 +745,8 @@ public class CaffeineCache<K, V> extends AbstractCache<K, V> {
     public void close() throws RuntimeException {
         // Atomically detach cacheImpl so the delegate graph can be collected once closed, and so
         // exactly one caller performs invalidation without holding a wrapper lock across callbacks.
-        final Cache<K, V> delegate = (Cache<K, V>) CACHE_IMPL.getAndSet(this, null);
-        if (delegate == null) {
-            return;
-        }
-
-        if (invalidateOnClose) {
+        final Cache<?, ?> delegate = (Cache<?, ?>) CACHE_IMPL.getAndSet(this, null);
+        if (invalidateOnClose && delegate != null) {
             delegate.invalidateAll();
         }
     }

@@ -14,11 +14,13 @@ import static org.junit.jupiter.api.Assertions.assertSame;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTimeoutPreemptively;
 import static org.junit.jupiter.api.Assertions.assertTrue;
+import static org.junit.jupiter.api.Assumptions.assumeTrue;
 
 import java.io.IOException;
 import java.io.NotSerializableException;
 import java.io.OutputStream;
 import java.io.Serializable;
+import java.lang.management.ManagementFactory;
 import java.lang.reflect.Constructor;
 import java.lang.reflect.InvocationTargetException;
 import java.nio.charset.StandardCharsets;
@@ -237,6 +239,48 @@ class KryoTranscoderTest {
                 assertArrayEquals(originalFormat, parser.encode(exactFit.decode(exactFit.encode(value))));
                 assertThrows(IllegalArgumentException.class, () -> new KryoTranscoder<>(originalFormat.length - 1, parser).encode(value));
             }
+        }
+
+        @Test
+        void defaultByteArrayEncodingUsesTheParserFormatAtLengthBoundaries() {
+            final KryoParser parser = ParserFactory.createKryoParser();
+            for (final int length : new int[] { 0, 126, 127, 8191, 8192, 16_382, 16_383, 2_097_150, 2_097_151 }) {
+                final byte[] value = new byte[length];
+                new Random(length).nextBytes(value);
+                final byte[] expected = parser.encode(value);
+                final KryoTranscoder<byte[]> exact = new KryoTranscoder<>(expected.length);
+                final CachedData encoded = exact.encode(value);
+                assertArrayEquals(expected, encoded.getData());
+                assertArrayEquals(value, exact.decode(encoded));
+                assertThrows(IllegalArgumentException.class, () -> new KryoTranscoder<byte[]>(expected.length - 1).encode(value));
+            }
+        }
+
+        @Test
+        void largeDefaultByteArraysAllocateOnlyOnePayloadAndRejectOversizeBeforeCopying() {
+            final java.lang.management.ThreadMXBean platform = ManagementFactory.getThreadMXBean();
+            assumeTrue(platform instanceof com.sun.management.ThreadMXBean);
+            final com.sun.management.ThreadMXBean allocations = (com.sun.management.ThreadMXBean) platform;
+            assumeTrue(allocations.isThreadAllocatedMemorySupported() && allocations.isThreadAllocatedMemoryEnabled());
+
+            final byte[] value = new byte[2 * 1024 * 1024];
+            final KryoTranscoder<byte[]> writer = new KryoTranscoder<>();
+            final KryoTranscoder<byte[]> tooSmall = new KryoTranscoder<>(value.length);
+            final int encodedSize = writer.encode(value).getData().length;
+            assertThrows(IllegalArgumentException.class, () -> tooSmall.encode(value));
+            long accepted = Long.MAX_VALUE;
+            long rejected = Long.MAX_VALUE;
+            for (int sample = 0; sample < 3; sample++) {
+                final long before = allocations.getCurrentThreadAllocatedBytes();
+                assertEquals(encodedSize, writer.encode(value).getData().length);
+                final long middle = allocations.getCurrentThreadAllocatedBytes();
+                assertThrows(IllegalArgumentException.class, () -> tooSmall.encode(value));
+                final long after = allocations.getCurrentThreadAllocatedBytes();
+                accepted = Math.min(accepted, middle - before);
+                rejected = Math.min(rejected, after - middle);
+            }
+            assertTrue(accepted < encodedSize + 128_000, "allocated " + accepted + " bytes for a " + encodedSize + "-byte payload");
+            assertTrue(rejected < 128_000, "allocated " + rejected + " bytes for an oversized payload");
         }
 
         @Test
@@ -920,11 +964,11 @@ class KryoTranscoderTest {
         }
 
         @Test
-        void emptyByteArrayFastPathCachesIsolatesAndEnforcesMaxSize() {
+        void emptyByteArrayEncodingsAreIndependentAndEnforceMaxSize() {
             final KryoTranscoder<Object> tx = new KryoTranscoder<>();
             final CachedData first = tx.encode(new byte[0]);
             final byte[] expected = first.getData().clone();
-            // Mutate caller's returned array to verify the cached template is defensively cloned.
+            // Mutating one caller's bytes must not change subsequent encodings.
             if (first.getData().length > 0) {
                 first.getData()[0] ^= (byte) 0xFF;
             }

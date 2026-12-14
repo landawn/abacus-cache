@@ -14,6 +14,8 @@
 
 package com.landawn.abacus.cache;
 
+import java.lang.invoke.MethodHandles;
+import java.lang.invoke.VarHandle;
 import java.util.Collections;
 import java.util.ConcurrentModificationException;
 import java.util.Hashtable;
@@ -29,6 +31,7 @@ import java.util.concurrent.RejectedExecutionException;
 import java.util.concurrent.ThreadFactory;
 import java.util.concurrent.ThreadPoolExecutor;
 import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicInteger;
 import java.util.function.BiConsumer;
 import java.util.function.BiFunction;
 import java.util.function.Function;
@@ -79,6 +82,16 @@ import com.landawn.abacus.util.u.Optional;
  */
 public abstract class AbstractCache<K, V> implements Cache<K, V> {
 
+    // A class-local lookup keeps private field access with the declaring class. One
+    // handle per field avoids a separate atomic wrapper or monitor per cache.
+    static VarHandle fieldHandle(final MethodHandles.Lookup lookup, final String name, final Class<?> type) {
+        try {
+            return lookup.findVarHandle(lookup.lookupClass(), name, type);
+        } catch (final ReflectiveOperationException e) {
+            throw new ExceptionInInitializerError(e);
+        }
+    }
+
     private static final ThreadGroup CACHE_THREADS = createCacheThreadGroup();
 
     private static ThreadGroup createCacheThreadGroup() {
@@ -105,7 +118,7 @@ public abstract class AbstractCache<K, V> implements Cache<K, V> {
      * Neither the workers nor the shutdown hook inherit the creating thread's
      * {@link InheritableThreadLocal} values. Workers run at normal priority in a dedicated
      * thread group so interrupting a submitter's application group does not interrupt shared work.
-     * Idle threads are reclaimed after 180 seconds.
+     * The pool grows with concurrent demand and reclaims idle workers after 180 seconds.
      * Worker threads are daemon threads and the pool is shut down
      * by a JVM exit hook, so an application that only used async cache operations can
      * still exit normally. That hook stops accepting new tasks and then waits up to 120 seconds
@@ -138,11 +151,77 @@ public abstract class AbstractCache<K, V> implements Cache<K, V> {
 
     static ThreadPoolExecutor createAsyncPool(final int workers) {
         final ThreadFactory factory = cacheThread().daemon().name("abacus-cache-", 0).factory();
-        // Never block a submitter or run a rejected task inline. Off-heap eviction can be
-        // submitted while the caller holds cache locks that the task itself needs.
-        final ThreadPoolExecutor pool = new ThreadPoolExecutor(workers, workers, 180L, TimeUnit.SECONDS, new ArrayBlockingQueue<>(1024), factory);
-        pool.allowCoreThreadTimeOut(true);
-        return pool;
+        return new AsyncPool(workers, factory);
+    }
+
+    // A fixed core starts a thread on every submission until the core is full, even for
+    // serial calls. A permanently small core queues concurrent work behind blocked I/O.
+    private static final class AsyncPool extends ThreadPoolExecutor {
+        // Count submissions in progress as well as queued and running work. A sample of
+        // getActiveCount() misses tasks between dequeue and execution and can stall growth.
+        private final AtomicInteger outstanding = new AtomicInteger();
+        private volatile boolean resetting;
+
+        AsyncPool(final int workers, final ThreadFactory factory) {
+            super(1, workers, 180L, TimeUnit.SECONDS, new ArrayBlockingQueue<>(1024), factory);
+            allowCoreThreadTimeOut(true);
+        }
+
+        @Override
+        public void execute(final Runnable task) {
+            final int demand = outstanding.incrementAndGet();
+            try {
+                adjustWorkers(demand);
+
+                // Leave admission, shutdown and rejection to ThreadPoolExecutor. In particular,
+                // eviction must never run inline while a submitter holds cache locks.
+                super.execute(task);
+            } catch (final Throwable failure) {
+                outstanding.decrementAndGet();
+                throw failure;
+            }
+        }
+
+        private void adjustWorkers(final int demand) {
+            if (!resetting) {
+                final int core = getCorePoolSize();
+                final boolean grow = demand > core && core < getMaximumPoolSize();
+                // A long-running request can outlive the other workers in a burst.
+                // Waiting for demand to fall to one would recreate the old peak on serial calls.
+                final boolean expired = demand < core && getPoolSize() < core;
+                if (!grow && !expired) {
+                    return;
+                }
+            }
+
+            synchronized (outstanding) {
+                // Earlier arrivals are already counted. Later ones observe resetting and
+                // wait here, or observe the lower core and check their own demand.
+                resetting = true;
+                try {
+                    if (demand < getCorePoolSize()) {
+                        // Keep live workers and enough capacity for all concurrent submissions.
+                        final int needed = Math.max(getPoolSize(), outstanding.get());
+                        if (needed < getCorePoolSize()) {
+                            setCorePoolSize(needed);
+                        }
+                    }
+
+                    // Recheck after the reset in case another submitter joined this burst.
+                    final int target = Math.min(getMaximumPoolSize(), outstanding.get());
+                    if (target > getCorePoolSize()) {
+                        setCorePoolSize(target);
+                    }
+                } finally {
+                    resetting = false;
+                }
+            }
+        }
+
+        @Override
+        protected void afterExecute(final Runnable task, final Throwable failure) {
+            outstanding.decrementAndGet();
+        }
     }
 
     /**
@@ -182,7 +261,7 @@ public abstract class AbstractCache<K, V> implements Cache<K, V> {
      * Backed by a synchronized map so property operations through this cache or the live view
      * returned by {@link #getProperties()} are serialized. The custom wrapper below also delegates
      * compound {@link java.util.Map} operations such as {@code putIfAbsent}, {@code compute}, and
-     * {@code merge} directly to that synchronized map. Formatting, hashing, map equality,
+     * {@code merge} directly to that synchronized map. {@code forEach}, formatting, hashing, map equality,
      * and {@code containsValue} use shallow snapshots to keep value callbacks outside
      * the map lock. Conditional removals and replacements also compare values outside
      * the lock, then verify the mapping before changing it. Individual operations on the live
@@ -199,6 +278,8 @@ public abstract class AbstractCache<K, V> implements Cache<K, V> {
      * implemented by {@code Properties} itself also need synchronization or a snapshot.
      */
     private static final class SynchronizedProperties<K, V> extends Properties<K, V> {
+
+        private static final Object[] NO_ENTRIES = {};
 
         SynchronizedProperties() {
             values = Collections.synchronizedMap(values);
@@ -261,13 +342,17 @@ public abstract class AbstractCache<K, V> implements Cache<K, V> {
          *
          * @throws IllegalArgumentException if {@code action} is {@code null}
          * @throws RuntimeException if {@code action} throws while processing an entry
-         * @throws ConcurrentModificationException if {@code action} structurally modifies this map during traversal
          */
+        @SuppressWarnings("unchecked")
         @Override
-        public void forEach(final BiConsumer<? super K, ? super V> action) throws IllegalArgumentException, RuntimeException, ConcurrentModificationException {
+        public void forEach(final BiConsumer<? super K, ? super V> action) throws IllegalArgumentException, RuntimeException {
             N.checkArgNotNull(action, cs.action);
 
-            values.forEach(action);
+            // A visitor may write into another property bag. Never hold both map locks.
+            final Object[] entries = snapshotEntries();
+            for (int i = 0; i < entries.length; i += 2) {
+                action.accept((K) entries[i], (V) entries[i + 1]);
+            }
         }
 
         /**
@@ -354,6 +439,11 @@ public abstract class AbstractCache<K, V> implements Cache<K, V> {
             if (m == this) {
                 return;
             }
+            if (m instanceof final SynchronizedProperties<? extends K, ? extends V> source) {
+                // Reuse the source's snapshot instead of copying it again via forEach.
+                values.putAll(source.snapshot());
+                return;
+            }
 
             final int size = m.size();
             if (size == 0) {
@@ -392,17 +482,40 @@ public abstract class AbstractCache<K, V> implements Cache<K, V> {
             return false;
         }
 
-        // Empty property bags are common. Avoid allocating a map or a Properties wrapper
-        // for them while keeping all value callbacks outside the backing map's monitor.
+        // Keep a full map only for operations that need key lookups or a Map source.
         private Map<K, V> snapshot() {
             synchronized (values) {
                 return values.isEmpty() ? Collections.emptyMap() : new LinkedHashMap<>(values);
             }
         }
 
+        // For a linear scan, copy alternating keys and values instead of a second hash table
+        // and one node per mapping. A live Map.Entry could change after we release the lock.
+        private Object[] snapshotEntries() {
+            synchronized (values) {
+                final int size = values.size();
+                if (size == 0) {
+                    return NO_ENTRIES;
+                }
+
+                final Object[] entries = new Object[Math.multiplyExact(size, 2)];
+                int i = 0;
+                for (final Map.Entry<K, V> entry : values.entrySet()) {
+                    entries[i++] = entry.getKey();
+                    entries[i++] = entry.getValue();
+                }
+                return entries;
+            }
+        }
+
         @Override
         public int hashCode() {
-            return snapshot().hashCode();
+            final Object[] entries = snapshotEntries();
+            int hash = 0;
+            for (int i = 0; i < entries.length; i += 2) {
+                hash += Objects.hashCode(entries[i]) ^ Objects.hashCode(entries[i + 1]);
+            }
+            return hash;
         }
 
         @Override
@@ -421,19 +534,22 @@ public abstract class AbstractCache<K, V> implements Cache<K, V> {
 
         @Override
         public String toString() {
-            final Map<K, Object> snapshot;
-            synchronized (values) {
-                final int size = values.size();
-                if (size == 0) {
-                    return "{}";
-                }
-
-                // Preserve Map.toString's direct self-reference marker on the detached map,
-                // sized and copied atomically under one lock so value.toString() runs outside it.
-                snapshot = LinkedHashMap.newLinkedHashMap(size);
-                values.forEach((key, value) -> snapshot.put(key, value == this ? snapshot : value));
+            final Object[] entries = snapshotEntries();
+            if (entries.length == 0) {
+                return "{}";
             }
-            return snapshot.toString();
+
+            final StringBuilder result = new StringBuilder().append('{');
+            for (int i = 0; i < entries.length; i += 2) {
+                if (i != 0) {
+                    result.append(", ");
+                }
+                // Match AbstractMap's direct self-reference marker.
+                final Object key = entries[i];
+                final Object value = entries[i + 1];
+                result.append(key == this ? "(this Map)" : key).append('=').append(value == this ? "(this Map)" : value);
+            }
+            return result.append('}').toString();
         }
     }
 
@@ -721,8 +837,10 @@ public abstract class AbstractCache<K, V> implements Cache<K, V> {
      * Comparing two cache property bags takes a separate snapshot of each.
      * Conditional {@code remove} and {@code replace} compare values outside the lock and
      * may repeat the comparison if another writer changes the mapping.
+     * {@code forEach} visits a shallow snapshot in insertion order, outside the lock.
+     * Changes to the map during the traversal are visible to subsequent calls.
      * Callbacks passed to {@code compute}, {@code merge},
-     * {@code forEach} and related methods run under the map lock, as can callbacks on live
+     * {@code replaceAll} and related methods run under the map lock, as can callbacks on live
      * collection views. Keep them short and avoid acquiring other locks in them.
      * Iterators, spliterators, and streams obtained from
      * {@code keySet()}, {@code values()}, or {@code entrySet()} are not safe during concurrent
@@ -851,7 +969,6 @@ public abstract class AbstractCache<K, V> implements Cache<K, V> {
         return (T) properties.remove(propName);
     }
 
-    private static final Class<?> IMMUTABLE_MAP_0_CLASS = Map.of().getClass();
     private static final Class<?> IMMUTABLE_MAP_1_CLASS = Map.of("k", "v").getClass();
     private static final Class<?> IMMUTABLE_MAP_N_CLASS = Map.of("k1", "v1", "k2", "v2").getClass();
 
@@ -866,21 +983,22 @@ public abstract class AbstractCache<K, V> implements Cache<K, V> {
             return;
         }
 
-        entries.forEach((key, value) -> {
-            if (key == null) {
-                throw new IllegalArgumentException("null key is found in entries");
-            }
+        entries.forEach(AbstractCache::validateEntry);
+    }
 
-            if (value == null) {
-                throw new IllegalArgumentException("null value is found in entries");
-            }
-        });
+    static void validateEntry(final Object key, final Object value) {
+        if (key == null) {
+            throw new IllegalArgumentException("null key is found in entries");
+        }
+        if (value == null) {
+            throw new IllegalArgumentException("null value is found in entries");
+        }
     }
 
     private static boolean isNullKeyAndValueForbiddingMap(final Map<?, ?> map) {
         final Class<?> cls = map.getClass();
         return cls == ConcurrentHashMap.class || cls == ConcurrentSkipListMap.class || cls == Hashtable.class || cls == IMMUTABLE_MAP_N_CLASS
-                || cls == IMMUTABLE_MAP_1_CLASS || cls == IMMUTABLE_MAP_0_CLASS;
+                || cls == IMMUTABLE_MAP_1_CLASS;
     }
 
     /**
@@ -891,8 +1009,12 @@ public abstract class AbstractCache<K, V> implements Cache<K, V> {
      * @throws IllegalStateException if this cache has been closed
      */
     private void assertNotClosedForPropertyMutation() throws IllegalStateException {
-        if (isClosed()) {
+        if (isClosingOrClosed()) {
             throw new IllegalStateException("This cache has been closed");
         }
+    }
+
+    boolean isClosingOrClosed() {
+        return isClosed();
     }
 }

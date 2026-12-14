@@ -79,15 +79,7 @@ import com.landawn.abacus.util.N;
  */
 public class Ehcache<K, V> extends AbstractCache<K, V> {
 
-    private static final VarHandle CACHE_IMPL;
-
-    static {
-        try {
-            CACHE_IMPL = MethodHandles.lookup().findVarHandle(Ehcache.class, "cacheImpl", Cache.class);
-        } catch (final ReflectiveOperationException e) {
-            throw new ExceptionInInitializerError(e);
-        }
-    }
+    private static final VarHandle CACHE_IMPL = fieldHandle(MethodHandles.lookup(), "cacheImpl", Cache.class);
 
     /**
      * The underlying Ehcache 3.x instance that this wrapper delegates supported operations to,
@@ -776,8 +768,8 @@ public class Ehcache<K, V> extends AbstractCache<K, V> {
      */
     @Override
     public void close() throws RuntimeException {
-        final Cache<K, V> delegate = (Cache<K, V>) CACHE_IMPL.getAndSet(this, null);
-        if (delegate != null && closeOnClose && delegate instanceof final UserManagedCache<?, ?> managed) {
+        final Cache<?, ?> delegate = (Cache<?, ?>) CACHE_IMPL.getAndSet(this, null);
+        if (closeOnClose && delegate instanceof final UserManagedCache<?, ?> managed) {
             managed.close();
         }
     }

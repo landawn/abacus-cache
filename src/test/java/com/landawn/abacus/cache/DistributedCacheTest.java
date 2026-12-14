@@ -362,6 +362,55 @@ class DistributedCacheTest {
     }
 
     @Test
+    void closeDetachesTheClientBeforeCallingDisconnectEvenWhenItFails() throws ReflectiveOperationException {
+        final DistributedCacheClient<String> client = newClient();
+        final DistributedCache<String, String> cache = new DistributedCache<>(client);
+        final var field = DistributedCache.class.getDeclaredField("client");
+        field.setAccessible(true);
+        assertSame(client, field.get(cache));
+        doAnswer(_ -> {
+            assertTrue(cache.isClosed());
+            assertNull(field.get(cache));
+            throw new IllegalStateException("disconnect failed");
+        }).when(client).disconnect();
+
+        cache.close();
+        assertNull(field.get(cache));
+        assertThrows(IllegalStateException.class, cache::clear);
+        verify(client).disconnect();
+        verifyNoMoreInteractions(client);
+    }
+
+    @ParameterizedTest
+    @ValueSource(strings = { "get", "put", "remove", "clear" })
+    void closeInSubclassCheckCannotDispatchToADetachedClient(final String operation) {
+        final DistributedCacheClient<String> client = newClient();
+        final DistributedCache<String, String> cache = new DistributedCache<>(client) {
+            private int checks;
+
+            @Override
+            protected void assertNotClosed() {
+                super.assertNotClosed();
+                // Keyed operations check again after running the key conversion hook.
+                if (++checks == ("clear".equals(operation) ? 1 : 2)) {
+                    close();
+                }
+            }
+        };
+        assertThrows(IllegalStateException.class, () -> {
+            switch (operation) {
+                case "get" -> cache.getOrNull("k");
+                case "put" -> cache.put("k", "v");
+                case "remove" -> cache.remove("k");
+                case "clear" -> cache.clear();
+                default -> throw new AssertionError(operation);
+            }
+        });
+        verify(client).disconnect();
+        verifyNoMoreInteractions(client);
+    }
+
+    @Test
     void disconnectCanWaitForACompletionCallbackThatAlsoClosesTheWrapper() {
         final DistributedCacheClient<String> client = newClient();
         final DistributedCache<String, String> cache = new DistributedCache<>(client);

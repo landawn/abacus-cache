@@ -37,6 +37,9 @@ import java.util.concurrent.atomic.AtomicReference;
 import java.util.function.UnaryOperator;
 
 import org.apache.logging.log4j.Level;
+import org.apache.logging.log4j.LoggingException;
+import org.apache.logging.log4j.core.LogEvent;
+import org.apache.logging.log4j.core.filter.AbstractFilter;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.parallel.ResourceLock;
 import org.junit.jupiter.params.ParameterizedTest;
@@ -79,6 +82,66 @@ class DistributedCacheCircuitBreakerTest {
             assertEquals(0L, sequenceField.getLong(state));
             assertThrows(NoSuchFieldException.class, () -> DistributedCache.class.getDeclaredField("failedCounter"));
             assertThrows(NoSuchFieldException.class, () -> DistributedCache.class.getDeclaredField("lastFailedTime"));
+        } finally {
+            cache.close();
+        }
+    }
+
+    @Test
+    @ResourceLock(LogCapture.RESOURCE)
+    void failureDuringLoggingCannotReleaseANewerProbe() throws Exception {
+        final CountDownLatch logging = new CountDownLatch(1);
+        final CountDownLatch failLogging = new CountDownLatch(1);
+        final CountDownLatch secondProbe = new CountDownLatch(1);
+        final CountDownLatch finishProbe = new CountDownLatch(1);
+        final LoggingException logFailure = new LoggingException("broken diagnostic");
+        final DistributedCacheClient<String> client = mock(DistributedCacheClient.class);
+        final IllegalStateException backendFailure = new IllegalStateException("backend failure");
+        when(client.get(anyString())).thenThrow(backendFailure).thenAnswer(_ -> {
+            secondProbe.countDown();
+            assertTrue(finishProbe.await(10, TimeUnit.SECONDS));
+            return "recovered";
+        });
+        final DistributedCache<String, String> cache = new DistributedCache<>(client, "", 1, 60_000);
+
+        try (LogCapture logs = new LogCapture(DistributedCache.class, Level.DEBUG);
+             ExecutorService pool = Executors.newVirtualThreadPerTaskExecutor()) {
+            logs.addFilter(new AbstractFilter() {
+                @Override
+                public Result filter(final LogEvent event) {
+                    logging.countDown();
+                    try {
+                        assertTrue(failLogging.await(10, TimeUnit.SECONDS));
+                    } catch (final InterruptedException e) {
+                        Thread.currentThread().interrupt();
+                        throw new AssertionError(e);
+                    }
+                    throw logFailure;
+                }
+            });
+
+            try {
+                final long expired = System.nanoTime() - TimeUnit.MINUTES.toNanos(2);
+                setBreakerState(cache, 1, expired);
+                final Future<String> first = pool.submit(() -> cache.getOrNull("first"));
+                assertTrue(logging.await(5, TimeUnit.SECONDS));
+                // The original probe has already published a new failure. Advance its retry
+                // window while the logging backend is still processing that failure.
+                setBreakerState(cache, 1, expired);
+                final Future<String> second = pool.submit(() -> cache.getOrNull("second"));
+                assertTrue(secondProbe.await(5, TimeUnit.SECONDS));
+                failLogging.countDown();
+                assertNull(first.get(5, TimeUnit.SECONDS), "a logging failure must not escape a cache miss");
+                assertSame(logFailure, backendFailure.getSuppressed()[0]);
+                assertTrue(DistributedCacheBreakerAccess.probeInFlight(cache));
+                assertNull(cache.getOrNull("third"));
+                finishProbe.countDown();
+                assertEquals("recovered", second.get(5, TimeUnit.SECONDS));
+                verify(client, times(2)).get(anyString());
+            } finally {
+                failLogging.countDown();
+                finishProbe.countDown();
+            }
         } finally {
             cache.close();
         }

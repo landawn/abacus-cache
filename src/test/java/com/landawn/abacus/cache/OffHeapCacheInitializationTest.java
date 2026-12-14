@@ -26,6 +26,10 @@ import java.nio.ByteBuffer;
 import java.nio.charset.StandardCharsets;
 import java.sql.Timestamp;
 import java.time.Instant;
+import java.time.OffsetDateTime;
+import java.time.ZoneId;
+import java.time.ZoneOffset;
+import java.time.ZonedDateTime;
 import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.Collections;
@@ -206,6 +210,37 @@ class OffHeapCacheInitializationTest {
                 cache.clear(); // This one-segment test cache needs another slot size for the array.
                 assertTrue(cache.put("dates", values));
                 assertArrayEquals(values, (Timestamp[]) cache.getOrNull("dates"));
+            } finally {
+                cache.close();
+            }
+        }
+    }
+
+    @Test
+    void jsonTimeArraysStillReadEarlierEpochMilliseconds() {
+        final byte[] bytes = "[[-1, null, 0], null, []]".getBytes(StandardCharsets.UTF_8);
+        assertArrayEquals(new Instant[][] { { Instant.ofEpochMilli(-1), null, Instant.EPOCH }, null, {} },
+                (Instant[][]) AbstractOffHeapCache.deserializeJsonFallback(ParserFactory.createJsonParser(), bytes, N.typeOf(Instant[][].class)));
+    }
+
+    @Test
+    void jsonFallbackPreservesNanosecondsOffsetAndRegionInTimeArrays() throws Exception {
+        try (MockedStatic<ParserFactory> parsers = mockStatic(ParserFactory.class, Mockito.CALLS_REAL_METHODS);
+             IsolatedOffHeapClasses classes = new IsolatedOffHeapClasses()) {
+            parsers.when(ParserFactory::isKryoParserAvailable).thenReturn(false);
+            final Cache<String, Object> cache = classes.newCache();
+            try {
+                final Instant precise = Instant.ofEpochSecond(-1, 999_999_999);
+                for (final Object[] values : List.of(new Instant[] { precise, null },
+                        new OffsetDateTime[] { precise.atOffset(ZoneOffset.ofHoursMinutes(5, 45)) },
+                        new ZonedDateTime[] { precise.atZone(ZoneId.of("America/New_York")), null },
+                        new Instant[][] { { Instant.MIN, null, Instant.MAX }, null, {} })) {
+                    assertTrue(cache.put("times", values));
+                    final Object restored = cache.getOrNull("times");
+                    assertEquals(values.getClass(), restored.getClass());
+                    assertArrayEquals(values, (Object[]) restored);
+                    cache.clear(); // The next value may need a different slot size in this one-segment cache.
+                }
             } finally {
                 cache.close();
             }

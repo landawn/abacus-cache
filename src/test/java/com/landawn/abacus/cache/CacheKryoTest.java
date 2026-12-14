@@ -4,8 +4,8 @@
 
 package com.landawn.abacus.cache;
 
-import static org.junit.jupiter.api.Assertions.assertArrayEquals;
 import static org.junit.jupiter.api.Assertions.assertAll;
+import static org.junit.jupiter.api.Assertions.assertArrayEquals;
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
@@ -17,6 +17,7 @@ import java.time.Instant;
 import java.util.Arrays;
 import java.util.HexFormat;
 import java.util.UUID;
+import java.util.concurrent.atomic.AtomicInteger;
 
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.params.ParameterizedTest;
@@ -33,6 +34,79 @@ import com.landawn.abacus.parser.ParserFactory;
 
 class CacheKryoTest {
     private final KryoParser cache = CacheKryo.createParser();
+
+    @Test
+    void defaultTranscoderHonorsGlobalByteArraySerializerEvenForEmptyArrays() throws ReflectiveOperationException {
+        final Class<?> checks = Class.forName(ByteArrayRegistrationChecks.class.getName(), true, new IsolatedCacheClassLoader(true));
+        ((Runnable) checks.getConstructor().newInstance()).run();
+    }
+
+    public static final class ByteArrayRegistrationChecks implements Runnable {
+        @Override
+        public void run() {
+            final AtomicInteger writes = new AtomicInteger();
+            ParserFactory.registerKryo(byte[].class, new Serializer<byte[]>() {
+                @Override
+                public void write(final Kryo kryo, final Output output, final byte[] value) {
+                    // Simulate an application serializer with a per-message sequence number.
+                    output.writeInt(writes.incrementAndGet());
+                    output.writeInt(value.length);
+                    output.writeBytes(value);
+                }
+
+                @Override
+                public byte[] read(final Kryo kryo, final Input input, final Class<? extends byte[]> type) {
+                    input.readInt();
+                    return input.readBytes(input.readInt());
+                }
+            });
+            final KryoTranscoder<byte[]> transcoder = new KryoTranscoder<>();
+            // The large-array reservation also applies only to the stock encoding.
+            for (final byte[] value : new byte[][] { {}, {}, { 1, 2, 3 }, new byte[16_384] }) {
+                assertArrayEquals(value, transcoder.decode(transcoder.encode(value)));
+            }
+            assertEquals(4, writes.get());
+        }
+    }
+
+    @Test
+    void existingTranscoderRechecksTheByteArraySerializerAfterRegistrationChanges() throws ReflectiveOperationException {
+        final Class<?> checks = Class.forName(LateByteArrayRegistrationChecks.class.getName(), true, new IsolatedCacheClassLoader(true));
+        ((Runnable) checks.getConstructor().newInstance()).run();
+    }
+
+    public static final class LateByteArrayRegistrationChecks implements Runnable {
+        @Override
+        public void run() {
+            final KryoTranscoder<byte[]> transcoder = new KryoTranscoder<>(64);
+            final byte[] empty = {};
+            assertArrayEquals(empty, transcoder.decode(transcoder.encode(empty)));
+            final byte[] large = new byte[16_384];
+
+            // An explicit ID changes the header width while retaining Kryo's stock serializer.
+            ParserFactory.registerKryo(byte[].class, 40_000);
+            final byte[] expected = ParserFactory.createKryoParser().encode(large);
+            assertArrayEquals(expected, new KryoTranscoder<byte[]>(expected.length).encode(large).getData());
+            assertThrows(IllegalArgumentException.class, () -> new KryoTranscoder<byte[]>(expected.length - 1).encode(large));
+
+            // This application stores only zero-filled buffers. Even large arrays have a tiny representation.
+            final AtomicInteger writes = new AtomicInteger();
+            ParserFactory.registerKryo(byte[].class, new Serializer<byte[]>() {
+                @Override
+                public void write(final Kryo kryo, final Output output, final byte[] value) {
+                    writes.incrementAndGet();
+                    output.writeInt(value.length);
+                }
+
+                @Override
+                public byte[] read(final Kryo kryo, final Input input, final Class<? extends byte[]> type) {
+                    return new byte[input.readInt()];
+                }
+            });
+            assertAll(() -> assertArrayEquals(empty, transcoder.decode(transcoder.encode(empty))),
+                    () -> assertArrayEquals(large, transcoder.decode(transcoder.encode(large))), () -> assertEquals(2, writes.get()));
+        }
+    }
 
     @Test
     void globalClassRegistrationsPreserveUserCodecsAndExistingUuidPayloads() throws ReflectiveOperationException {

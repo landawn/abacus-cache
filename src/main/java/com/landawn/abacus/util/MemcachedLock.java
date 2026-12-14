@@ -16,6 +16,8 @@
 
 package com.landawn.abacus.util;
 
+import java.util.function.Supplier;
+
 import com.landawn.abacus.annotation.MayReturnNull;
 import com.landawn.abacus.annotation.SuppressFBWarnings;
 import com.landawn.abacus.cache.SpyMemcached;
@@ -462,10 +464,7 @@ public class MemcachedLock<K, V> implements AutoCloseable {
         try {
             final boolean acquired = mc.add(key, lockValue, liveTime);
 
-            if (logger.isDebugEnabled()) {
-                logger.debug(acquired ? "Acquired lock for key: " + key + " (liveTime=" + liveTime + "ms)" : "Lock already held for key: " + key);
-            }
-
+            debug(() -> acquired ? "Acquired lock for key: " + key + " (liveTime=" + liveTime + "ms)" : "Lock already held for key: " + key);
             return acquired;
         } catch (final IllegalArgumentException e) {
             throw e;
@@ -481,15 +480,8 @@ public class MemcachedLock<K, V> implements AutoCloseable {
                 throw (IllegalStateException) e;
             }
 
-            if (logger.isWarnEnabled()) {
-                if (isPreDispatchFailure(e)) {
-                    logger.warn("Memcached lock acquisition failed for key: " + key + " (liveTime=" + liveTime + " ms); command was rejected before dispatch",
-                            e);
-                } else {
-                    logger.warn("Memcached lock acquisition failed for key: " + key + " (liveTime=" + liveTime
-                            + " ms); if dispatched to Memcached, acquisition state may be indeterminate", e);
-                }
-            }
+            warn(e, () -> "Memcached lock acquisition failed for key: " + key + " (liveTime=" + liveTime + " ms); " + (isPreDispatchFailure(e)
+                    ? "command was rejected before dispatch" : "if dispatched to Memcached, acquisition state may be indeterminate"));
 
             throw new RuntimeException("Failed to acquire lock for key: " + key, e);
         }
@@ -782,20 +774,15 @@ public class MemcachedLock<K, V> implements AutoCloseable {
 
     private boolean release(final String key, final boolean quiet) {
         if (quiet && isClosed) {
-            if (logger.isWarnEnabled()) {
-                logger.warn("Quiet Memcached lock release failed for key: " + key
-                        + "; this MemcachedLock has been closed and the lock may remain held until its lease expires");
-            }
+            warn(null, () -> "Quiet Memcached lock release failed for key: " + key
+                    + "; this MemcachedLock has been closed and the lock may remain held until its lease expires");
             return false;
         }
 
         try {
             final boolean released = removeEvenIfInterrupted(key);
 
-            if (logger.isDebugEnabled()) {
-                logger.debug(released ? "Released lock for key: " + key : "No lock to release for key: " + key);
-            }
-
+            debug(() -> released ? "Released lock for key: " + key : "No lock to release for key: " + key);
             return released;
         } catch (final IllegalArgumentException e) {
             throw e;
@@ -807,11 +794,7 @@ public class MemcachedLock<K, V> implements AutoCloseable {
             }
 
             if (quiet) {
-                if (logger.isWarnEnabled()) {
-                    logger.warn(
-                            "Quiet Memcached lock release failed for key: " + key + "; returning false and the lock may remain held until its lease expires",
-                            e);
-                }
+                warn(e, () -> "Quiet Memcached lock release failed for key: " + key + "; returning false and the lock may remain held until its lease expires");
                 return false;
             }
 
@@ -821,23 +804,66 @@ public class MemcachedLock<K, V> implements AutoCloseable {
                 throw (IllegalStateException) e;
             }
 
-            if (logger.isWarnEnabled()) {
-                logger.warn("Memcached lock release failed for key: " + key + "; the lock may remain held until its lease expires", e);
-            }
+            warn(e, () -> "Memcached lock release failed for key: " + key + "; the lock may remain held until its lease expires");
 
             throw new RuntimeException("Failed to release lock for key: " + key, e);
         }
     }
 
+    private static void debug(final Supplier<String> message) {
+        boolean interrupted = Thread.currentThread().isInterrupted();
+        try {
+            if (logger.isDebugEnabled()) {
+                logger.debug(message.get());
+            }
+        } catch (final Exception diagnostic) {
+            // The server already confirmed the lease outcome. Reporting a failure here can
+            // leave the caller unaware that it owns a lock and must release it.
+            interrupted |= diagnostic instanceof InterruptedException;
+        } finally {
+            if (interrupted && !Thread.currentThread().isInterrupted()) {
+                Thread.currentThread().interrupt();
+            }
+        }
+    }
+
+    private static void warn(final Exception failure, final Supplier<String> message) {
+        boolean interrupted = Thread.currentThread().isInterrupted();
+        try {
+            if (logger.isWarnEnabled()) {
+                if (failure == null) {
+                    logger.warn(message.get());
+                } else {
+                    logger.warn(message.get(), failure);
+                }
+            }
+        } catch (final Exception diagnostic) {
+            // A quiet release is often called from finally and must not mask a work failure.
+            interrupted |= diagnostic instanceof InterruptedException;
+            if (failure != null && diagnostic != failure) {
+                // A shared client failure must not retain another appender exception on
+                // every lease attempt, even when concurrent attempts see the same failure.
+                synchronized (failure) {
+                    if (failure.getSuppressed().length == 0) {
+                        failure.addSuppressed(diagnostic);
+                    }
+                }
+            }
+        } finally {
+            if (interrupted && !Thread.currentThread().isInterrupted()) {
+                Thread.currentThread().interrupt();
+            }
+        }
+    }
+
     private boolean isShutdownFailure(final Exception e) {
-        if (!isClosed || !(e instanceof IllegalStateException) || isPreDispatchFailure(e)) {
+        if (!isClosed || !(e instanceof IllegalStateException)) {
             return false;
         }
+        // Match only the two lifecycle refusals emitted by SpyMemcached and its driver.
+        // A serializer or queue diagnostic may itself mention a disconnected component.
         final String message = e.getMessage();
-        if (message == null || message.startsWith("Unexpected Memcached ")) {
-            return false;
-        }
-        return message.contains("disconnected") || message.contains("Shutting down") || message.contains("shutting down");
+        return "This Memcached client has been disconnected".equals(message) || "Shutting down".equals(message);
     }
 
     private static boolean isPreDispatchFailure(final Exception e) {
@@ -1139,8 +1165,7 @@ public class MemcachedLock<K, V> implements AutoCloseable {
      */
     @Override
     public void close() throws RuntimeException {
-        // Guard closeLock against null for test doubles instantiated without running constructors.
-        synchronized (closeLock != null ? closeLock : this) {
+        synchronized (closeLock) {
             if (isClosed) {
                 return;
             }
@@ -1173,7 +1198,7 @@ public class MemcachedLock<K, V> implements AutoCloseable {
     public void close(final long timeout) throws IllegalArgumentException, RuntimeException {
         N.checkArgNotNegative(timeout, cs.timeout);
 
-        synchronized (closeLock != null ? closeLock : this) {
+        synchronized (closeLock) {
             if (isClosed) {
                 return;
             }

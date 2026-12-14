@@ -4,6 +4,7 @@
 
 package com.landawn.abacus.cache;
 
+import static com.landawn.abacus.TestSupport.awaitCondition;
 import static org.junit.jupiter.api.Assertions.assertDoesNotThrow;
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
@@ -114,7 +115,7 @@ class AbstractCacheTest {
                 assertTrue(firstMappingStarted.await(10, TimeUnit.SECONDS));
 
                 // Every other worker must be blocked on the same map mutex while the first mapper waits.
-                com.landawn.abacus.TestSupport.awaitCondition("competing computeIfAbsent calls to block",
+                awaitCondition("competing computeIfAbsent calls to block",
                         () -> mappingCalls.get() == 1 && workers.stream().filter(thread -> thread.getState() == Thread.State.BLOCKED).count() == threads - 1);
                 releaseMapping.countDown();
 
@@ -279,6 +280,27 @@ class AbstractCacheTest {
         } finally {
             cache.close();
             other.close();
+        }
+    }
+
+    @Test
+    void propertyHashAndFormattingFollowMapContractWithNullsAndReplacements() {
+        final LocalCache<String, String> cache = newCache();
+        try {
+            final Properties<String, Object> properties = cache.getProperties();
+            final Map<String, Object> expected = new java.util.LinkedHashMap<>();
+            expected.put("head", 8);
+            expected.put(null, 17);
+            expected.put("missing", null);
+            expected.put("tail", "text");
+            properties.putAll(expected);
+            properties.put("head", -7);
+            expected.put("head", -7);
+            assertEquals(expected.hashCode(), properties.hashCode());
+            assertEquals(expected.toString(), properties.toString());
+            assertEquals(expected, properties);
+        } finally {
+            cache.close();
         }
     }
 
@@ -449,6 +471,37 @@ class AbstractCacheTest {
             assertEquals("before", copy.get("key"));
             assertEquals("after", properties.get("key"));
             assertFalse(properties.containsKey("copyOnly"));
+        } finally {
+            cache.close();
+        }
+    }
+
+    @Test
+    void propertyForEachVisitsASnapshotOutsideThePropertyLock() throws Exception {
+        final LocalCache<String, String> cache = newCache();
+        try {
+            final Properties<String, Object> properties = cache.getProperties();
+            final var values = Properties.class.getDeclaredField("values");
+            values.setAccessible(true);
+            final Object monitor = values.get(properties);
+            properties.put("first", 1);
+            properties.put(null, null);
+            properties.put("last", 3);
+
+            final List<String> visited = new ArrayList<>();
+            properties.forEach((key, value) -> {
+                // Copying properties to another cache can otherwise acquire two monitors in opposite orders.
+                assertFalse(Thread.holdsLock(monitor));
+                visited.add(key + "=" + value);
+                if ("first".equals(key)) {
+                    properties.remove(null);
+                    properties.put("last", 4);
+                    properties.put("extra", 5);
+                }
+            });
+
+            assertEquals(List.of("first=1", "null=null", "last=3"), visited);
+            assertEquals(Map.of("first", 1, "last", 4, "extra", 5), properties);
         } finally {
             cache.close();
         }
@@ -943,6 +996,146 @@ class AbstractCacheTest {
     }
 
     @Test
+    void serialSubmissionsReuseOneIdleWorkerEvenAfterAnEarlierBurstTimesOut() throws Exception {
+        try (ThreadPoolExecutor pool = AbstractCache.createAsyncPool(8)) {
+            // A failed submission has no afterExecute callback to reverse its contribution.
+            assertThrows(NullPointerException.class, () -> pool.execute(null));
+            assertSerialWorkerReuse(pool);
+            assertEquals(1, pool.getLargestPoolSize());
+
+            final CountDownLatch running = new CountDownLatch(8);
+            final CountDownLatch release = new CountDownLatch(1);
+            try {
+                for (int i = 0; i < 8; i++) {
+                    pool.submit(() -> {
+                        running.countDown();
+                        release.await();
+                        return null;
+                    });
+                }
+                assertTrue(running.await(5, TimeUnit.SECONDS), "pending tasks must start without waiting for a full queue");
+            } finally {
+                release.countDown();
+            }
+
+            pool.setKeepAliveTime(20, TimeUnit.MILLISECONDS);
+            awaitCondition("all idle workers to expire", () -> pool.getPoolSize() == 0);
+            pool.setKeepAliveTime(180, TimeUnit.SECONDS);
+            assertSerialWorkerReuse(pool);
+        }
+    }
+
+    private static void assertSerialWorkerReuse(final ThreadPoolExecutor pool) throws Exception {
+        final Thread first = pool.submit(Thread::currentThread).get(5, TimeUnit.SECONDS);
+        for (int i = 1; i < 8; i++) {
+            // Future.get can wake the caller before the executor finishes retiring the task.
+            awaitCondition("worker to become idle", () -> pool.getActiveCount() == 0);
+            assertSame(first, pool.submit(Thread::currentThread).get(5, TimeUnit.SECONDS));
+        }
+    }
+
+    @Test
+    void serialSubmissionsReuseAnIdleWorkerWhenOneTaskOutlivesTheBurst() throws Exception {
+        try (ThreadPoolExecutor pool = AbstractCache.createAsyncPool(8)) {
+            final CountDownLatch running = new CountDownLatch(8);
+            final CountDownLatch releaseBurst = new CountDownLatch(1);
+            final CountDownLatch releaseLast = new CountDownLatch(1);
+            try {
+                for (int i = 0; i < 8; i++) {
+                    final CountDownLatch gate = i == 0 ? releaseLast : releaseBurst;
+                    pool.submit(() -> {
+                        running.countDown();
+                        gate.await();
+                        return null;
+                    });
+                }
+                assertTrue(running.await(5, TimeUnit.SECONDS));
+                pool.setKeepAliveTime(20, TimeUnit.MILLISECONDS);
+                releaseBurst.countDown();
+                awaitCondition("only the blocked worker to remain", () -> pool.getPoolSize() == 1);
+                pool.setKeepAliveTime(180, TimeUnit.SECONDS);
+
+                final Thread idle = pool.submit(Thread::currentThread).get(5, TimeUnit.SECONDS);
+                for (int i = 1; i < 7; i++) {
+                    awaitCondition("the second worker to be idle", () -> pool.getActiveCount() == 1);
+                    assertSame(idle, pool.submit(Thread::currentThread).get(5, TimeUnit.SECONDS));
+                }
+                assertEquals(2, pool.getPoolSize());
+            } finally {
+                releaseBurst.countDown();
+                releaseLast.countDown();
+            }
+        }
+    }
+
+    @Test
+    void concurrentSubmissionWhileResettingAnIdlePoolStillStartsBothWorkers() throws Exception {
+        try (ThreadPoolExecutor pool = Mockito.spy(AbstractCache.createAsyncPool(8))) {
+            // Simulate a previous peak whose workers have all expired. Interleave the second
+            // submission exactly after the reset decision and before the lower core is visible.
+            pool.setCorePoolSize(8);
+            final CountDownLatch release = new CountDownLatch(1);
+            Mockito.doAnswer(call -> {
+                pool.submit(() -> {
+                    release.await();
+                    return null;
+                });
+                return call.callRealMethod();
+            }).when(pool).setCorePoolSize(1);
+
+            try {
+                final Future<Integer> result = pool.submit(() -> 42);
+                assertEquals(2, pool.getPoolSize(), "one blocked task must not prevent the other from running");
+                assertEquals(42, result.get(5, TimeUnit.SECONDS));
+            } finally {
+                release.countDown();
+            }
+        }
+    }
+
+    @Test
+    void concurrentSubmittersCanUseEveryWorkerAndEveryQueueSlot() throws Exception {
+        final int workers = 8;
+        final CountDownLatch start = new CountDownLatch(1);
+        final CountDownLatch running = new CountDownLatch(workers);
+        final CountDownLatch release = new CountDownLatch(1);
+        final AtomicInteger completed = new AtomicInteger();
+        try (ThreadPoolExecutor pool = AbstractCache.createAsyncPool(workers);
+             ExecutorService submitters = Executors.newVirtualThreadPerTaskExecutor()) {
+            pool.setCorePoolSize(workers); // A concurrent burst after all workers have expired.
+            final List<Future<?>> submissions = new ArrayList<>();
+            try {
+                for (int i = 0; i < workers; i++) {
+                    submissions.add(submitters.submit(() -> {
+                        start.await();
+                        return pool.submit(() -> {
+                            running.countDown();
+                            release.await();
+                            return null;
+                        });
+                    }));
+                }
+                start.countDown();
+                for (final Future<?> submission : submissions) {
+                    submission.get(5, TimeUnit.SECONDS);
+                }
+                assertTrue(running.await(5, TimeUnit.SECONDS));
+                for (int i = 0; i < 1024; i++) {
+                    pool.execute(completed::incrementAndGet);
+                }
+                assertThrows(RejectedExecutionException.class, () -> pool.execute(completed::incrementAndGet));
+                assertEquals(0, completed.get());
+                pool.shutdown();
+                assertThrows(RejectedExecutionException.class, () -> pool.execute(completed::incrementAndGet));
+            } finally {
+                start.countDown();
+                release.countDown();
+            }
+        }
+        assertEquals(1024, completed.get());
+    }
+
+    @Test
     void asyncExecutorBoundsPendingWorkAndIsolatesWorkersFromTheSubmittingRequest() throws Exception {
         // Exercise a private pool with one blocked worker so the shared executor remains available
         // to other tests and the queue cannot drain before the rejection assertion.
@@ -1001,6 +1194,25 @@ class AbstractCacheTest {
         assertFalse(AutoCloseable.class.isAssignableFrom(Cache.class));
         assertFalse(java.io.Closeable.class.isAssignableFrom(Cache.class));
         assertEquals(void.class, Cache.class.getDeclaredMethod("close").getReturnType());
+    }
+
+    @ParameterizedTest(name = "distributed = {0}")
+    @ValueSource(booleans = { false, true })
+    void closeDoesNotRequireThePublicCacheMonitor(final boolean distributed) throws Exception {
+        final DistributedCacheClient<?> client = mock(DistributedCacheClient.class);
+        final Cache<?, ?> cache = distributed ? new DistributedCache<>(client) : newCache();
+        try (ExecutorService executor = Executors.newVirtualThreadPerTaskExecutor()) {
+            // Application code may use the cache as a monitor while waiting for a shutdown callback.
+            synchronized (cache) {
+                executor.submit(cache::close).get(5, TimeUnit.SECONDS);
+                assertTrue(cache.isClosed());
+            }
+            if (distributed) {
+                Mockito.verify(client).disconnect();
+            }
+        } finally {
+            cache.close();
+        }
     }
 
     /**

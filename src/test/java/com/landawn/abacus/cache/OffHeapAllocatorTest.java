@@ -61,6 +61,39 @@ class OffHeapAllocatorTest {
     // Allocation and reuse
 
     @Test
+    void insufficientPartialSegmentsSkipDoomedReservationsButExactFitsStillSucceed() throws Exception {
+        for (final boolean foreignMemory : new boolean[] { false, true }) {
+            final Map<String, byte[]> disk = new ConcurrentHashMap<>();
+            final AbstractOffHeapCache<String, byte[]> cache = newCache(foreignMemory, 2, 1024, store(disk));
+            try {
+                assertTrue(cache.put("first", new byte[512 * 1024]));
+                assertTrue(cache.put("second", new byte[512 * 1024]));
+                assertTrue(cache.put("third", new byte[512 * 1024]));
+                cache.remove("first");
+                final FailingBitSet first = installFailingSlotBits(segmentsOf(cache)[0]);
+                final FailingBitSet second = installFailingSlotBits(segmentsOf(cache)[1]);
+
+                // There are two partially occupied segments and no available whole segments.
+                // Asking for one slot too many should leave both bitmaps completely untouched.
+                final byte[] tooLarge = new byte[SEGMENT_SIZE + 1024];
+                assertTrue(cache.put("spill", tooLarge));
+                assertArrayEquals(tooLarge, disk.get("spill"));
+                assertEquals(0, first.nextClearBitCalls + second.nextClearBitCalls);
+                assertEquals(0, first.clearCalls + second.clearCalls);
+
+                final byte[] exactFit = new byte[SEGMENT_SIZE];
+                exactFit[exactFit.length - 1] = 91;
+                assertTrue(cache.put("fit", exactFit));
+                assertFalse(disk.containsKey("fit"));
+                assertArrayEquals(exactFit, cache.getOrNull("fit"));
+                assertEquals(2L * SEGMENT_SIZE, cache.stats().occupiedMemory());
+            } finally {
+                cache.close();
+            }
+        }
+    }
+
+    @Test
     void unavailableFinalSizeClassSkipsReservationAndRollbackOfEarlierChunks() throws Exception {
         for (final boolean foreignMemory : new boolean[] { false, true }) {
             final Map<String, byte[]> disk = new ConcurrentHashMap<>();
@@ -668,7 +701,8 @@ class OffHeapAllocatorTest {
         final Field entriesField = AbstractOffHeapCache.class.getDeclaredField("entries");
         entriesField.setAccessible(true);
         final AbstractOffHeapCache.Entry<?> entry = (AbstractOffHeapCache.Entry<?>) ((Map<?, ?>) entriesField.get(cache)).get(key);
-        return entry.allSlots();
+        assertTrue(entry.isMemory());
+        return entry.extraSlots == null ? new long[] { entry.firstSlot } : entry.extraSlots.clone();
     }
 
     private static void releaseSlots(final AbstractOffHeapCache<?, ?> cache, final long[] slots) throws Exception {
