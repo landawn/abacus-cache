@@ -25,6 +25,10 @@ package com.landawn.abacus.cache;
  * Caffeine cache it measures weight, while {@link #size()} counts entries. A capacity of
  * zero can indicate an unbounded cache or an explicit zero limit. Caffeine's hit, miss
  * and eviction counts remain zero unless statistics recording is enabled.
+ * A bulk lookup can count several hits and misses. Caffeine reports activity across
+ * the whole delegate, including direct access by other callers. Its wrapper tracks
+ * successful writes separately, counting each entry it writes through a bulk or
+ * conditional operation even when the delegate has statistics disabled.
  *
  * <p>Off-heap caches expose {@link OffHeapCacheStats} separately. The common {@link Cache}
  * interface has no statistics method.
@@ -74,8 +78,8 @@ package com.landawn.abacus.cache;
  *                 Must be non-negative.
  * @param size the reported entry count, which may be an estimate and may include expired
  *             entries awaiting cleanup. Must be non-negative.
- * @param putCount the cumulative put count reported by the adapter. Must be non-negative.
- * @param getCount the cumulative get count reported by the adapter. Must be non-negative.
+ * @param putCount the cumulative count of successful writes reported by the adapter. Must be non-negative.
+ * @param getCount the cumulative number of recorded lookups. Must be non-negative.
  *                 The built-in adapters report {@code hitCount + missCount} (saturated at
  *                 {@link Long#MAX_VALUE} by {@link CaffeineCache}); the record does not enforce that relationship.
  * @param hitCount the number of get operations that successfully found and returned a cached value.
@@ -118,7 +122,12 @@ public record CacheStats(int capacity, int size, long putCount, long getCount, l
 
     /**
      * Returns the cache hit rate as a fraction in {@code [0.0, 1.0]}.
-     * The rate is computed as {@code hitCount / ((double) hitCount + missCount)}.
+     * Uses the recorded hits and misses even when {@link #getCount()} has saturated.
+     *
+     * <pre>{@code
+     * CacheStats sample = new CacheStats(100, 2, 2, 4, 3, 1, 0, -1, -1);
+     * sample.hitRate();    // returns 0.75 for three hits in four lookups
+     * }</pre>
      *
      * @return the ratio of {@code hitCount} to {@code hitCount + missCount}, or {@code 0.0} when
      *         {@code hitCount + missCount == 0}
@@ -133,7 +142,13 @@ public record CacheStats(int capacity, int size, long putCount, long getCount, l
 
     /**
      * Returns the cache miss rate as a fraction in {@code [0.0, 1.0]}.
-     * The rate is computed as {@code missCount / ((double) hitCount + missCount)}.
+     * A cache with no recorded lookups reports zero for both rates.
+     *
+     * <pre>{@code
+     * CacheStats idle = new CacheStats(100, 0, 0, 0, 0, 0, 0, -1, -1);
+     * idle.hitRate();    // returns 0.0
+     * idle.missRate();   // also returns 0.0
+     * }</pre>
      *
      * @return the ratio of {@code missCount} to {@code hitCount + missCount}, or {@code 0.0} when
      *         {@code hitCount + missCount == 0}

@@ -7,6 +7,7 @@ package com.landawn.abacus.cache;
 import static org.junit.jupiter.api.Assertions.assertAll;
 import static org.junit.jupiter.api.Assertions.assertArrayEquals;
 import static org.junit.jupiter.api.Assertions.assertEquals;
+import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertSame;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
@@ -38,6 +39,31 @@ import com.landawn.abacus.parser.ParserFactory;
 
 class CacheKryoTest {
     private final KryoParser cache = CacheKryo.createParser();
+
+    @Test
+    void offHeapArrayLimitIncludesTheLengthButOmitsTheClassHeader() {
+        // Kryo writes length + 1. At length 127 its varint grows from one byte to two.
+        assertFalse(CacheKryo.exceedsOffHeapArrayLimit(cache, short[].class, 126, 253));
+        assertTrue(CacheKryo.exceedsOffHeapArrayLimit(cache, short[].class, 127, 255));
+        assertFalse(CacheKryo.exceedsOffHeapArrayLimit(cache, short[].class, 127, 256));
+    }
+
+    @Test
+    void largeNativeRegionsStillRespectTheSerializationBufferLimit() {
+        // Exercise multi-gigabyte lengths without allocating either the arrays or native memory.
+        final long twoGiB = 1L << 31;
+        final long fourGiB = 2 * twoGiB;
+        final int maxBuffer = Integer.MAX_VALUE - 8;
+        assertFalse(CacheKryo.exceedsOffHeapArrayLimit(cache, boolean[].class, maxBuffer - 5, twoGiB));
+        assertTrue(CacheKryo.exceedsOffHeapArrayLimit(cache, boolean[].class, maxBuffer - 4, twoGiB));
+        assertTrue(CacheKryo.exceedsOffHeapArrayLimit(cache, char[].class, 1 << 30, twoGiB));
+        assertTrue(CacheKryo.exceedsOffHeapArrayLimit(cache, short[].class, 1 << 30, fourGiB));
+        assertTrue(CacheKryo.exceedsOffHeapArrayLimit(cache, float[].class, 1 << 29, fourGiB));
+        assertTrue(CacheKryo.exceedsOffHeapArrayLimit(cache, double[].class, 3 << 27, fourGiB));
+        assertFalse(CacheKryo.exceedsOffHeapArrayLimit(cache, int[].class, 1 << 30, twoGiB));
+        assertFalse(CacheKryo.exceedsOffHeapArrayLimit(cache, long[].class, 1 << 30, twoGiB));
+        assertEquals(0, CacheKryo.fixedArrayPayloadSize(cache, new double[1], fourGiB));
+    }
 
     @Test
     void defaultTranscoderHonorsGlobalByteArraySerializerEvenForEmptyArrays() throws ReflectiveOperationException {
@@ -286,10 +312,14 @@ class CacheKryoTest {
         Mockito.verify(parser).register(Mockito.eq(UUID.class), Mockito.any(Serializer.class), Mockito.eq(16_382));
 
         // Neither an absent nor an implicit registration gives a fixed byte-array header.
-        assertEquals(0, CacheKryo.byteArrayPayloadSize(parser, 128));
+        assertEquals(0, CacheKryo.fixedArrayPayloadSize(parser, new byte[128], 128));
         kryo.setRegistrationRequired(false);
         kryo.getRegistration(byte[].class);
-        assertEquals(0, CacheKryo.byteArrayPayloadSize(parser, 128));
+        assertEquals(0, CacheKryo.fixedArrayPayloadSize(parser, new byte[128], 128));
+
+        // An application serializer may compress the entire array into a few bytes.
+        kryo.register(double[].class, Mockito.mock(Serializer.class), 16_383);
+        assertFalse(CacheKryo.exceedsOffHeapArrayLimit(parser, double[].class, 1 << 29, 1L << 31));
     }
 
     @Test

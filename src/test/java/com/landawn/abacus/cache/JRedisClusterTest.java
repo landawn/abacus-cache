@@ -412,10 +412,14 @@ class JRedisClusterTest {
     // Lifecycle
 
     @Test
+    @ResourceLock(LogCapture.RESOURCE)
     void disconnectIsIdempotent() {
-        cache.disconnect();
-        cache.disconnect(); // safe to call again
-
+        try (LogCapture logs = new LogCapture(JRedisCluster.class, Level.WARN)) {
+            cache.disconnect();
+            cache.disconnect();
+            cache.closeClients(); // Repeating the hook must not log a failure for an already detached client.
+            assertTrue(logs.messages().isEmpty());
+        }
         verify(mockCluster, times(1)).close();
     }
 
@@ -560,6 +564,7 @@ class JRedisClusterTest {
         doAnswer(invocation -> {
             assertThrows(IllegalStateException.class, cache::flushAll);
             assertThrows(IllegalStateException.class, () -> cache.get("during-close"));
+            assertThrows(IllegalStateException.class, () -> cache.clientFor(null));
             return null;
         }).when(mockCluster).close();
 
@@ -567,6 +572,8 @@ class JRedisClusterTest {
 
         verify(mockCluster, never()).flushAll();
         verify(mockCluster, never()).get(utf8("during-close"));
+        assertThrows(IllegalStateException.class, () -> cache.clientFor(null));
+        assertEquals("10.0.0.1:7000", cache.serverUrl());
     }
 
     /**
@@ -681,6 +688,25 @@ class JRedisClusterTest {
         assertEquals(java.util.Map.of("{tenant}:a", "val:{tenant}:a", "{tenant}:b", "val:{tenant}:b", "{other}:solo", "val:solo"), result);
         verify(mockCluster, times(1)).mget(any(byte[][].class));
         verify(mockCluster, times(1)).get(utf8("{other}:solo"));
+    }
+
+    @Test
+    void interleavedSlotsKeepTheirOwnKeysAndFirstOccurrenceOrder() {
+        // These distinct slots (15495, 15759, 16023) all share the same bucket in a six-key request.
+        final List<String> tags = List.of("{a}", "{i}", "{p}");
+        for (final String tag : tags) {
+            when(mockCluster.mget(utf8(tag + ":1"), utf8(tag + ":2"))).thenReturn(List.of(cache.encode(tag + "1"), cache.encode(tag + "2")));
+        }
+
+        final Map<String, Object> result = cache.getBulk("{a}:1", "{i}:1", "{p}:1", "{p}:2", "{a}:2", "{i}:2");
+        assertEquals(6, result.size());
+        final var order = Mockito.inOrder(mockCluster);
+        for (final String tag : tags) {
+            assertEquals(tag + "1", result.get(tag + ":1"));
+            assertEquals(tag + "2", result.get(tag + ":2"));
+            order.verify(mockCluster).mget(utf8(tag + ":1"), utf8(tag + ":2"));
+        }
+        order.verifyNoMoreInteractions();
     }
 
     @Test

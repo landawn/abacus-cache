@@ -85,10 +85,10 @@ import redis.clients.jedis.UnifiedJedis;
  * Share one client and call {@link #disconnect()} at application shutdown. Disconnect rejects
  * new commands immediately. If a command is in flight, the last command closes the pools.
  *
- * <p><b>Connection pooling:</b> Each shard's {@link RedisClient} uses up to 8 connections.
- * When all are in use, the pool waits up to the configured timeout for a returned connection.
- * Each shard's pool object
- * (and its idle-eviction task) is created eagerly during construction. Because no RESP protocol
+ * <p><b>Default connection pooling.</b> The URL and timeout constructors use up to 8 connections
+ * per distinct endpoint. When all are in use, the pool waits up to the configured timeout
+ * for a returned connection. The other constructors use the supplied pools or pool configuration.
+ * Each default pool and its idle-eviction task are created eagerly. Because no RESP protocol
  * version is configured, Jedis also probes each shard once while building its client: it borrows
  * one pooled connection (performing the protocol handshake) and returns it to the pool, so
  * constructing a {@code JRedis} contacts every server, one shard at a time. A failed probe is
@@ -113,7 +113,8 @@ import redis.clients.jedis.UnifiedJedis;
  * // Use atomic counters
  * long pageViews = cache.incr("page:views");
  *
- * // Retain and share the client; optionally disconnect it during application shutdown.
+ * // At application shutdown, after the final operation
+ * cache.disconnect();
  * }</pre>
  *
  * @param <T> the type of objects to be cached
@@ -125,11 +126,8 @@ public class JRedis<T> extends AbstractJedisCacheClient<T> {
 
     private static final Logger logger = LoggerFactory.getLogger(JRedis.class);
 
-    /** One internally-pooled client per distinct shard, in first-occurrence order. Never empty. */
-    private final List<RedisClient> clients;
-
-    /** Maps weighted routing positions to clients when an endpoint or client occurs more than once. */
-    private final int[] shardIndices;
+    // Release both the pools and the optional weighted routing table when the last command exits.
+    private volatile Shards shards;
 
     /**
      * Creates a new JRedis instance with the default timeout.
@@ -144,23 +142,15 @@ public class JRedis<T> extends AbstractJedisCacheClient<T> {
      *
      * <p><b>Usage Examples:</b>
      * <pre>{@code
-     * // Single Redis instance
-     * JRedis<User> cache = new JRedis<>("localhost:6379");           // uses DEFAULT_TIMEOUT
-     * String url = cache.serverUrl();                                // returns "localhost:6379" (preserved verbatim)
-     *
-     * // Multiple Redis instances for sharding
-     * JRedis<User> sharded = new JRedis<>("localhost:6379,localhost:6380,localhost:6381");
-     *
-     * // Use the cache
-     * User user = new User("Alice", "alice@example.com");
-     * cache.put("user:123", user, 3600000);                         // returns true on success
-     * // Retain and share cache/sharded; optionally disconnect them during application shutdown.
-     *
-     * // Negative: null serverUrl is rejected up-front
-     * JRedis<User> bad = new JRedis<>((String) null);               // throws IllegalArgumentException
-     *
-     * // Negative: blank serverUrl is rejected (checkArgNotBlank)
-     * JRedis<User> blank = new JRedis<>("   ");                     // throws IllegalArgumentException
+     * // Pass "localhost:6379" alone for one Redis instance.
+     * String servers = "localhost:6379,localhost:6380,localhost:6381";
+     * JRedis<User> cache = new JRedis<>(servers);
+     * try {
+     *     cache.serverUrl();                         // returns the original server list
+     *     cache.put("user:123", user, 3_600_000);    // stores the value on one shard for an hour
+     * } finally {
+     *     cache.disconnect();                        // closes all three connection pools
+     * }
      * }</pre>
      *
      * @param serverUrl the Redis server URL(s) as comma- or whitespace-separated {@code host:port} pairs. Must not be {@code null}, empty, or blank.
@@ -228,6 +218,18 @@ public class JRedis<T> extends AbstractJedisCacheClient<T> {
      * Repeated endpoints with the same case-sensitive host and port share one connection
      * pool and retain one routing position per occurrence.
      *
+     * <p><b>Usage Examples:</b>
+     * <pre>{@code
+     * GenericObjectPoolConfig<Connection> pools = new GenericObjectPoolConfig<>();
+     * pools.setMaxTotal(8);   // limits each pool to eight connections
+     * JRedis<String> cache = new JRedis<>(servers, clientConfig, pools);
+     * try {
+     *     cache.get("theme");   // borrows a connection from the owning shard
+     * } finally {
+     *     cache.disconnect();   // closes the pools
+     * }
+     * }</pre>
+     *
      * @param serverUrl the Redis server URL(s) as comma- or whitespace-separated {@code host:port} pairs;
      *                  must not be {@code null}, empty, or blank
      * @param clientConfig the Jedis client configuration (timeouts, credentials, TLS, database, etc.); must not be {@code null}
@@ -253,13 +255,14 @@ public class JRedis<T> extends AbstractJedisCacheClient<T> {
             // getHostString() avoids reverse DNS lookups.
             endpoints.add(new HostAndPort(addr.getHostString(), addr.getPort()));
         }
-        shardIndices = endpoints.size() > 1 ? compactShards(endpoints, HashMap.newHashMap(endpoints.size())) : null;
+        final int[] shardIndices = endpoints.size() > 1 ? compactShards(endpoints, HashMap.newHashMap(endpoints.size())) : null;
         final List<RedisClient> shardClients = new ArrayList<>(endpoints.size());
 
         try {
             for (final HostAndPort endpoint : endpoints) {
                 shardClients.add(runCommand(() -> RedisClient.builder().hostAndPort(endpoint).clientConfig(clientConfig).poolConfig(poolConfig).build()));
             }
+            shards = new Shards(shardClients, shardIndices);
         } catch (final Throwable e) {
             // Closing a pool can clear the interrupt status (see AbstractJedisCacheClient.disconnect()),
             // so capture it before cleanup (runCommand already restored any consumed interrupt).
@@ -273,25 +276,21 @@ public class JRedis<T> extends AbstractJedisCacheClient<T> {
                 try {
                     built.close();
                 } catch (final Throwable suppressed) {
-                    interrupted |= suppressed instanceof InterruptedException;
-                    // Attach any cleanup failure (including an Error) as suppressed so it neither masks
-                    // the original construction failure nor aborts closing the remaining shards.
-                    if (suppressed != e) {
-                        e.addSuppressed(suppressed);
+                    if (suppressed instanceof final Exception cleanupFailure) {
+                        restoreInterruptIfConsumed(cleanupFailure);
                     }
+                    CacheCleanup.suppressOnce(e, suppressed);
                 }
                 // A later pool can consume an interrupt that arrived while this one closed.
                 interrupted |= Thread.currentThread().isInterrupted();
             }
 
-            if (interrupted) {
+            if (interrupted && !Thread.currentThread().isInterrupted()) {
                 Thread.currentThread().interrupt();
             }
 
             throw e;
         }
-
-        clients = shardClients;
     }
 
     /**
@@ -301,6 +300,21 @@ public class JRedis<T> extends AbstractJedisCacheClient<T> {
      * Repeating the same client instance gives it additional routing positions. Bulk reads,
      * {@link #flushAll()} and {@link #disconnect()} still operate on each distinct instance once
      * (subject to the batch size for bulk reads).
+     *
+     * <p>Failures from supplied clients are propagated by reference. Reusing an exception
+     * across calls also reuses its suppressed failures. In particular, a previous shard's
+     * interrupted pool wait can then appear to belong to a later command and set that
+     * caller's interrupt status. A fresh exception per failed operation avoids this ambiguity.
+     *
+     * <p><b>Usage Examples:</b>
+     * <pre>{@code
+     * JRedis<String> cache = new JRedis<>("orders", List.of(east, east, west));
+     * try {
+     *     cache.serverUrl();    // returns "orders" regardless of the clients' addresses
+     * } finally {
+     *     cache.disconnect();   // closes east once and west once
+     * }
+     * }</pre>
      *
      * @param serverUrl the server URL(s) to report via {@link #serverUrl()}; must not be {@code null}, empty, or blank
      * @param clients the ordered list of pre-built shard clients; must not be {@code null}, empty, or contain {@code null} elements
@@ -322,8 +336,8 @@ public class JRedis<T> extends AbstractJedisCacheClient<T> {
         }
         N.checkArgNotEmpty(copy, cs.clients);
 
-        shardIndices = copy.size() > 1 ? compactShards(copy, new IdentityHashMap<>(copy.size())) : null;
-        this.clients = copy;
+        final int[] shardIndices = copy.size() > 1 ? compactShards(copy, new IdentityHashMap<>(copy.size())) : null;
+        shards = new Shards(copy, shardIndices);
     }
 
     private static <S> int[] compactShards(final ArrayList<S> slots, final Map<S, Integer> indices) {
@@ -359,27 +373,23 @@ public class JRedis<T> extends AbstractJedisCacheClient<T> {
      * @param keyBytes the UTF-8 encoded key bytes; must not be {@code null}
      * @return the {@link RedisClient} for the shard that owns the key, never {@code null}
      * @throws IllegalArgumentException if {@code keyBytes} is {@code null}
+     * @throws IllegalStateException if pool closure has begun
      */
     @Override
     protected RedisClient clientFor(final byte[] keyBytes) throws IllegalArgumentException {
-        return clients.get(shardIndexFor(keyBytes));
-    }
-
-    private int shardIndexFor(final byte[] keyBytes) {
         N.checkArgNotNull(keyBytes, cs.keyBytes);
-
-        if (clients.size() == 1) {
-            return 0;
-        }
-
-        return shardIndexFor(keyBytes, new CRC32());
+        final Shards current = requireConnected(shards);
+        return current.clients.size() == 1 ? current.clients.getFirst() : current.clients.get(current.indexFor(keyBytes, new CRC32()));
     }
 
-    private int shardIndexFor(final byte[] keyBytes, final CRC32 crc) {
-        crc.reset();
-        crc.update(keyBytes);
-        // CRC32.getValue() is unsigned 32-bit in [0, 2^32 - 1], so plain remainder is non-negative.
-        return shardIndices == null ? (int) (crc.getValue() % clients.size()) : shardIndices[(int) (crc.getValue() % shardIndices.length)];
+    /** Distinct clients in first-occurrence order and the mapping for repeated positions, if any. */
+    private record Shards(List<RedisClient> clients, int[] indices) {
+        int indexFor(final byte[] keyBytes, final CRC32 crc) {
+            crc.reset();
+            crc.update(keyBytes);
+            // CRC32.getValue() is unsigned 32-bit, so the remainder is non-negative.
+            return indices == null ? (int) (crc.getValue() % clients.size()) : indices[(int) (crc.getValue() % indices.length)];
+        }
     }
 
     /**
@@ -408,6 +418,8 @@ public class JRedis<T> extends AbstractJedisCacheClient<T> {
 
         // Size the result conservatively because a very large request can have few hits.
         final Map<String, T> result = HashMap.newHashMap(Math.min(keyCount, MGET_BATCH_SIZE));
+        final Shards current = requireConnected(shards);
+        final List<RedisClient> clients = current.clients;
         final int shardCount = clients.size();
         if (usesBuiltInEncoding()) {
             if (shardCount == 1) {
@@ -436,7 +448,7 @@ public class JRedis<T> extends AbstractJedisCacheClient<T> {
 
             for (final Map.Entry<String, byte[]> entry : keyBytesByKey.entrySet()) {
                 final byte[] bytes = bulkKeyBytes(entry);
-                final int shard = shardIndexFor(bytes, crc);
+                final int shard = current.indexFor(bytes, crc);
                 MgetBatch batch = shardBatches[shard];
                 if (batch == null) {
                     batch = new MgetBatch(clients.get(shard), expectedKeys);
@@ -529,23 +541,33 @@ public class JRedis<T> extends AbstractJedisCacheClient<T> {
      * shard. It removes all keys from all databases (not just the currently selected database). If a
      * FLUSHALL on one shard fails, the remaining shards are still attempted while the client
      * is open. A concurrent disconnect stops further dispatch. Already issued commands can
-     * still take effect. The first failure is rethrown with later failures suppressed.
+     * still take effect. The first runtime exception is rethrown with each distinct later
+     * exception suppressed once. An {@link Error} stops the remaining dispatches immediately.
      *
      * <p><b>&#9888;&#65039; Destructive operation:</b> This operation affects ALL databases on each Redis instance, not just the one
      * being used by this client. If other applications share the same Redis instances, their data will
      * also be deleted.
+     *
+     * <p><b>Usage Examples:</b>
+     * <pre>{@code
+     * // Use only dedicated test shards.
+     * testClient.flushAll();   // flushes every database on each shard
+     * }</pre>
      *
      * @throws IllegalStateException if this client has been disconnected or is being disconnected
      * @throws RuntimeException if acquiring a shard connection or executing FLUSHALL fails, or if
      *         a shard fails to acknowledge the flush with {@code OK}. The first
      *         such exception is rethrown after all reachable shards have been attempted, with later
      *         failures attached as suppressed exceptions
+     * @throws Error if a shard command or a deferred pool close raises an error, with any
+     *         earlier shard failures retained on it
      * @see #disconnect()
      */
     @Override
     public void flushAll() throws IllegalStateException, RuntimeException {
         assertNotShutdown();
 
+        final List<RedisClient> clients = requireConnected(shards).clients;
         RuntimeException firstException = null;
 
         for (int shardIndex = 0; shardIndex < clients.size(); shardIndex++) {
@@ -556,8 +578,8 @@ public class JRedis<T> extends AbstractJedisCacheClient<T> {
             } catch (final RuntimeException e) {
                 if (firstException == null) {
                     firstException = e;
-                } else if (e != firstException) {
-                    firstException.addSuppressed(e);
+                } else {
+                    CacheCleanup.suppressOnce(firstException, e);
                 }
 
                 // Once admission closes, each remaining dispatch would repeat the same
@@ -569,6 +591,13 @@ public class JRedis<T> extends AbstractJedisCacheClient<T> {
                 if (disconnected) {
                     break;
                 }
+            } catch (final Error fatal) {
+                // The last command may also close all pools for a concurrent disconnect.
+                // A fatal failure takes precedence, but earlier shards may already have failed.
+                if (firstException != null) {
+                    CacheCleanup.suppressOnce(fatal, firstException);
+                }
+                throw fatal;
             }
         }
 
@@ -586,7 +615,8 @@ public class JRedis<T> extends AbstractJedisCacheClient<T> {
      * remaining pools permanently unclosable, because {@code disconnect()} marks the client shut down
      * even on failure. Reuse of the same {@code Error} instance by multiple clients is tolerated
      * without attempting illegal self-suppression. Invoked once by the idempotent
-     * {@link #disconnect()} template. (Jedis 8's {@code UnifiedJedis.close()} itself swallows every
+     * {@link #disconnect()} template. Subsequent calls after the shards are detached have no effect.
+     * (Jedis 8's {@code UnifiedJedis.close()} itself swallows every
      * {@link Exception} raised while closing its pool, so normally only an {@link Error} escapes it.)
      *
      * @throws Error if closing a shard raises an error; all shards are attempted before the first
@@ -594,6 +624,12 @@ public class JRedis<T> extends AbstractJedisCacheClient<T> {
      */
     @Override
     protected void closeClients() throws Error {
+        final Shards current = shards;
+        if (current == null) {
+            return;
+        }
+        shards = null;
+        final List<RedisClient> clients = current.clients;
         Error firstError = null;
         boolean interrupted = false;
 
@@ -603,17 +639,15 @@ public class JRedis<T> extends AbstractJedisCacheClient<T> {
             } catch (final Error e) {
                 if (firstError == null) {
                     firstError = e;
-                } else if (e != firstError) {
-                    // addSuppressed forbids self-suppression. A shared/reused Error instance must
-                    // not abort the cleanup loop and strand the remaining shard pools.
-                    firstError.addSuppressed(e);
+                } else {
+                    CacheCleanup.suppressOnce(firstError, e);
                 }
             }
             // The next pool may consume an interrupt reported by this one.
             interrupted |= Thread.currentThread().isInterrupted();
         }
 
-        if (interrupted) {
+        if (interrupted && !Thread.currentThread().isInterrupted()) {
             Thread.currentThread().interrupt();
         }
         if (firstError != null) {

@@ -42,6 +42,7 @@ import java.util.Map;
 import java.util.NavigableMap;
 import java.util.NavigableSet;
 import java.util.Queue;
+import java.util.Set;
 import java.util.TreeMap;
 import java.util.TreeSet;
 import java.util.concurrent.ConcurrentNavigableMap;
@@ -56,6 +57,7 @@ import java.util.function.BiFunction;
 
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.EnumSource;
 import org.junit.jupiter.params.provider.ValueSource;
 import org.mockito.MockedConstruction;
 import org.mockito.MockedStatic;
@@ -87,11 +89,13 @@ class OffHeapCacheInitializationTest {
     }
 
     @Test
-    void jsonFallbackRejectsMissingParserResultsForNullableAndEnumValues() {
+    void jsonFallbackRejectsMissingParserResultsForWrappersAndEnumValues() {
         final Parser<?, ?> parser = Mockito.mock(Parser.class);
         final byte[] bytes = "[]".getBytes(StandardCharsets.UTF_8);
         assertThrows(IllegalArgumentException.class, () -> AbstractOffHeapCache.deserializeJsonFallback(parser, bytes, N.typeOf(u.Nullable.class)));
         assertThrows(IllegalArgumentException.class, () -> AbstractOffHeapCache.deserializeJsonFallback(parser, bytes, N.typeOf(TimeUnit.class)));
+        final byte[] wrapped = "{\"values\":[false]}".getBytes(StandardCharsets.UTF_8);
+        assertThrows(IllegalArgumentException.class, () -> AbstractOffHeapCache.deserializeJsonFallback(parser, wrapped, N.typeOf(u.Nullable[].class)));
     }
 
     @Test
@@ -226,6 +230,125 @@ class OffHeapCacheInitializationTest {
     }
 
     @Test
+    @SuppressWarnings("unchecked")
+    void jsonFallbackKeepsPlainFormatForUnambiguousWrapperArrays() throws Exception {
+        try (MockedStatic<ParserFactory> parsers = mockStatic(ParserFactory.class, Mockito.CALLS_REAL_METHODS);
+             IsolatedOffHeapClasses classes = new IsolatedOffHeapClasses()) {
+            parsers.when(ParserFactory::isKryoParserAvailable).thenReturn(false);
+            final BiConsumer<Object, ByteArrayOutputStream> writer = (BiConsumer<Object, ByteArrayOutputStream>) classes.field("SERIALIZER").get(null);
+            final var parser = ParserFactory.createJsonParser();
+            for (final Object[] source : List.of(new java.util.Optional<?>[] { java.util.Optional.empty(), java.util.Optional.of("null") },
+                    new java.util.Optional<?>[][] { null, { java.util.Optional.of("value") } },
+                    new java.util.OptionalInt[][] { null, { java.util.OptionalInt.empty() } },
+                    new u.Nullable<?>[][] { { u.Nullable.empty(), u.Nullable.of("") }, null, {} }, new Holder<?>[][] { null, { Holder.of(1) } })) {
+                final ByteArrayOutputStream output = new ByteArrayOutputStream();
+                final ByteArrayOutputStream expected = new ByteArrayOutputStream();
+                parser.serialize(source, expected);
+                writer.accept(source, output);
+                assertArrayEquals(expected.toByteArray(), output.toByteArray());
+                assertArrayEquals(source, (Object[]) AbstractOffHeapCache.deserializeJsonFallback(parser, output.toByteArray(), N.typeOf(source.getClass())));
+            }
+        }
+    }
+
+    @ParameterizedTest
+    @ValueSource(strings = { "{}", "{\"values\":null}", "{\"otherX\":[]}", "{\"values\":[[]]}", "{\"values\":[[1, 2]]}", "{\"values\":[[1]]",
+            "{\"values\":[1]}", "{\"values\":[,]}", "{\"values\":[[1],]}", "{\"values\":[null]}", "{\"values\":[[,]]}" })
+    void jsonFallbackRejectsMalformedWrapperArrays(final String json) {
+        assertThrows(IllegalArgumentException.class, () -> AbstractOffHeapCache.deserializeJsonFallback(ParserFactory.createJsonParser(),
+                json.getBytes(StandardCharsets.UTF_8), N.typeOf(Holder[].class)));
+    }
+
+    @Test
+    void jsonFallbackKeepsReadingLegacyWrapperArraysAndNestedTimestampMilliseconds() {
+        final var parser = ParserFactory.createJsonParser();
+        final byte[] wrappers = "[null, \"\", \"value\"]".getBytes(StandardCharsets.UTF_8);
+        assertArrayEquals(new java.util.Optional<?>[] { java.util.Optional.empty(), java.util.Optional.of(""), java.util.Optional.of("value") },
+                (Object[]) AbstractOffHeapCache.deserializeJsonFallback(parser, wrappers, N.typeOf(java.util.Optional[].class)));
+        final byte[] times = "[[-1, null, 0], null, []]".getBytes(StandardCharsets.UTF_8);
+        assertArrayEquals(new Timestamp[][] { { new Timestamp(-1), null, new Timestamp(0) }, null, {} },
+                (Object[]) AbstractOffHeapCache.deserializeJsonFallback(parser, times, N.typeOf(Timestamp[][].class)));
+    }
+
+    @Test
+    @SuppressWarnings("unchecked")
+    void jsonNestedTimestampWriterKeepsLegacyMillisecondPayloads() throws Exception {
+        try (MockedStatic<ParserFactory> parsers = mockStatic(ParserFactory.class, Mockito.CALLS_REAL_METHODS);
+             IsolatedOffHeapClasses classes = new IsolatedOffHeapClasses()) {
+            parsers.when(ParserFactory::isKryoParserAvailable).thenReturn(false);
+            final BiConsumer<Object, ByteArrayOutputStream> writer = (BiConsumer<Object, ByteArrayOutputStream>) classes.field("SERIALIZER").get(null);
+            final var parser = ParserFactory.createJsonParser();
+            final Timestamp[][] times = { { new Timestamp(-7), null, new Timestamp(0), new Timestamp(1) }, null, {},
+                    { new Timestamp(Long.MIN_VALUE), new Timestamp(Long.MAX_VALUE) } };
+            for (final Object[] source : List.of(times, new Timestamp[][][] { null, times, {} })) {
+                final ByteArrayOutputStream legacy = new ByteArrayOutputStream();
+                final ByteArrayOutputStream output = new ByteArrayOutputStream();
+                parser.serialize(source, legacy);
+                writer.accept(source, output);
+                final byte[] bytes = output.toByteArray();
+                assertArrayEquals(legacy.toByteArray(), bytes);
+                assertArrayEquals(source, parser.deserialize(new ByteArrayInputStream(bytes), source.getClass()));
+                assertArrayEquals(source, (Object[]) AbstractOffHeapCache.deserializeJsonFallback(parser, bytes, N.typeOf(source.getClass())));
+            }
+        }
+    }
+
+    @ParameterizedTest
+    @EnumSource(OffHeapBackend.class)
+    void jsonFallbackPreservesNestedTimestampNanosAndNulls(final OffHeapBackend backend) throws Exception {
+        try (MockedStatic<ParserFactory> parsers = mockStatic(ParserFactory.class, Mockito.CALLS_REAL_METHODS);
+             IsolatedOffHeapClasses classes = new IsolatedOffHeapClasses()) {
+            parsers.when(ParserFactory::isKryoParserAvailable).thenReturn(false);
+            final Cache<String, Object> cache = classes.newCache(backend);
+            try {
+                final Timestamp earliest = new Timestamp(Long.MIN_VALUE);
+                earliest.setNanos(1);
+                final Timestamp latest = new Timestamp(Long.MAX_VALUE);
+                latest.setNanos(999_999_999);
+                // A whole-millisecond fraction can still push getTime() across a long boundary.
+                final Timestamp belowMin = new Timestamp(Long.MIN_VALUE);
+                belowMin.setNanos(0);
+                final Timestamp aboveMax = new Timestamp(Long.MAX_VALUE);
+                aboveMax.setNanos(999_000_000);
+                final Timestamp[][][] times = { { { earliest, null, latest }, {}, null }, null,
+                        { { Timestamp.from(Instant.ofEpochSecond(-1, 123)), new Timestamp(-7), belowMin, aboveMax } } };
+                assertTrue(cache.put("times", times));
+                assertArrayEquals(times, (Timestamp[][][]) cache.getOrNull("times"));
+            } finally {
+                cache.close();
+            }
+        }
+    }
+
+    @ParameterizedTest
+    @EnumSource(OffHeapBackend.class)
+    void jsonFallbackDistinguishesNullArrayElementsFromEmptyAndPresentNullWrappers(final OffHeapBackend backend) throws Exception {
+        try (MockedStatic<ParserFactory> parsers = mockStatic(ParserFactory.class, Mockito.CALLS_REAL_METHODS);
+             IsolatedOffHeapClasses classes = new IsolatedOffHeapClasses()) {
+            parsers.when(ParserFactory::isKryoParserAvailable).thenReturn(false);
+            final Cache<String, Object> cache = classes.newCache(backend);
+            try {
+                for (final Object[] source : List.of(new java.util.Optional<?>[] { java.util.Optional.empty(), null, java.util.Optional.of("") },
+                        new java.util.OptionalInt[] { null, java.util.OptionalInt.empty(), java.util.OptionalInt.of(0) },
+                        new java.util.OptionalDouble[] { null, java.util.OptionalDouble.of(-0.0), java.util.OptionalDouble.of(Double.MAX_VALUE) },
+                        new u.Optional<?>[] { null, u.Optional.empty(), u.Optional.of(List.of(1, 2)) },
+                        new u.OptionalBoolean[] { null, u.OptionalBoolean.of(false), u.OptionalBoolean.empty() },
+                        new u.OptionalChar[] { u.OptionalChar.of('\uD800'), u.OptionalChar.empty(), null },
+                        new u.Nullable<?>[][] { { u.Nullable.of(null), null, u.Nullable.empty(), u.Nullable.of("null") }, null, {} },
+                        new Holder<?>[] { Holder.of(null), null, Holder.of(false), Holder.of(""), Holder.of(Map.of("one", 1)) })) {
+                    assertTrue(cache.put("wrappers", source));
+                    final Object restored = cache.getOrNull("wrappers");
+                    assertEquals(source.getClass(), restored.getClass());
+                    assertArrayEquals(source, (Object[]) restored, source.getClass().getTypeName());
+                    cache.clear();
+                }
+            } finally {
+                cache.close();
+            }
+        }
+    }
+
+    @Test
     void jsonTimeArraysStillReadEarlierEpochMilliseconds() {
         final byte[] bytes = "[[-1, null, 0], null, []]".getBytes(StandardCharsets.UTF_8);
         assertArrayEquals(new Instant[][] { { Instant.ofEpochMilli(-1), null, Instant.EPOCH }, null, {} },
@@ -302,7 +425,8 @@ class OffHeapCacheInitializationTest {
     }
 
     @ParameterizedTest
-    @ValueSource(strings = { "[\"\"]", "[,]", "[[500, 1],]", "[1]", "[\"[500, 1]\"]", "[null", "[nullx]", "[null []]", "[null] []" })
+    @ValueSource(strings = { "[\"\"]", "[,]", "[[500, 1],]", "[1]", "[\"[500, 1]\"]", "[null", "[nul]", "[nuLl]", "[nUll]", "[nullx]", "[null []]",
+            "[null] []" })
     void jsonTimestampArrayRejectsMissingAndNonArrayElements(final String json) {
         assertThrows(IllegalArgumentException.class, () -> AbstractOffHeapCache.deserializeJsonFallback(ParserFactory.createJsonParser(),
                 json.getBytes(StandardCharsets.UTF_8), N.typeOf(Timestamp[].class)));
@@ -371,7 +495,8 @@ class OffHeapCacheInitializationTest {
              IsolatedOffHeapClasses classes = new IsolatedOffHeapClasses()) {
             parsers.when(ParserFactory::isKryoParserAvailable).thenReturn(false);
             final AtomicInteger calls = new AtomicInteger();
-            final Cache<String, Object> cache = classes.newCacheWithSingleCallback(customWriter, ParserFactory.createJsonParser(), calls);
+            final var parser = ParserFactory.createJsonParser();
+            final Cache<String, Object> cache = classes.newCacheWithSingleCallback(customWriter, parser, calls);
             try {
                 assertRawValuesRoundTrip(cache);
                 assertEquals(0, calls.get());
@@ -383,7 +508,17 @@ class OffHeapCacheInitializationTest {
                 final Timestamp[] values = { new Timestamp(12_345L), null };
                 assertTrue(cache.put("key", values));
                 assertArrayEquals(values, (Timestamp[]) cache.getOrNull("key"));
-                assertEquals(6, calls.get());
+
+                // A single callback opts into the ordinary parser's array format in both directions.
+                for (final Object[] source : List.of(new Timestamp[][] { { Timestamp.from(Instant.ofEpochSecond(12, 345_678_901)) }, null },
+                        new u.Nullable<?>[] { u.Nullable.of(null), u.Nullable.empty(), null })) {
+                    final ByteArrayOutputStream output = new ByteArrayOutputStream();
+                    parser.serialize(source, output);
+                    final Object[] expected = parser.deserialize(new ByteArrayInputStream(output.toByteArray()), source.getClass());
+                    assertTrue(cache.put("key", source));
+                    assertArrayEquals(expected, (Object[]) cache.getOrNull("key"));
+                }
+                assertEquals(8, calls.get());
             } finally {
                 cache.close();
             }
@@ -727,11 +862,13 @@ class OffHeapCacheInitializationTest {
     }
 
     /**
-     * Load both base classes together because package-private executor helpers require the same
+     * Load both base classes together because package-private cleanup and executor helpers require the same
      * runtime package and class loader. The public cache, store and statistics interfaces stay
      * shared with the parent. Each fixture owns its scheduler and async pool.
      */
     private static final class IsolatedOffHeapClasses implements AutoCloseable {
+        private static final Set<String> ISOLATED = Set.of("OffHeapCache", "ForeignMemoryOffHeapCache", "AbstractOffHeapCache", "AbstractCache", "CacheKryo",
+                "CacheCleanup");
         private final ClassLoader loader;
 
         IsolatedOffHeapClasses() {
@@ -739,9 +876,8 @@ class OffHeapCacheInitializationTest {
                 @Override
                 protected Class<?> loadClass(final String name, final boolean resolve) throws ClassNotFoundException {
                     final String prefix = "com.landawn.abacus.cache.";
-                    final String simpleName = name.startsWith(prefix) ? name.substring(prefix.length()).split("\\$")[0] : "";
-                    if (!simpleName.equals("OffHeapCache") && !simpleName.equals("AbstractOffHeapCache") && !simpleName.equals("CacheKryo")
-                            && !simpleName.equals("AbstractCache")) {
+                    final int nested = name.indexOf('$', prefix.length());
+                    if (!name.startsWith(prefix) || !ISOLATED.contains(name.substring(prefix.length(), nested < 0 ? name.length() : nested))) {
                         return super.loadClass(name, resolve);
                     }
                     synchronized (getClassLoadingLock(name)) {
@@ -782,9 +918,14 @@ class OffHeapCacheInitializationTest {
             return field;
         }
 
-        @SuppressWarnings("unchecked")
         Cache<String, Object> newCache() throws ReflectiveOperationException {
-            final Constructor<?> constructor = type("OffHeapCache").getDeclaredConstructor(int.class, long.class);
+            return newCache(OffHeapBackend.UNSAFE);
+        }
+
+        @SuppressWarnings("unchecked")
+        Cache<String, Object> newCache(final OffHeapBackend backend) throws ReflectiveOperationException {
+            final String implementation = backend == OffHeapBackend.UNSAFE ? "OffHeapCache" : "ForeignMemoryOffHeapCache";
+            final Constructor<?> constructor = type(implementation).getDeclaredConstructor(int.class, long.class);
             constructor.setAccessible(true);
             return (Cache<String, Object>) constructor.newInstance(1, 0L);
         }

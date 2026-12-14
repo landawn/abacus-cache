@@ -9,6 +9,7 @@ import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertNotNull;
 import static org.junit.jupiter.api.Assertions.assertNull;
+import static org.junit.jupiter.api.Assertions.assertSame;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
@@ -18,6 +19,7 @@ import java.util.Collection;
 import java.util.Iterator;
 import java.util.List;
 import java.util.Map;
+import java.util.concurrent.ExecutionException;
 import java.util.concurrent.Future;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicInteger;
@@ -28,6 +30,10 @@ import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
 
 import com.landawn.abacus.util.ContinuableFuture;
+
+import net.spy.memcached.CachedData;
+import net.spy.memcached.FailureMode;
+import net.spy.memcached.transcoders.SerializingTranscoder;
 
 class SpyMemcachedIT {
 
@@ -66,7 +72,7 @@ class SpyMemcachedIT {
      */
     @Test
     void constructorWithHugeTimeoutOperationsStillWork() {
-        final SpyMemcached<Object> local = new SpyMemcached<>(SERVER_URL, Long.MAX_VALUE);
+        final SpyMemcached<Object> local = new SpyMemcached<>(SERVER_URL, Long.MAX_VALUE, FailureMode.Retry);
         try {
             assertTrue(local.put("huge-timeout-key", "v", 60_000));
             assertEquals("v", local.get("huge-timeout-key"));
@@ -76,6 +82,33 @@ class SpyMemcachedIT {
     }
 
     // Reads
+
+    @Test
+    void rejectedDecoderSetupLeavesTheNextReplyReadable() throws Exception {
+        final IllegalStateException rejection = new IllegalStateException("decoder unavailable");
+        final AtomicInteger attempts = new AtomicInteger();
+        final SerializingTranscoder codec = new SerializingTranscoder() {
+            @Override
+            public boolean asyncDecode(final CachedData data) {
+                if (attempts.getAndIncrement() == 0) {
+                    throw rejection;
+                }
+                return false;
+            }
+        };
+        final SpyMemcached<Object> local = new SpyMemcached<>(SERVER_URL, DistributedCacheClient.DEFAULT_TIMEOUT, FailureMode.Retry, codec);
+        try {
+            // The same key keeps both replies on one socket even in a multi-server test.
+            assertTrue(local.put("decoder", "ok", 60_000));
+            final Future<?> bad = local.asyncGet("decoder");
+            final Future<?> next = local.asyncGet("decoder");
+            assertSame(rejection, assertThrows(ExecutionException.class, () -> bad.get(5, TimeUnit.SECONDS)).getCause());
+            assertEquals("ok", next.get(5, TimeUnit.SECONDS));
+            assertEquals(2, attempts.get());
+        } finally {
+            local.disconnect();
+        }
+    }
 
     @Test
     void asyncGetBulkCollectionForwards() throws Exception {

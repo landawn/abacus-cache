@@ -15,6 +15,7 @@
 package com.landawn.abacus.cache;
 
 import java.io.OutputStream;
+import java.lang.reflect.Array;
 import java.sql.Timestamp;
 import java.util.UUID;
 
@@ -83,15 +84,55 @@ final class CacheKryo {
     }
 
     /**
+     * The typed off-heap encoding omits the class header but includes the element count.
+     * Both the native region and abacus-common's ByteArrayOutputStream must hold the body.
+     * Pass the length separately so even very large arrays can be checked without copying them.
+     */
+    static boolean exceedsOffHeapArrayLimit(final KryoParser parser, final Class<?> type, final int length, final long capacityInBytes) {
+        // ByteArrayOutputStream.ensureCapacity uses abacus-common's package-private MAX_ARRAY_SIZE.
+        final long limit = Math.min(capacityInBytes, Integer.MAX_VALUE - 8L);
+        final long maxElementBytes = limit - Output.varIntLength(length + 1, true);
+        return fixedArrayPayloadSize(parser, type, length, maxElementBytes + 1) > 0;
+    }
+
+    /**
      * KryoParser refreshes its pooled instances on global registration changes. Check the
      * current serializer for each large array. A cached header could reject a compressed
-     * value that actually fits, or bypass a custom serializer for an empty array.
+     * value that actually fits. Return zero for small, variable-width or custom encodings.
      */
-    static long byteArrayPayloadSize(final KryoParser parser, final int length) {
-        final ByteArrayHeader header = new ByteArrayHeader();
+    static long fixedArrayPayloadSize(final KryoParser parser, final Object array, final long minimumBytes) {
+        return fixedArrayPayloadSize(parser, array.getClass(), Array.getLength(array), minimumBytes);
+    }
+
+    private static long fixedArrayPayloadSize(final KryoParser parser, final Class<?> type, final int length, final long minimumBytes) {
+        // Stock int[] and long[] use variable-length integers and must stay on the streaming path.
+        if (type == byte[].class) {
+            return payloadSize(parser, minimumBytes, type, DefaultArraySerializers.ByteArraySerializer.class, length, 1);
+        } else if (type == boolean[].class) {
+            return payloadSize(parser, minimumBytes, type, DefaultArraySerializers.BooleanArraySerializer.class, length, 1);
+        } else if (type == char[].class) {
+            return payloadSize(parser, minimumBytes, type, DefaultArraySerializers.CharArraySerializer.class, length, Character.BYTES);
+        } else if (type == short[].class) {
+            return payloadSize(parser, minimumBytes, type, DefaultArraySerializers.ShortArraySerializer.class, length, Short.BYTES);
+        } else if (type == float[].class) {
+            return payloadSize(parser, minimumBytes, type, DefaultArraySerializers.FloatArraySerializer.class, length, Float.BYTES);
+        } else if (type == double[].class) {
+            return payloadSize(parser, minimumBytes, type, DefaultArraySerializers.DoubleArraySerializer.class, length, Double.BYTES);
+        }
+        return 0;
+    }
+
+    private static long payloadSize(final KryoParser parser, final long minimumBytes, final Class<?> type, final Class<?> serializer, final int length,
+            final int width) {
+        // A large primitive array can exceed the int-sized payload budget before the header is added.
+        final long bytes = (long) length * width;
+        if (bytes < minimumBytes) {
+            return 0;
+        }
+        final ArrayHeader header = new ArrayHeader(type, serializer);
         parser.serialize(header, null, DISCARD);
-        // The stock serializer writes a positive varint for length + 1, then the bytes.
-        return header.size == 0 ? 0 : header.size + Output.varIntLength(length + 1, true) + length;
+        // Kryo prefixes the element count (plus one for nullability), not the byte count.
+        return header.size == 0 ? 0 : header.size + Output.varIntLength(length + 1, true) + bytes;
     }
 
     private interface RegistrationProbe extends KryoSerializable {
@@ -101,15 +142,22 @@ final class CacheKryo {
         }
     }
 
-    private static final class ByteArrayHeader implements RegistrationProbe {
+    private static final class ArrayHeader implements RegistrationProbe {
+        private final Class<?> type;
+        private final Class<?> serializer;
         private long size;
+
+        ArrayHeader(final Class<?> type, final Class<?> serializer) {
+            this.type = type;
+            this.serializer = serializer;
+        }
 
         @Override
         public void write(final Kryo kryo, final Output output) {
-            final Registration bytes = kryo.getClassResolver().getRegistration(byte[].class);
-            if (bytes != null && bytes.getId() >= 0 && bytes.getSerializer().getClass() == DefaultArraySerializers.ByteArraySerializer.class) {
+            final Registration registration = kryo.getClassResolver().getRegistration(type);
+            if (registration != null && registration.getId() >= 0 && registration.getSerializer().getClass() == serializer) {
                 final long start = output.total();
-                kryo.writeClass(output, byte[].class);
+                kryo.writeClass(output, type);
                 size = output.total() - start;
             }
         }

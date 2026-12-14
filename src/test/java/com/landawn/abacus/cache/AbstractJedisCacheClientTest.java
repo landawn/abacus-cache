@@ -144,7 +144,8 @@ class AbstractJedisCacheClientTest {
     @Test
     void resolveServerAddressesValidatesUntrimmedInputAndRejectsUriComponents() {
         for (final String invalid : List.of("\u0000host:6379", "host:6379\u001b", "host\u0000name:6379", "host\u3000name:6379", "host:6379,\u00A0other:6380",
-                "host\uD800:6379", "user@host:6379", "host/path:6379", "host\\path:6379", "host?query:6379", "host#fragment:6379", "host%20name:6379")) {
+                "host\uD800:6379", "user@host:6379", "host/path:6379", "host\\path:6379", "host?query:6379", "host#fragment:6379", "host%20name:6379",
+                "[fe80::1%eth0?query]:6379", "[fe80::1%eth0#tag]:6379", "[fe80::1%a@b]:6379", "[fe80::1%a\\b]:6379")) {
             assertThrows(IllegalArgumentException.class, () -> AbstractJedisCacheClient.resolveServerAddresses(invalid), invalid);
         }
         final var addresses = AbstractJedisCacheClient.resolveServerAddresses("\thost_1:6379,\r\n[::1]:6380\f");
@@ -737,6 +738,24 @@ class AbstractJedisCacheClientTest {
     }
 
     // Interruption
+
+    @ParameterizedTest
+    @ValueSource(strings = { "get", "incr" })
+    void directInterruptionsAreReportedThroughTheJedisApi(final String operation) {
+        final InterruptedException interrupted = new InterruptedException("pool wait");
+        final org.mockito.stubbing.Answer<?> answer = _ -> {
+            throw interrupted;
+        };
+        when(mockJedis.get(any(byte[].class))).thenAnswer(answer);
+        when(mockJedis.incr(any(byte[].class))).thenAnswer(answer);
+
+        try {
+            assertSame(interrupted, assertThrows(JedisException.class, () -> invokeCommand(operation)).getCause());
+            assertTrue(Thread.currentThread().isInterrupted());
+        } finally {
+            Thread.interrupted();
+        }
+    }
 
     @ParameterizedTest
     @ValueSource(strings = { "get", "incr" })

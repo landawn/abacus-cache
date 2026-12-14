@@ -96,7 +96,9 @@ import redis.clients.jedis.params.SetParams;
  * {@link InterruptedException} in a {@link JedisException} without restoring the thread's interrupt
  * status. Every command of this client restores that status before the exception propagates, so
  * the interrupt is not lost and callers such as {@link DistributedCache} can tell the failure from
- * a backend failure. The client also preserves an interrupt already set when a command or
+ * a backend failure. A checked exception thrown directly by a supplied client is wrapped in a
+ * {@link JedisException} with the original exception as its cause.
+ * The client also preserves an interrupt already set when a command or
  * connection probe starts, even if Jedis retries successfully and discards the first failure.
  * An interrupt arriving during such a retry can still be lost if Jedis clears it and hides
  * the failure. A socket read on a platform thread is not interruptible. On a virtual thread, an interrupt closes
@@ -210,7 +212,7 @@ abstract class AbstractJedisCacheClient<T> extends AbstractDistributedCacheClien
 
     private static InetSocketAddress parseHostPort(final String token, final String serverUrl) throws IllegalArgumentException {
         final String host;
-        final String portText;
+        final int portStart;
 
         if (token.startsWith("[")) {
             final int closeBracket = token.indexOf(']');
@@ -221,7 +223,7 @@ abstract class AbstractJedisCacheClient<T> extends AbstractDistributedCacheClien
             if (!CacheFactory.isBracketedIpv6Host(host)) {
                 throw new IllegalArgumentException("Invalid IPv6 host '" + token + "' in serverUrl: " + serverUrl);
             }
-            portText = token.substring(closeBracket + 2);
+            portStart = closeBracket + 2;
         } else {
             final int colon = token.lastIndexOf(':');
             if (colon <= 0 || colon == token.length() - 1) {
@@ -231,36 +233,19 @@ abstract class AbstractJedisCacheClient<T> extends AbstractDistributedCacheClien
             // Only a host belongs here. createUnresolved accepts URI components and
             // malformed literals verbatim, deferring the error until the first command.
             for (int i = 0; i < host.length(); i++) {
-                if (":[]/\\?#@%".indexOf(host.charAt(i)) >= 0) {
+                if (CacheFactory.isRedisHostDelimiter(host.charAt(i))) {
                     throw new IllegalArgumentException("Invalid host in serverUrl: " + token);
                 }
             }
-            portText = token.substring(colon + 1);
+            portStart = colon + 1;
         }
 
-        final int port = parsePort(portText, serverUrl);
+        final int port = CacheFactory.parseRedisPort(token, portStart);
+        if (port < 0) {
+            throw new IllegalArgumentException("Invalid port '" + token.substring(portStart) + "' in serverUrl: " + serverUrl);
+        }
+
         return InetSocketAddress.createUnresolved(host, port);
-    }
-
-    private static int parsePort(final String portText, final String serverUrl) throws IllegalArgumentException {
-        if (portText.isEmpty() || portText.length() > 5 || portText.charAt(0) == '0') {
-            throw new IllegalArgumentException("Invalid port '" + portText + "' in serverUrl: " + serverUrl);
-        }
-
-        int port = 0;
-        for (int i = 0; i < portText.length(); i++) {
-            final char ch = portText.charAt(i);
-            if (ch < '0' || ch > '9') {
-                throw new IllegalArgumentException("Invalid port '" + portText + "' in serverUrl: " + serverUrl);
-            }
-            port = port * 10 + (ch - '0');
-        }
-
-        if (port <= 0 || port > 65535) {
-            throw new IllegalArgumentException("Invalid port '" + portText + "' in serverUrl: " + serverUrl);
-        }
-
-        return port;
     }
 
     /**
@@ -283,7 +268,8 @@ abstract class AbstractJedisCacheClient<T> extends AbstractDistributedCacheClien
      * The value is deserialized from its binary representation using Kryo parser.
      *
      * <p><b>Redis-specific behavior:</b> This operation uses the Redis GET command. If the key
-     * does not exist or has expired, {@code null} is returned. The operation is O(1) time complexity.
+     * does not exist or has expired, {@code null} is returned. Redis looks up the key in constant
+     * time on average. Transfer and decoding costs depend on the size of the value.
      *
      * <p>Use this method only for object keys. Decoding a native counter may throw a Kryo exception
      * or yield an unrelated object, depending on the registered serializers. Read counters with
@@ -345,7 +331,7 @@ abstract class AbstractJedisCacheClient<T> extends AbstractDistributedCacheClien
 
         final byte[] keyBytes = snapshotKey(key);
         final UnifiedJedis client = route(keyBytes);
-        return Boolean.TRUE.equals(dispatch(() -> client.exists(keyBytes)));
+        return dispatch(() -> client.exists(keyBytes));
     }
 
     final UnifiedJedis route(final byte[] keyBytes) {
@@ -371,9 +357,10 @@ abstract class AbstractJedisCacheClient<T> extends AbstractDistributedCacheClien
      * <p>All keys are validated before the first request. Each distinct key is requested once.
      * Standalone clients batch up to 1,000 keys per shard using {@code MGET}, which reports a
      * non-string value as a miss. Cluster clients batch multiple keys that map to the same hash slot
-     * (such as hash-tagged keys) with {@code MGET} and issue {@code GET} for single-key slots, which
-     * fails with {@code WRONGTYPE} for a non-string value. Separate requests can observe different
-     * points in time.
+     * (such as hash-tagged keys) with {@code MGET} and issue {@code GET} for single-key slots.
+     * Subclasses of {@link JRedisCluster} use individual {@code GET} commands so custom key
+     * encoding and routing apply. A {@code GET} fails with {@code WRONGTYPE} for a non-string
+     * value. Separate requests can observe different points in time.
      *
      * <p><b>Usage Examples:</b>
      * <pre>{@code
@@ -600,8 +587,7 @@ abstract class AbstractJedisCacheClient<T> extends AbstractDistributedCacheClien
      * millisecond-precision expiration time — the requested {@code liveTime} is passed unchanged,
      * with no client-side rounding to seconds. Redis may reject an extreme value that cannot be
      * represented as an absolute server-side expiration. When {@code liveTime} is 0 or negative, a
-     * plain SET command is used without expiration, meaning the key will persist until explicitly
-     * deleted. If the key already exists, the previous value and TTL are completely replaced.
+     * plain SET command removes any previous expiration. Redis can still evict the entry.
      *
      * <p><b>Usage Examples:</b>
      * <pre>{@code
@@ -612,7 +598,9 @@ abstract class AbstractJedisCacheClient<T> extends AbstractDistributedCacheClien
      * cache.put("forever", user, 0);                                // uses SET; key never auto-expires
      *
      * // Edge: a null value is allowed; it is stored as an empty byte array
-     * cache.put("empty:key", (User) null, 3600000);                // returns true; get(...) later returns null
+     * cache.put("empty:key", (User) null, 3600000);                // stores a zero-length payload
+     * cache.containsKey("empty:key");                              // returns true while the entry exists
+     * cache.get("empty:key");                                      // returns null
      *
      * // Negative: a null key is rejected
      * cache.put(null, user, 60000);                                // throws IllegalArgumentException
@@ -724,16 +712,19 @@ abstract class AbstractJedisCacheClient<T> extends AbstractDistributedCacheClien
         if (valueBytes == null) {
             throw new IllegalStateException("encode(Object) must not return null");
         }
-        return valueBytes;
+
+        // A Jedis callback (for example a key preprocessor) can issue a nested write
+        // before Jedis consumes our payload. Only overrides can return a scratch buffer.
+        return usesBuiltInEncoding() || valueBytes.length == 0 ? valueBytes : valueBytes.clone();
     }
 
     /**
      * Removes the mapping for a key from the cache if it is present.
      *
      * <p><b>Redis-specific behavior:</b> This method uses the Redis DEL command to remove the key.
-     * The operation is O(1) time complexity. The return value reflects Redis's DEL semantics (which
-     * returns the number of keys removed): {@code true} when the key existed and was removed,
-     * {@code false} when the key did not exist at the time the command was issued.
+     * The result describes the acknowledged attempt. If {@link JRedisCluster} loses the reply
+     * after a successful deletion, an automatic retry can find the key absent and return
+     * {@code false}. It can also delete a replacement written between attempts.
      *
      * <p><b>Usage Examples:</b>
      * <pre>{@code
@@ -787,7 +778,7 @@ abstract class AbstractJedisCacheClient<T> extends AbstractDistributedCacheClien
      * cache.incr(null);                                           // throws IllegalArgumentException
      *
      * // Negative: incrementing a non-integer value fails on the server
-     * cache.put("name", "Alice", 0);
+     * cache.put("name", "Alice", 0);                             // stores the string using Kryo
      * cache.incr("name");                                        // throws JedisDataException (a JedisException)
      * }</pre>
      *
@@ -980,7 +971,8 @@ abstract class AbstractJedisCacheClient<T> extends AbstractDistributedCacheClien
      * operations before disconnecting if pool closure must be complete on return. If a custom
      * key encoder or router disconnects the client, the operation stops before invoking the next
      * encoder or router. Replies to commands already sent can still be decoded.
-     * Disconnecting leaves data on Redis intact.
+     * The built-in clients release references to their Jedis pools and routing tables when
+     * pool closure begins, even if cleanup fails. Disconnecting leaves data on Redis intact.
      *
      * <p><b>Interruption:</b> closing the JVM's last commons-pool2 pool waits (up to 10 seconds by
      * default) for the shared idle-eviction thread to stop, and commons-pool2 swallows the
@@ -1051,17 +1043,10 @@ abstract class AbstractJedisCacheClient<T> extends AbstractDistributedCacheClien
                 return;
             }
 
-            try {
+            if (commandFailure == null) {
                 closePools();
-            } catch (final Throwable cleanupFailure) {
-                if (commandFailure == null) {
-                    throw cleanupFailure;
-                }
-                // A driver can reuse the same Error for the command and cleanup. Java's
-                // automatic suppression would mask it with a self-suppression exception.
-                if (cleanupFailure != commandFailure) {
-                    commandFailure.addSuppressed(cleanupFailure);
-                }
+            } else {
+                CacheCleanup.collect(commandFailure, AbstractJedisCacheClient.this::closeClients);
             }
         }
     }
@@ -1096,7 +1081,8 @@ abstract class AbstractJedisCacheClient<T> extends AbstractDistributedCacheClien
         try {
             client.close();
         } catch (final Exception failure) {
-            // A supplied client may propagate a checked exception from another JVM language.
+            // A supplied client may report an interrupted close directly or wrap it like a command failure.
+            restoreInterruptIfConsumed(failure);
             warnOnFailure(logger, message, failure);
         }
     }
@@ -1105,15 +1091,7 @@ abstract class AbstractJedisCacheClient<T> extends AbstractDistributedCacheClien
         // Closing the last pool cancels commons-pool2's shared evictor, and EvictionTimer.cancel
         // swallows the InterruptedException its termination wait throws, clearing the status of an
         // interrupted caller. Re-assert a status that was set on entry once the clients are closed.
-        final boolean interrupted = Thread.currentThread().isInterrupted();
-
-        try {
-            closeClients();
-        } finally {
-            if (interrupted && !Thread.currentThread().isInterrupted()) {
-                Thread.currentThread().interrupt();
-            }
-        }
+        CacheCleanup.run(this::closeClients);
     }
 
     /**
@@ -1126,6 +1104,15 @@ abstract class AbstractJedisCacheClient<T> extends AbstractDistributedCacheClien
 
     final boolean isDisconnected() {
         return commands.isShutdown();
+    }
+
+    // Routing happens before command admission. A concurrent disconnect can detach the pools
+    // after the operation's initial shutdown check. Validate and use the same snapshot.
+    static <C> C requireConnected(final C current) {
+        if (current == null) {
+            throw new IllegalStateException("This Redis cache client has been disconnected");
+        }
+        return current;
     }
 
     /**
@@ -1147,7 +1134,8 @@ abstract class AbstractJedisCacheClient<T> extends AbstractDistributedCacheClien
      * @param <R> the command's result type
      * @param command the command to run on the calling thread
      * @return the command's result
-     * @throws RuntimeException whatever the command throws, unchanged
+     * @throws RuntimeException the original runtime exception or a {@link JedisException}
+     *         wrapping an undeclared checked exception from a supplied client
      */
     static <R> R runCommand(final Supplier<R> command) throws RuntimeException {
         // A cluster fallback can consume a pre-existing interrupt on one node and succeed on
@@ -1155,9 +1143,8 @@ abstract class AbstractJedisCacheClient<T> extends AbstractDistributedCacheClien
         final boolean interrupted = Thread.currentThread().isInterrupted();
         try {
             return command.get();
-        } catch (final RuntimeException e) {
-            restoreInterruptIfConsumed(e);
-            throw e;
+        } catch (final Exception e) {
+            throw commandFailure(e);
         } finally {
             if (interrupted && !Thread.currentThread().isInterrupted()) {
                 Thread.currentThread().interrupt();
@@ -1173,14 +1160,21 @@ abstract class AbstractJedisCacheClient<T> extends AbstractDistributedCacheClien
         final boolean interrupted = Thread.currentThread().isInterrupted();
         try {
             return command.getAsLong();
-        } catch (final RuntimeException e) {
-            restoreInterruptIfConsumed(e);
-            throw e;
+        } catch (final Exception e) {
+            throw commandFailure(e);
         } finally {
             if (interrupted && !Thread.currentThread().isInterrupted()) {
                 Thread.currentThread().interrupt();
             }
         }
+    }
+
+    private static RuntimeException commandFailure(final Exception failure) {
+        // A client supplied by another JVM language can throw InterruptedException directly.
+        // Normalize it like Jedis so callers and multi-shard operations see the same contract.
+        final RuntimeException reported = failure instanceof final RuntimeException runtime ? runtime : new JedisException(failure);
+        restoreInterruptIfConsumed(reported);
+        return reported;
     }
 
     /**
@@ -1195,16 +1189,16 @@ abstract class AbstractJedisCacheClient<T> extends AbstractDistributedCacheClien
      * ({@code ClusterConnectionProvider.getConnection()}) attaches a node's failure to its
      * "No reachable node" exception as a suppressed exception. Both are inspected too.
      *
-     * @param e a failure thrown by a Jedis command on the calling thread
+     * @param e a failure thrown by a Jedis command or pool close on the calling thread
      */
-    static void restoreInterruptIfConsumed(final RuntimeException e) {
+    static void restoreInterruptIfConsumed(final Exception e) {
         if (Thread.currentThread().isInterrupted()) {
             return;
         }
 
         // Avoid traversal storage for a direct pool interrupt or an ordinary leaf error.
         final Throwable cause = e.getCause();
-        if (cause instanceof InterruptedException) {
+        if (e instanceof InterruptedException || cause instanceof InterruptedException) {
             Thread.currentThread().interrupt();
             return;
         }
@@ -1252,6 +1246,8 @@ abstract class AbstractJedisCacheClient<T> extends AbstractDistributedCacheClien
     /**
      * Serializes an object to bytes using Kryo for storage in Redis.
      * Null objects are encoded as empty byte arrays.
+     * An override may reuse a buffer on the same thread. Writes take a snapshot before
+     * passing the result to Jedis, whose callbacks can re-enter the encoder.
      *
      * <p><b>Thread Safety:</b> Thread-safe; the {@link KryoParser} instance is shared and safe for concurrent use.
      *

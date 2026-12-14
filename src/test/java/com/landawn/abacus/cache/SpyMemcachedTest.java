@@ -9,6 +9,7 @@ import static org.junit.jupiter.api.Assertions.assertArrayEquals;
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertInstanceOf;
+import static org.junit.jupiter.api.Assertions.assertNull;
 import static org.junit.jupiter.api.Assertions.assertSame;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
@@ -258,26 +259,45 @@ class SpyMemcachedTest {
     }
 
     @ParameterizedTest
-    @ValueSource(strings = { "success", "distinct-failure", "same-failure" })
+    @ValueSource(strings = { "success", "distinct-failure", "same-failure", "pending-interrupt", "interrupted-cleanup", "known-failure" })
     void customFactoryConnectionCleanupPreservesTheConstructionFailure(final String cleanup) throws Exception {
         construction.close();
         final MemcachedConnection connection = mock(MemcachedConnection.class);
         final IllegalStateException failure = new IllegalStateException("operation timeout unavailable");
-        final IOException cleanupFailure = new IOException("connection shutdown failed");
+        final boolean pending = "pending-interrupt".equals(cleanup);
+        final Exception cleanupFailure = switch (cleanup) {
+            case "same-failure" -> failure;
+            case "interrupted-cleanup" -> new InterruptedException("connection shutdown interrupted");
+            case "distinct-failure", "known-failure" -> new IOException("connection shutdown failed");
+            default -> null;
+        };
         final DefaultConnectionFactory factory = spy(new DefaultConnectionFactory());
         Mockito.doReturn(connection).when(factory).createConnection(anyList());
-        when(factory.getOperationTimeout()).thenReturn(1_000L).thenThrow(failure);
-        if ("distinct-failure".equals(cleanup)) {
-            doThrow(cleanupFailure).when(connection).shutdown();
-        } else if ("same-failure".equals(cleanup)) {
-            doThrow(failure).when(connection).shutdown();
+        when(factory.getOperationTimeout()).thenReturn(1_000L).thenAnswer(_ -> {
+            if (pending) {
+                Thread.currentThread().interrupt();
+            }
+            throw failure;
+        });
+        if ("known-failure".equals(cleanup)) {
+            failure.addSuppressed(cleanupFailure);
         }
+        Mockito.doAnswer(_ -> {
+            Thread.interrupted(); // The connection waited for its I/O thread and consumed any interrupt.
+            if (cleanupFailure != null) {
+                throw cleanupFailure;
+            }
+            return null;
+        }).when(connection).shutdown();
 
         try {
             assertSame(failure, assertThrows(IllegalStateException.class, () -> SpyMemcached.createSpyMemcachedClient("127.0.0.1:11211", factory)));
+            assertEquals(pending || cleanupFailure instanceof InterruptedException, Thread.interrupted());
             verify(connection).shutdown();
-            assertArrayEquals("distinct-failure".equals(cleanup) ? new Throwable[] { cleanupFailure } : new Throwable[0], failure.getSuppressed());
+            final boolean separateFailure = cleanupFailure != null && cleanupFailure != failure;
+            assertArrayEquals(separateFailure ? new Throwable[] { cleanupFailure } : new Throwable[0], failure.getSuppressed());
         } finally {
+            Thread.interrupted();
             construction = Mockito.mockConstruction(MemcachedClient.class);
         }
     }
@@ -415,7 +435,8 @@ class SpyMemcachedTest {
             assertFalse(presence.asyncDecode(data));
             assertTrue(presence.decode(data));
         }
-        assertEquals(CachedData.MAX_SIZE, presence.getMaxSize());
+        // A key may have been written by a client whose value limit exceeds CachedData.MAX_SIZE.
+        assertEquals(Integer.MAX_VALUE, presence.getMaxSize());
         assertThrows(UnsupportedOperationException.class, () -> presence.encode(true));
         verify(delegate, never()).asyncGet(anyString());
         assertThrows(IllegalArgumentException.class, () -> cache.containsKey(null));
@@ -988,6 +1009,41 @@ class SpyMemcachedTest {
 
     @ParameterizedTest
     @ValueSource(booleans = { false, true })
+    void disconnectReleasesTheDelegateAndPreservesAPendingInterrupt(final boolean graceful) throws Exception {
+        final MemcachedClient delegate = construction.constructed().getFirst();
+        final Field field = SpyMemcached.class.getDeclaredField("mc");
+        field.setAccessible(true);
+        assertSame(delegate, field.get(cache));
+
+        final org.mockito.stubbing.Answer<Object> shutdown = invocation -> {
+            Thread.interrupted(); // Simulate a delegate that consumes the caller's interrupt during teardown.
+            assertTrue(cache.isDisconnected());
+            assertThrows(IllegalStateException.class, () -> cache.get(null));
+            cache.disconnect(); // Reentrant shutdown must not invoke the driver again.
+            return graceful ? Boolean.TRUE : null;
+        };
+        if (graceful) {
+            Mockito.doAnswer(shutdown).when(delegate).shutdown(500L, TimeUnit.MILLISECONDS);
+        } else {
+            Mockito.doAnswer(shutdown).when(delegate).shutdown();
+        }
+
+        Thread.currentThread().interrupt();
+        try {
+            if (graceful) {
+                cache.disconnect(500);
+            } else {
+                cache.disconnect();
+            }
+            assertTrue(Thread.interrupted());
+            assertNull(field.get(cache), "a disconnected client must release its queues and custom transcoder");
+        } finally {
+            Thread.interrupted();
+        }
+    }
+
+    @ParameterizedTest
+    @ValueSource(booleans = { false, true })
     void disconnectDoesNotAcquireThePublicClientMonitor(final boolean graceful) throws Exception {
         final FutureTask<Void> close = new FutureTask<>(() -> {
             if (graceful) {
@@ -1036,6 +1092,7 @@ class SpyMemcachedTest {
 
         try {
             assertEquals(failure, assertThrows(RuntimeException.class, local::disconnect));
+            assertNull(clientField.get(local));
 
             // The delegate has already entered its terminal shutdown sequence; retrying can only
             // repeat teardown against a partially released client.
@@ -1074,6 +1131,7 @@ class SpyMemcachedTest {
         try {
             assertEquals(interruption, assertThrows(RuntimeException.class, () -> local.disconnect(1_000L)));
             assertTrue(Thread.currentThread().isInterrupted());
+            assertNull(clientField.get(local));
 
             // The failed call still terminally shut down the delegate; do not invoke it again.
             local.disconnect(1_000L);

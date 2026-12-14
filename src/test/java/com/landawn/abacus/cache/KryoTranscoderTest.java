@@ -257,16 +257,79 @@ class KryoTranscoderTest {
         }
 
         @Test
-        void largeDefaultByteArraysAllocateOnlyOnePayloadAndRejectOversizeBeforeCopying() {
+        void nestedSerializationKeepsItsOwnOutputAndDoesNotOverwriteTheOuterStream() {
+            final KryoParser parser = ParserFactory.createKryoParser();
+            final KryoTranscoder<Object> codec = new KryoTranscoder<>(parser);
+            final byte[] outer = new byte[16_384];
+            new Random(41).nextBytes(outer);
+            final byte[] inner = new byte[32_768];
+            new Random(42).nextBytes(inner);
+            final AtomicReference<CachedData> nested = new AtomicReference<>();
+            parser.register(ChunkedPayload.class, new Serializer<ChunkedPayload>() {
+                @Override
+                public void write(final Kryo kryo, final Output output, final ChunkedPayload value) {
+                    output.writeBytes(outer);
+                    nested.set(codec.encode(inner));
+                    output.writeBytes(outer);
+                }
+
+                @Override
+                public ChunkedPayload read(final Kryo kryo, final Input input, final Class<? extends ChunkedPayload> type) {
+                    assertArrayEquals(outer, input.readBytes(outer.length));
+                    assertArrayEquals(outer, input.readBytes(outer.length));
+                    return new ChunkedPayload();
+                }
+            }, 50_001);
+
+            assertInstanceOf(ChunkedPayload.class, codec.decode(codec.encode(new ChunkedPayload())));
+            assertArrayEquals(inner, (byte[]) codec.decode(nested.get()));
+        }
+
+        @Test
+        void primitiveArrayEncodingsRetainTheWireFormatAndRespectExactLimits() {
+            final KryoParser parser = ParserFactory.createKryoParser();
+            final int length = 16_383; // length + 1 needs a third varint byte
+            final boolean[] booleans = new boolean[length];
+            final char[] chars = new char[length];
+            final short[] shorts = new short[length];
+            final float[] floats = new float[length];
+            final double[] doubles = new double[length];
+            for (int i = 0; i < length; i++) {
+                booleans[i] = i % 3 == 0;
+                chars[i] = (char) i;
+                shorts[i] = (short) -i;
+                floats[i] = i * 0.5f;
+                doubles[i] = i * 0.25;
+            }
+            // Zero-filled int and long arrays are variable-width and fit in much less than their native sizes.
+            for (final Object value : List.of(booleans, chars, shorts, floats, doubles, new int[length], new long[length])) {
+                final byte[] expected = parser.encode(value);
+                final int reservation = value instanceof int[] || value instanceof long[] ? 0 : expected.length;
+                assertEquals(reservation, CacheKryo.fixedArrayPayloadSize(parser, value, 8192));
+                final KryoTranscoder<Object> exact = new KryoTranscoder<>(expected.length);
+                final CachedData encoded = exact.encode(value);
+                assertArrayEquals(expected, encoded.getData());
+                assertArrayEquals(expected, parser.encode(exact.decode(encoded)));
+                assertThrows(IllegalArgumentException.class, () -> new KryoTranscoder<>(expected.length - 1).encode(value));
+            }
+        }
+
+        @Test
+        void largeFixedWidthArraysAllocateOnlyOnePayloadAndRejectOversizeBeforeCopying() {
             final java.lang.management.ThreadMXBean platform = ManagementFactory.getThreadMXBean();
             assumeTrue(platform instanceof com.sun.management.ThreadMXBean);
             final com.sun.management.ThreadMXBean allocations = (com.sun.management.ThreadMXBean) platform;
             assumeTrue(allocations.isThreadAllocatedMemorySupported() && allocations.isThreadAllocatedMemoryEnabled());
 
-            final byte[] value = new byte[2 * 1024 * 1024];
-            final KryoTranscoder<byte[]> writer = new KryoTranscoder<>();
-            final KryoTranscoder<byte[]> tooSmall = new KryoTranscoder<>(value.length);
+            final int bytes = 2 * 1024 * 1024;
+            assertSingleAllocation(allocations, new byte[bytes]);
+            assertSingleAllocation(allocations, new double[bytes / Double.BYTES]);
+        }
+
+        private void assertSingleAllocation(final com.sun.management.ThreadMXBean allocations, final Object value) {
+            final KryoTranscoder<Object> writer = new KryoTranscoder<>();
             final int encodedSize = writer.encode(value).getData().length;
+            final KryoTranscoder<Object> tooSmall = new KryoTranscoder<>(encodedSize - 1);
             assertThrows(IllegalArgumentException.class, () -> tooSmall.encode(value));
             long accepted = Long.MAX_VALUE;
             long rejected = Long.MAX_VALUE;

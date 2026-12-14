@@ -749,7 +749,8 @@ class CacheFactoryTest {
         @Test
         void isIpv6AddressAcceptsOnlyCompleteRfc4291Literals() {
             for (final String valid : new String[] { "::", "::1", "1::", "fe80::1", "2001:db8::7", "1:2:3:4:5:6:7:8", "1:2:3:4:5:6:7::", "::ffff:192.0.2.1",
-                    "1:2:3:4:5:6:192.0.2.1", "ABCD:ef01::", "0:0:0:0:0:0:0:0", "::ffff:0.0.0.0", "::ffff:10.0.100.255" }) {
+                    "1:2:3:4:5:6:192.0.2.1", "ABCD:ef01::", "0:0:0:0:0:0:0:0", "::ffff:0.0.0.0", "::ffff:10.0.100.255",
+                    "ffff:ffff:ffff:ffff:ffff:ffff:255.255.255.255" }) {
                 assertTrue(CacheFactory.isIpv6Address(valid), valid);
             }
 
@@ -757,7 +758,7 @@ class CacheFactoryTest {
                     ":1", "1:", "1:::2", "12345::", "g::1", "::1.2.3", "::256.0.0.1", "1.2.3.4", "::1.2.3.4:5", "1:2:3:4:5:6:7:1.2.3.4", "\uff11::",
                     // RFC 3986 dec-octet: at most three digits and no leading zero
                     "::ffff:000000000000001.2.3.4", "::ffff:01.2.3.4", "::ffff:1.2.3.00", "::ffff:1.2.3.0001", "::ffff:1.2.3.1000", "::ffff:1..3.4",
-                    "::ffff:1.2.3.4.5" }) {
+                    "::ffff:1.2.3.4.5", "ffff:ffff:ffff:ffff:ffff:ffff:255.255.255.2555" }) {
                 assertFalse(CacheFactory.isIpv6Address(invalid), invalid);
             }
         }
@@ -780,8 +781,10 @@ class CacheFactoryTest {
                 "[a]b]:7002 | false", "[]:7002 | false", "[a:7002 | false", "a]:7002 | false", "abc]:7002 | false", "[abc:7002 | false", "host:0 | false",
                 "host:65536 | false", "host:9a | false", "host:/ | false", "a::1 | false", "a!:1 | false", "'' | false", "+ | false", "- | false",
                 "[::1%]:7002 | false", "[fe80::1%a/b]:7002 | false", "[fe80::1%a,b]:7002 | false", "[fe80::1%a[b]:7002 | false", "[fe80::1%a]b]:7002 | false",
-                "[fe80::1%eth0]:7002 | true", "127:7000 | false", "127.1:7000 | false", "127.0.1:7000 | false", "1.2.3.4.5:7000 | false",
-                "4294967296:7000 | false", "123.example:7000 | true", ".:7000 | false", "MY-CLUSTER.Example.:7000 | true" })
+                "[fe80::1%eth0?query]:7002 | false", "[fe80::1%eth0#tag]:7002 | false", "[fe80::1%a@b]:7002 | false", "[fe80::1%eth0.1]:1 | true",
+                "host:99999999999999999999 | false", "host:+1 | false", "host:01 | false", "host:1 | true", "[fe80::1%eth0]:7002 | true", "127:7000 | false",
+                "127.1:7000 | false", "127.0.1:7000 | false", "1.2.3.4.5:7000 | false", "4294967296:7000 | false", "123.example:7000 | true", ".:7000 | false",
+                "MY-CLUSTER.Example.:7000 | true" })
         void distinguishesAdditionalSeedNodesFromPrefixes(final String token, final boolean isSeed) throws Exception {
             assertClusterToken(token, isSeed);
         }
@@ -1327,6 +1330,29 @@ class CacheFactoryTest {
                         () -> CacheFactory.createCache("isolated.Outer.Mid.Missing()"));
                 assertTrue(missing.getMessage().contains("Cannot find class: isolated.Outer.Mid.Missing"), missing.getMessage());
                 assertEquals(0, reusedMiss.getSuppressed().length, "a reused miss must never suppress itself");
+            } finally {
+                Thread.currentThread().setContextClassLoader(previous);
+            }
+        }
+
+        @Test
+        void repeatedNestedLookupRetainsEachSharedLoaderFailureOnce() {
+            final ClassNotFoundException primary = new ClassNotFoundException("missing provider");
+            final ClassNotFoundException alternate = new ClassNotFoundException("nested class unavailable", new NoClassDefFoundError());
+            final ClassLoader previous = Thread.currentThread().getContextClassLoader();
+            try {
+                Thread.currentThread().setContextClassLoader(new ClassLoader(null) {
+                    @Override
+                    protected Class<?> findClass(final String name) throws ClassNotFoundException {
+                        throw name.indexOf('$') >= 0 ? alternate : primary;
+                    }
+                });
+                for (int i = 0; i < 2; i++) {
+                    final IllegalArgumentException failure = assertThrows(IllegalArgumentException.class,
+                            () -> CacheFactory.createCache("missing.app.Outer.Inner()"));
+                    assertSame(primary, failure.getCause().getSuppressed()[0]);
+                    assertEquals(List.of(alternate), List.of(primary.getSuppressed()));
+                }
             } finally {
                 Thread.currentThread().setContextClassLoader(previous);
             }

@@ -782,18 +782,65 @@ class LocalCacheTest {
         final KeyedObjectPool<String, PoolableAdapter<String>> pool = mock(KeyedObjectPool.class);
         final LocalCache<String, String> cache = new LocalCache<>(pool, 0, 0);
         final IllegalStateException failure = new IllegalStateException("shutdown failed");
+        final IllegalStateException earlier = new IllegalStateException("earlier cleanup failure");
+        failure.addSuppressed(earlier);
         final IllegalStateException probe = sameFailure ? failure : new IllegalStateException("state unknown");
         when(pool.isClosed()).thenThrow(probe);
-        org.mockito.Mockito.doThrow(failure).doNothing().when(pool).close();
+        org.mockito.Mockito.doThrow(failure).doThrow(failure).doNothing().when(pool).close();
 
+        // A retry can see the exact same two exception objects from a custom pool.
         assertSame(failure, assertThrows(IllegalStateException.class, cache::close));
-        assertEquals(sameFailure ? 0 : 1, failure.getSuppressed().length);
+        assertSame(failure, assertThrows(IllegalStateException.class, cache::close));
+        assertEquals(sameFailure ? 1 : 2, failure.getSuppressed().length);
+        assertSame(earlier, failure.getSuppressed()[0]);
         if (!sameFailure) {
-            assertSame(probe, failure.getSuppressed()[0]);
+            assertSame(probe, failure.getSuppressed()[1]);
         }
         cache.close();
         assertTrue(cache.isClosed());
-        org.mockito.Mockito.verify(pool, org.mockito.Mockito.times(2)).close();
+        org.mockito.Mockito.verify(pool, org.mockito.Mockito.times(3)).close();
+    }
+
+    @Test
+    @SuppressWarnings("unchecked")
+    void failedPoolShutdownPreservesInterruptionDuringStateCheck() {
+        final KeyedObjectPool<String, PoolableAdapter<String>> pool = mock(KeyedObjectPool.class);
+        final LocalCache<String, String> cache = new LocalCache<>(pool);
+        final IllegalStateException failure = new IllegalStateException("cleanup failed");
+        final InterruptedException probe = new InterruptedException("interrupted while checking state");
+        org.mockito.Mockito.doThrow(failure).doNothing().when(pool).close();
+        when(pool.isClosed()).thenAnswer(call -> {
+            throw probe;
+        });
+
+        try {
+            assertSame(failure, assertThrows(IllegalStateException.class, cache::close));
+            assertSame(probe, failure.getSuppressed()[0]);
+            assertTrue(Thread.currentThread().isInterrupted());
+        } finally {
+            Thread.interrupted();
+            cache.close();
+        }
+        assertTrue(cache.isClosed());
+    }
+
+    @Test
+    @SuppressWarnings("unchecked")
+    void closeKeepsAPendingInterruptEvenWhenThePoolConsumesIt() {
+        final KeyedObjectPool<String, PoolableAdapter<String>> pool = mock(KeyedObjectPool.class);
+        final LocalCache<String, String> cache = new LocalCache<>(pool);
+        org.mockito.Mockito.doAnswer(call -> {
+            Thread.interrupted();
+            return null;
+        }).when(pool).close();
+        Thread.currentThread().interrupt();
+        try {
+            cache.close();
+            assertTrue(Thread.currentThread().isInterrupted());
+        } finally {
+            Thread.interrupted();
+        }
+        assertTrue(cache.isClosed());
     }
 
     @Test

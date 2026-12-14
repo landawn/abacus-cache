@@ -11,6 +11,7 @@ import static org.junit.jupiter.api.Assertions.assertInstanceOf;
 import static org.junit.jupiter.api.Assertions.assertNull;
 import static org.junit.jupiter.api.Assertions.assertSame;
 import static org.junit.jupiter.api.Assertions.assertThrows;
+import static org.junit.jupiter.api.Assertions.assertThrowsExactly;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.ArgumentMatchers.anyInt;
@@ -24,13 +25,17 @@ import static org.mockito.Mockito.times;
 import static org.mockito.Mockito.verify;
 import static org.mockito.Mockito.when;
 
+import java.net.InetSocketAddress;
 import java.nio.ByteBuffer;
+import java.nio.channels.SocketChannel;
 import java.nio.charset.StandardCharsets;
 import java.util.AbstractCollection;
 import java.util.ArrayDeque;
+import java.util.ArrayList;
 import java.util.Iterator;
 import java.util.List;
 import java.util.Map;
+import java.util.Set;
 import java.util.concurrent.CancellationException;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.ExecutionException;
@@ -57,6 +62,7 @@ import com.landawn.abacus.LogCapture;
 
 import net.spy.memcached.BroadcastOpFactory;
 import net.spy.memcached.CachedData;
+import net.spy.memcached.ConnectionFactory;
 import net.spy.memcached.DefaultConnectionFactory;
 import net.spy.memcached.MemcachedConnection;
 import net.spy.memcached.MemcachedNode;
@@ -73,10 +79,12 @@ import net.spy.memcached.ops.Operation;
 import net.spy.memcached.ops.OperationCallback;
 import net.spy.memcached.ops.OperationErrorType;
 import net.spy.memcached.ops.OperationException;
+import net.spy.memcached.ops.OperationState;
 import net.spy.memcached.ops.OperationStatus;
 import net.spy.memcached.ops.StatusCode;
 import net.spy.memcached.ops.StoreOperation;
 import net.spy.memcached.ops.StoreType;
+import net.spy.memcached.protocol.BaseOperationImpl;
 import net.spy.memcached.transcoders.SerializingTranscoder;
 import net.spy.memcached.transcoders.Transcoder;
 
@@ -85,6 +93,7 @@ class SpyMemcachedBatchTest {
     private final MemcachedNode a = mock(MemcachedNode.class);
     private final MemcachedNode b = mock(MemcachedNode.class);
     private MemcachedConnection connection;
+    private ConnectionFactory connectionFactory;
     private OperationFactory operationFactory;
     private SpyMemcached<Object> client;
     private Future<?> synchronousRequest;
@@ -99,8 +108,10 @@ class SpyMemcachedBatchTest {
     }
 
     private void createTwoNodeClient(final long timeout, final Transcoder<Object> transcoder) {
-        try (MockedConstruction<MemcachedConnection> connections = mockConstruction(MemcachedConnection.class,
-                (mock, context) -> operationFactory = (OperationFactory) context.arguments().getLast())) {
+        try (MockedConstruction<MemcachedConnection> connections = mockConstruction(MemcachedConnection.class, (mock, context) -> {
+            connectionFactory = (ConnectionFactory) context.arguments().get(1);
+            operationFactory = (OperationFactory) context.arguments().getLast();
+        })) {
             client = new SpyMemcached<>("127.0.0.1:11211,127.0.0.1:11212", timeout, DefaultConnectionFactory.DEFAULT_FAILURE_MODE, transcoder) {
                 @Override
                 protected <R> R resultOf(final Future<R> future) {
@@ -138,6 +149,33 @@ class SpyMemcachedBatchTest {
             assertSame(failure, thrown.getCause());
             assertSame(diagnostic, failure.getSuppressed()[0]);
             assertEquals(interrupted, Thread.currentThread().isInterrupted());
+        } finally {
+            Thread.interrupted();
+        }
+    }
+
+    @ParameterizedTest
+    @ValueSource(booleans = { false, true })
+    void timeoutPreservesInterruptsDuringFutureCancellation(final boolean alreadyInterrupted) throws Exception {
+        final Future<?> request = mock(Future.class);
+        final TimeoutException timeout = new TimeoutException("wait expired");
+        final InterruptedException interrupted = new InterruptedException("cancellation interrupted");
+        when(request.get(DistributedCacheClient.DEFAULT_TIMEOUT, TimeUnit.MILLISECONDS)).thenThrow(timeout);
+        when(request.cancel(true)).thenAnswer(_ -> {
+            if (alreadyInterrupted) {
+                Thread.interrupted(); // A cleanup callback can consume the pending interrupt.
+                return true;
+            }
+            throw interrupted;
+        });
+
+        try {
+            if (alreadyInterrupted) {
+                Thread.currentThread().interrupt();
+            }
+            assertSame(timeout, assertThrows(RuntimeException.class, () -> client.resultOf(request)).getCause());
+            assertTrue(Thread.currentThread().isInterrupted());
+            assertEquals(alreadyInterrupted ? List.of() : List.of(interrupted), List.of(timeout.getSuppressed()));
         } finally {
             Thread.interrupted();
         }
@@ -346,6 +384,346 @@ class SpyMemcachedBatchTest {
         assertTrue(client.containsKey("a"));
         response.set("END");
         assertFalse(client.containsKey("a"));
+    }
+
+    @Test
+    void presenceReadsAcceptPayloadsAboveTheDefaultTranscoderLimit() {
+        client.disconnect();
+        final int size = CachedData.MAX_SIZE + 1;
+        createTwoNodeClient(DistributedCacheClient.DEFAULT_TIMEOUT, new KryoTranscoder<>(size));
+        doAnswer(call -> {
+            final Operation request = call.getArgument(1);
+            final GetOperation.Callback callback = (GetOperation.Callback) request.getCallback();
+            callback.gotData("a", 0, new byte[size]);
+            callback.receivedStatus(new OperationStatus(true, "END", StatusCode.SUCCESS));
+            callback.complete();
+            return null;
+        }).when(connection).enqueueOperation(any(), any());
+
+        assertTrue(client.containsKey("a"));
+    }
+
+    @ParameterizedTest
+    @CsvSource({ "false,false", "false,true", "true,false", "true,true" })
+    void singleGetRejectsAnUnrequestedOrRepeatedValueWithoutDecodingIt(final boolean duplicate, final boolean reconnect) throws Exception {
+        client.disconnect();
+        final SerializingTranscoder transcoder = mock(SerializingTranscoder.class);
+        when(transcoder.getMaxSize()).thenReturn(CachedData.MAX_SIZE);
+        createTwoNodeClient(DistributedCacheClient.DEFAULT_TIMEOUT, transcoder);
+        doAnswer(call -> {
+            final Operation request = call.getArgument(1);
+            reply(request, duplicate ? "VALUE a 0 1\r\nx\r\nVALUE a 0 1\r\ny\r\nEND" : "VALUE b 0 1\r\nx\r\nEND");
+            if (reconnect) {
+                request.cancel();
+            }
+            return null;
+        }).when(connection).enqueueOperation(any(), any());
+
+        // CancellationException also extends IllegalStateException. Keep the invalid reply as the diagnosis.
+        assertThrowsExactly(IllegalStateException.class, () -> client.containsKey("a"));
+        assertThrowsExactly(IllegalStateException.class, () -> client.get("a"));
+        final Future<Object> read = client.asyncGet("a");
+        assertEquals(IllegalStateException.class, assertThrows(ExecutionException.class, read::get).getCause().getClass());
+        verify(transcoder, never()).asyncDecode(any());
+        verify(transcoder, never()).decode(any());
+    }
+
+    @ParameterizedTest
+    @ValueSource(strings = { "foreign", "wrong-node", "duplicate", "extra-value", "sibling-retry" })
+    void bulkReadRejectsValuesOutsideTheIndividualRequest(final String violation) {
+        client.disconnect();
+        createTwoNodeClient(DistributedCacheClient.DEFAULT_TIMEOUT, new SerializingTranscoder());
+        when(connection.getLocator().getPrimary("c")).thenReturn(a);
+        doAnswer(call -> {
+            final Map<MemcachedNode, Operation> nodes = call.getArgument(0);
+            final Operation chunk = nodes.get(a);
+            switch (violation) {
+                case "foreign" -> reply(chunk, "VALUE other 0 1\r\nx\r\nEND");
+                case "wrong-node" -> reply(chunk, "VALUE b 0 1\r\nx\r\nEND");
+                case "duplicate" -> reply(chunk, "VALUE c 0 1\r\nx\r\nVALUE c 0 1\r\ny\r\nEND");
+                case "extra-value" -> {
+                    reply(chunk, "END");
+                    reply(nodes.get(b), "VALUE b 0 1\r\nx\r\nVALUE b 0 1\r\ny\r\nEND");
+                    return null;
+                }
+                default -> {
+                    // A retry for one key cannot satisfy a sibling from the same chunk.
+                    final List<Operation> retries = List.copyOf(operationFactory.clone((KeyedOperation) chunk));
+                    final String wrongKey = ((KeyedOperation) retries.getLast()).getKeys().iterator().next();
+                    reply(retries.getFirst(), "VALUE " + wrongKey + " 0 1\r\nx\r\nEND");
+                    reply(retries.getLast(), "END");
+                }
+            }
+            reply(nodes.get(b), "END");
+            return null;
+        }).when(connection).addOperations(any());
+
+        final Future<?> read = client.asyncGetBulk("a", "b", "c");
+        assertInstanceOf(IllegalStateException.class, assertThrows(ExecutionException.class, () -> read.get(1, TimeUnit.SECONDS)).getCause());
+        assertEquals(Future.State.FAILED, read.state());
+        assertThrows(IllegalStateException.class, () -> client.getBulk(List.of("a", "b", "c")));
+    }
+
+    @Test
+    void bulkReadAllowsReorderedValuesAndMissesWithinOneChunk() throws Exception {
+        client.disconnect();
+        createTwoNodeClient(DistributedCacheClient.DEFAULT_TIMEOUT, new SerializingTranscoder());
+        when(connection.getLocator().getPrimary(any())).thenReturn(a);
+        doAnswer(call -> {
+            final Map<MemcachedNode, Operation> nodes = call.getArgument(0);
+            final Operation chunk = nodes.get(a);
+            reply(chunk, "VALUE a 0 1\r\n1\r\nVALUE d 0 1\r\n4\r\nVALUE b 0 1\r\n2\r\nEND");
+            assertEquals(Set.of("a", "b", "c", "d"), Set.copyOf(((KeyedOperation) chunk).getKeys()));
+            return null;
+        }).when(connection).addOperations(any());
+
+        assertEquals(Map.of("a", "1", "d", "4", "b", "2"), client.asyncGetBulk("a", "b", "c", "d").get());
+    }
+
+    @ParameterizedTest
+    @ValueSource(booleans = { false, true })
+    void bulkReadTracksMissesAndLateHitsAcrossMultipleBitSetWords(final boolean duplicate) throws Exception {
+        client.disconnect();
+        createTwoNodeClient(DistributedCacheClient.DEFAULT_TIMEOUT, new SerializingTranscoder());
+        when(connection.getLocator().getPrimary(any())).thenReturn(a);
+        final List<String> keys = java.util.stream.IntStream.range(0, 130).mapToObj(i -> "item" + i).toList();
+        final Map<String, Object> expected = new java.util.HashMap<>();
+        doAnswer(call -> {
+            final Map<MemcachedNode, Operation> nodes = call.getArgument(0);
+            final Operation chunk = nodes.get(a);
+            // The ASCII driver uses a set. Read its order instead of depending on a particular hash layout.
+            final List<String> wire = List.copyOf(((KeyedOperation) chunk).getKeys());
+            final StringBuilder body = new StringBuilder();
+            for (final int offset : new int[] { 0, 63, 129, 64, 128, 1, duplicate ? 64 : 65 }) {
+                final String key = wire.get(offset);
+                body.append("VALUE ").append(key).append(" 0 1\r\nx\r\n");
+                expected.put(key, "x");
+            }
+            reply(chunk, body.append("END").toString());
+            return null;
+        }).when(connection).addOperations(any());
+
+        if (duplicate) {
+            assertThrowsExactly(IllegalStateException.class, () -> client.getBulk(keys));
+        } else {
+            final Map<String, Object> found = client.asyncGetBulk(keys).get(1, TimeUnit.SECONDS);
+            assertEquals(7, found.size());
+            assertEquals(expected, found);
+        }
+    }
+
+    @ParameterizedTest
+    @ValueSource(booleans = { false, true })
+    void invalidStoredPayloadCountsAsAReadFailureInsteadOfInvalidCallerInput(final boolean atSetup) {
+        client.disconnect();
+        final SerializingTranscoder transcoder = mock(SerializingTranscoder.class);
+        when(transcoder.getMaxSize()).thenReturn(atSetup ? 1 : CachedData.MAX_SIZE);
+        when(transcoder.decode(any())).thenThrow(new IllegalArgumentException("bad payload"));
+        createTwoNodeClient(DistributedCacheClient.DEFAULT_TIMEOUT, transcoder);
+        doAnswer(call -> {
+            final GetOperation request = call.getArgument(1);
+            final String key = request.getKeys().iterator().next();
+            reply(request, "VALUE " + key + " 0 2\r\nxx\r\nEND");
+            return null;
+        }).when(connection).enqueueOperation(any(), any());
+
+        final IllegalStateException failure = assertThrowsExactly(IllegalStateException.class, () -> client.get("a"));
+        assertInstanceOf(IllegalArgumentException.class, failure.getCause());
+        assertThrows(IllegalArgumentException.class, () -> client.get("invalid key"));
+        final DistributedCache<String, Object> cache = new DistributedCache<>(client, "", 1, 60_000);
+        try {
+            assertNull(cache.getOrNull("a"));
+            assertNull(cache.getOrNull("a")); // the open circuit skips the second backend request
+            verify(connection, times(2)).enqueueOperation(any(), any());
+        } finally {
+            cache.close();
+        }
+    }
+
+    @ParameterizedTest
+    @CsvSource({ "false,false", "false,true", "true,false", "true,true" })
+    void synchronousBulkReadsDistinguishInvalidPayloadsFromInvalidKeys(final boolean collection, final boolean atSetup) {
+        client.disconnect();
+        final SerializingTranscoder transcoder = mock(SerializingTranscoder.class);
+        final IllegalArgumentException rejected = new IllegalArgumentException("bad payload");
+        when(transcoder.getMaxSize()).thenReturn(atSetup ? 1 : CachedData.MAX_SIZE);
+        when(transcoder.decode(any())).thenThrow(rejected);
+        createTwoNodeClient(DistributedCacheClient.DEFAULT_TIMEOUT, transcoder);
+        final AtomicReference<Operation> peer = new AtomicReference<>();
+        doAnswer(call -> {
+            final Map<MemcachedNode, Operation> nodes = call.getArgument(0);
+            peer.set(nodes.get(b));
+            reply(nodes.get(a), "VALUE a 0 2\r\nxx\r\nEND");
+            if (!atSetup) {
+                // Decoding starts after the last reply. A setup failure can leave a peer queued.
+                reply(nodes.get(b), "END");
+            }
+            return null;
+        }).when(connection).addOperations(any());
+
+        final IllegalStateException failure = assertThrowsExactly(IllegalStateException.class, () -> {
+            if (collection) {
+                client.getBulk(List.of("a", "b"));
+            } else {
+                client.getBulk("a", "b");
+            }
+        });
+        if (atSetup) {
+            assertInstanceOf(IllegalArgumentException.class, failure.getCause());
+            assertTrue(peer.get().isCancelled());
+            verify(transcoder, never()).decode(any());
+        } else {
+            assertSame(rejected, failure.getCause());
+        }
+        assertThrows(IllegalArgumentException.class, () -> client.getBulk("invalid key"));
+        assertThrows(IllegalArgumentException.class, () -> client.getBulk(List.of("invalid key")));
+    }
+
+    @Test
+    void decoderFailureOnARedistributedValueDoesNotWaitForAnUnrelatedRetry() throws Exception {
+        client.disconnect();
+        final SerializingTranscoder transcoder = mock(SerializingTranscoder.class);
+        when(transcoder.getMaxSize()).thenReturn(1);
+        createTwoNodeClient(30_000, transcoder);
+        when(connection.getLocator().getPrimary("c")).thenReturn(a);
+        final AtomicReference<Operation> pending = new AtomicReference<>();
+        doAnswer(call -> {
+            final Map<MemcachedNode, Operation> nodes = call.getArgument(0);
+            final Operation original = nodes.get(a);
+            final List<Operation> retries = List.copyOf(operationFactory.clone((KeyedOperation) original));
+            retries.forEach(original::addClone);
+            pending.set(retries.getLast());
+            final String key = ((KeyedOperation) retries.getFirst()).getKeys().iterator().next();
+            reply(retries.getFirst(), "VALUE " + key + " 0 2\r\nxx\r\nEND");
+            return null;
+        }).when(connection).addOperations(any());
+
+        final Future<?> read = client.asyncGetBulk("a", "c");
+        final ExecutionException failure = assertThrows(ExecutionException.class, () -> read.get(0, TimeUnit.NANOSECONDS));
+        assertInstanceOf(IllegalArgumentException.class, failure.getCause());
+        assertTrue(pending.get().isCancelled());
+        assertSame(failure.getCause(), assertThrows(ExecutionException.class, read::get).getCause());
+    }
+
+    @ParameterizedTest
+    @ValueSource(booleans = { false, true })
+    void undeclaredCheckedDecoderExceptionFailsOnlyItsRead(final boolean bulk) {
+        client.disconnect();
+        final SerializingTranscoder transcoder = mock(SerializingTranscoder.class);
+        final java.io.IOException failure = new java.io.IOException("cannot schedule decoder");
+        when(transcoder.getMaxSize()).thenReturn(CachedData.MAX_SIZE);
+        when(transcoder.asyncDecode(any())).thenAnswer(_ -> {
+            throw failure;
+        });
+        createTwoNodeClient(DistributedCacheClient.DEFAULT_TIMEOUT, transcoder);
+        doAnswer(call -> {
+            reply(call.getArgument(1), "VALUE a 0 1\r\nx\r\nEND");
+            return null;
+        }).when(connection).enqueueOperation(any(), any());
+        doAnswer(call -> {
+            final Map<MemcachedNode, Operation> nodes = call.getArgument(0);
+            reply(nodes.get(a), "VALUE a 0 1\r\nx\r\nEND");
+            return null;
+        }).when(connection).addOperations(any());
+
+        final Future<?> read = bulk ? client.asyncGetBulk("a") : client.asyncGet("a");
+        assertSame(failure, assertThrows(ExecutionException.class, read::get).getCause());
+    }
+
+    @ParameterizedTest
+    @CsvSource({ "false,false", "false,true", "true,false", "true,true" })
+    void decoderSetupFailureStaysOnTheAffectedFuture(final boolean bulk, final boolean tooLarge) throws Exception {
+        client.disconnect();
+        final SerializingTranscoder transcoder = mock(SerializingTranscoder.class);
+        final IllegalStateException rejected = new IllegalStateException("cannot prepare this decoder");
+        when(transcoder.getMaxSize()).thenReturn(tooLarge ? 1 : CachedData.MAX_SIZE);
+        if (!tooLarge) {
+            when(transcoder.asyncDecode(any())).thenThrow(rejected).thenReturn(false);
+        }
+        when(transcoder.decode(any())).thenReturn("next");
+        createTwoNodeClient(DistributedCacheClient.DEFAULT_TIMEOUT, transcoder);
+        final AtomicReference<String> response = new AtomicReference<>("VALUE a 0 2\r\nxx\r\nEND");
+        doAnswer(call -> {
+            reply(call.getArgument(1), response.get());
+            return null;
+        }).when(connection).enqueueOperation(any(), any());
+        doAnswer(call -> {
+            final Map<MemcachedNode, Operation> nodes = call.getArgument(0);
+            reply(nodes.get(a), response.get());
+            return null;
+        }).when(connection).addOperations(any());
+
+        // The replies are delivered inline so any exception escaping the I/O callback fails here.
+        final Future<?> read = bulk ? client.asyncGetBulk("a") : client.asyncGet("a");
+        final ExecutionException failure = assertThrows(ExecutionException.class, () -> read.get(1, TimeUnit.SECONDS));
+        if (tooLarge) {
+            assertInstanceOf(IllegalArgumentException.class, failure.getCause());
+        } else {
+            assertSame(rejected, failure.getCause());
+        }
+        assertSame(failure.getCause(), assertThrows(ExecutionException.class, read::get).getCause());
+        assertEquals(Future.State.FAILED, read.state());
+        verify(transcoder, never()).decode(any());
+        response.set("VALUE a 0 1\r\ny\r\nEND");
+        assertEquals("next", client.get("a"));
+    }
+
+    @Test
+    void reconnectCannotHideTheOriginalDecoderFailure() {
+        client.disconnect();
+        final SerializingTranscoder transcoder = mock(SerializingTranscoder.class);
+        final IllegalStateException rejected = new IllegalStateException("decoder unavailable");
+        when(transcoder.getMaxSize()).thenReturn(CachedData.MAX_SIZE);
+        when(transcoder.asyncDecode(any())).thenThrow(rejected);
+        createTwoNodeClient(DistributedCacheClient.DEFAULT_TIMEOUT, transcoder);
+        doAnswer(call -> {
+            final Operation request = call.getArgument(1);
+            reply(request, "VALUE a 0 1\r\nx\r\nEND");
+            request.cancel();
+            return null;
+        }).when(connection).enqueueOperation(any(), any());
+
+        final Future<?> read = client.asyncGet("a");
+        assertFalse(read.isCancelled());
+        assertSame(rejected, assertThrows(ExecutionException.class, read::get).getCause());
+        assertSame(rejected, assertThrows(ExecutionException.class, () -> read.get(1, TimeUnit.SECONDS)).getCause());
+        assertEquals(Future.State.FAILED, read.state());
+        assertSame(rejected, assertThrows(IllegalStateException.class, () -> client.get("a")));
+    }
+
+    @ParameterizedTest
+    @ValueSource(booleans = { false, true })
+    void aMissingTerminalStatusCannotConfirmAMiss(final boolean reconnect) {
+        doAnswer(call -> {
+            final Operation request = call.getArgument(1);
+            request.getCallback().complete();
+            if (reconnect) {
+                request.cancel();
+            }
+            return null;
+        }).when(connection).enqueueOperation(any(), any());
+
+        assertThrowsExactly(IllegalStateException.class, () -> client.containsKey("a"));
+        assertThrowsExactly(IllegalStateException.class, () -> client.get("a"));
+        final Future<?> read = client.asyncGet("a");
+        assertFalse(read.isCancelled());
+        assertEquals(IllegalStateException.class, assertThrows(ExecutionException.class, read::get).getCause().getClass());
+    }
+
+    @Test
+    void theFirstTerminalStatusWinsBeforeTheCompletionCallbackRuns() {
+        doAnswer(call -> {
+            final Operation request = call.getArgument(1);
+            final GetOperation.Callback callback = (GetOperation.Callback) request.getCallback();
+            callback.gotData("a", 0, new byte[] { 1 });
+            callback.receivedStatus(new OperationStatus(true, "END", StatusCode.SUCCESS));
+            // A competing callback sharing this reply can arrive between receivedStatus and complete.
+            callback.receivedStatus(new OperationStatus(false, "LOCK_ERROR", StatusCode.ERR_TEMP_FAIL));
+            callback.complete();
+            return null;
+        }).when(connection).enqueueOperation(any(), any());
+
+        assertTrue(client.containsKey("a"));
     }
 
     @ParameterizedTest
@@ -788,7 +1166,7 @@ class SpyMemcachedBatchTest {
             assertSame(failure, assertThrows(ExecutionException.class, () -> read.get(1, TimeUnit.SECONDS)));
 
             // The synchronous hook also exposes the untimed get on the tracked driver.
-            assertSame(failure.getCause(), assertThrows(IllegalArgumentException.class, () -> client.getBulk("a")));
+            assertSame(failure.getCause(), assertThrows(IllegalStateException.class, () -> client.getBulk("a")).getCause());
             assertSame(failure, assertThrows(ExecutionException.class, synchronousRequest::get));
             verify(drivers.constructed().getLast()).get();
         }
@@ -1083,13 +1461,20 @@ class SpyMemcachedBatchTest {
     }
 
     @ParameterizedTest
-    @ValueSource(booleans = { true, false })
-    void lateReconnectCancellationPreservesTheOriginalFlushReply(final boolean accepted) throws Exception {
+    @CsvSource({ "true,true", "false,true", "true,false", "false,false" })
+    void lateReconnectCancellationPreservesTheOriginalFlushReply(final boolean accepted, final boolean beforeCompletion) throws Exception {
         when(connection.broadcastOperation(any(), any())).thenAnswer(call -> {
             final BroadcastOpFactory factory = call.getArgument(0);
             final CountDownLatch latch = new CountDownLatch(2);
             final Operation first = factory.newOp(a, latch);
-            reply(first, accepted ? "OK" : "NOT_STORED");
+            if (beforeCompletion) {
+                // Reconnect can cancel the operation between the driver's status and completion callbacks.
+                first.getCallback()
+                        .receivedStatus(
+                                new OperationStatus(accepted, accepted ? "OK" : "NOT_STORED", accepted ? StatusCode.SUCCESS : StatusCode.ERR_NOT_STORED));
+            } else {
+                reply(first, accepted ? "OK" : "NOT_STORED");
+            }
             first.cancel();
             reply(factory.newOp(b, latch), "OK");
             return latch;
@@ -1334,14 +1719,14 @@ class SpyMemcachedBatchTest {
     }
 
     @ParameterizedTest
-    @ValueSource(strings = { "cancel", "cancel-reused", "cancel-error", "enqueue", "enqueue-reused", "enqueue-error" })
+    @ValueSource(strings = { "cancel", "cancel-reused", "cancel-error", "enqueue", "enqueue-reused", "enqueue-error", "enqueue-shared" })
     void flushTriesEveryCancellationAndKeepsTheOriginalFailure(final String scenario) {
         final boolean enqueueFailed = scenario.startsWith("enqueue");
         final boolean reuse = scenario.endsWith("-reused");
         final RuntimeException rejection = new UnsupportedOperationException("dispatch rejected");
-        final Throwable first = scenario.endsWith("-error") ? new AssertionError("first cleanup failed")
-                : reuse ? rejection : new IllegalStateException("first cleanup failed");
         final RuntimeException second = reuse ? rejection : new IllegalArgumentException("second cleanup failed");
+        final Throwable first = scenario.endsWith("-error") ? new AssertionError("first cleanup failed")
+                : reuse || scenario.endsWith("-shared") ? second : new IllegalStateException("first cleanup failed");
         final AtomicReference<Operation> pendingA = new AtomicReference<>();
         final AtomicReference<Operation> pendingB = new AtomicReference<>();
         final CountDownLatch latch = new CountDownLatch(2) {
@@ -1369,7 +1754,7 @@ class SpyMemcachedBatchTest {
 
         if (enqueueFailed) {
             assertSame(rejection, assertThrows(RuntimeException.class, client::asyncFlushAll));
-            assertEquals(reuse ? List.of() : List.of(first, second), List.of(rejection.getSuppressed()));
+            assertEquals(reuse ? List.of() : first == second ? List.of(first) : List.of(first, second), List.of(rejection.getSuppressed()));
         } else {
             final Future<Boolean> flush = client.asyncFlushAll();
             assertSame(first, assertThrows(first.getClass(), () -> flush.cancel(true)));
@@ -1526,16 +1911,18 @@ class SpyMemcachedBatchTest {
     }
 
     @Test
-    void casDataCallbacksAreForwardedOnlyBeforeCompletion() {
+    void casDataCallbacksAreForwardedOnlyBeforeTerminalStatus() {
         final StoreOperation.Callback storeDelegate = mock(StoreOperation.Callback.class);
         final StoreOperation storeOp = operationFactory.store(StoreType.set, "a", 0, 60, new byte[] { 1 }, storeDelegate);
         final StoreOperation.Callback wrappedStore = (StoreOperation.Callback) storeOp.getCallback();
         wrappedStore.gotData("a", 41L);
         verify(storeDelegate).gotData("a", 41L);
         wrappedStore.receivedStatus(new OperationStatus(true, "STORED", StatusCode.SUCCESS));
-        wrappedStore.complete();
         wrappedStore.gotData("a", 42L);
-        verify(storeDelegate, times(0)).gotData("a", 42L);
+        wrappedStore.complete();
+        wrappedStore.gotData("a", 43L);
+        verify(storeDelegate, never()).gotData("a", 42L);
+        verify(storeDelegate, never()).gotData("a", 43L);
 
         final DeleteOperation.Callback deleteDelegate = mock(DeleteOperation.Callback.class);
         final DeleteOperation deleteOp = operationFactory.delete("a", deleteDelegate);
@@ -1543,9 +1930,11 @@ class SpyMemcachedBatchTest {
         wrappedDelete.gotData(41L);
         verify(deleteDelegate).gotData(41L);
         wrappedDelete.receivedStatus(new OperationStatus(true, "DELETED", StatusCode.SUCCESS));
-        wrappedDelete.complete();
         wrappedDelete.gotData(42L);
-        verify(deleteDelegate, times(0)).gotData(42L);
+        wrappedDelete.complete();
+        wrappedDelete.gotData(43L);
+        verify(deleteDelegate, never()).gotData(42L);
+        verify(deleteDelegate, never()).gotData(43L);
     }
 
     @Test
@@ -1567,6 +1956,171 @@ class SpyMemcachedBatchTest {
         ((GetOperation.Callback) get.getCallback()).gotData("a", 0, new byte[] { 1 });
         verify(callback, never()).gotData(any(), anyInt(), any());
         verify(callback).complete();
+    }
+
+    @ParameterizedTest
+    @CsvSource({ "partial,reply", "boundary,reply", "replace,reply", "partial,cancel", "boundary,timeout", "replace,cancel", "partial,expired",
+            "boundary,expired", "replace,expired", "partial,SERVER_ERROR object too large for cache", "partial,CLIENT_ERROR rejected", "partial,ERROR",
+            "replace,SERVER_ERROR object too large for cache", "replace,CLIENT_ERROR rejected", "replace,ERROR" })
+    void reconnectKeepsAPartialWritePairedWithItsOwnReply(final String position, final String outcome) throws Exception {
+        client.disconnect();
+        createTwoNodeClient(60_000, new SerializingTranscoder());
+        final List<Operation> requests = new ArrayList<>();
+        doAnswer(call -> {
+            final Operation request = call.getArgument(1);
+            request.initialize();
+            requests.add(request);
+            return null;
+        }).when(connection).enqueueOperation(any(), any());
+
+        // If a frame fills the buffer exactly, the driver marks its successor WRITING
+        // before copying even one byte of that successor.
+        final Future<Boolean> prior = "boundary".equals(position) ? client.asyncPut("prior", new byte[64], 0) : null;
+        final int capacity = prior == null ? 128 : requests.getFirst().getBuffer().remaining();
+        final Future<Boolean> first = "replace".equals(position) ? client.asyncReplace("first", new byte[1_024], TimeUnit.DAYS.toMillis(31))
+                : client.asyncPut("first", new byte[300], 0);
+        final Operation partial = requests.getLast();
+        final Future<Boolean> next = client.asyncAdd("lease", "owner", 0);
+        final boolean replay = "reply".equals(outcome);
+        final int maxBytes = partial.getBuffer().remaining() + requests.getLast().getBuffer().remaining();
+        final ByteBuffer expected = ByteBuffer.allocate(maxBytes);
+        if (replay) {
+            expected.put(partial.getBuffer().duplicate());
+        }
+        expected.put(requests.getLast().getBuffer().duplicate()).flip();
+
+        // Keep the real ASCII node, queues, request encoders, response parsers and futures.
+        // Only the socket is simulated, so the connection can break at an exact byte offset.
+        final SocketChannel channel = mock(SocketChannel.class);
+        final ByteBuffer sent = ByteBuffer.allocate(maxBytes);
+        when(channel.write(any(ByteBuffer.class))).thenAnswer(call -> {
+            final ByteBuffer source = call.getArgument(0);
+            final int bytes = source.remaining();
+            sent.put(source);
+            return bytes;
+        });
+        final MemcachedNode node = connectionFactory.createMemcachedNode(new InetSocketAddress("127.0.0.1", 11211), channel, capacity);
+        for (final Operation request : requests) {
+            request.setHandlingNode(node);
+            node.addOp(request);
+        }
+        node.copyInputQueue();
+        node.connected();
+        node.fillWriteBuffer(false);
+        assertSame(partial, node.getCurrentWriteOp());
+        assertEquals(OperationState.WRITING, partial.getState());
+        assertEquals(prior == null ? capacity : 0, partial.getBuffer().position());
+        assertEquals(capacity, node.writeSome());
+
+        // The server can reject a store header while the client is still sending the body.
+        // An error leaves the operation in both queues until the driver handles the disconnect.
+        final OperationException rejection;
+        if (outcome.contains("ERROR")) {
+            assertSame(partial, node.getCurrentReadOp());
+            assertTrue(partial.getBuffer().hasRemaining());
+            final ByteBuffer error = ByteBuffer.wrap((outcome + "\r\n").getBytes(StandardCharsets.US_ASCII));
+            rejection = assertThrows(OperationException.class, () -> partial.readFromBuffer(error));
+            assertEquals(OperationState.COMPLETE, partial.getState());
+            assertTrue(partial.hasErrored());
+        } else {
+            rejection = null;
+        }
+
+        node.reconnecting();
+        node.setupResend();
+        if (rejection != null) {
+            assertNull(partial.getBuffer(), "release the rejected frame before the reconnect delay");
+            assertSame(requests.getLast(), node.getCurrentWriteOp());
+            assertFalse(node.hasReadOp());
+        }
+        if (prior != null) {
+            assertTrue(prior.isCancelled(), "the earlier request no longer has a connection to answer it");
+        }
+        if (rejection == null && "replace".equals(position)) {
+            // A second disconnect partway through a replay must not register two replies.
+            node.connected();
+            node.fillWriteBuffer(false);
+            assertEquals(capacity, node.writeSome());
+            node.reconnecting();
+            node.setupResend();
+        }
+        if ("cancel".equals(outcome)) {
+            assertTrue(first.cancel(false));
+        } else if ("timeout".equals(outcome)) {
+            assertThrows(TimeoutException.class, () -> first.get(0, TimeUnit.NANOSECONDS));
+        } else if ("expired".equals(outcome)) {
+            // Age only the interrupted write. Let fillWriteBuffer detect expiry on
+            // reconnect without timing out the following request or sleeping.
+            final Object driver;
+            if ("replace".equals(position)) {
+                final var delegate = partial.getClass().getDeclaredField("delegate");
+                delegate.setAccessible(true);
+                driver = delegate.get(partial);
+            } else {
+                driver = partial;
+            }
+            final var created = BaseOperationImpl.class.getDeclaredField("creationTime");
+            created.setAccessible(true);
+            created.setLong(driver, System.nanoTime() - TimeUnit.MINUTES.toNanos(2));
+            assertFalse(partial.isTimedOut());
+            assertFalse(first.isDone());
+        }
+
+        sent.clear();
+        node.connected();
+        while (node.hasWriteOp()) {
+            node.fillWriteBuffer(false);
+            assertTrue(node.writeSome() > 0);
+        }
+        assertEquals(expected, sent.flip(), "the new socket must receive complete request frames in their original order");
+        if (replay) {
+            assertSame(partial, node.getCurrentReadOp(), "STORED belongs to the resent write, never to the following ADD");
+            partial.readFromBuffer(ByteBuffer.wrap("STORED\r\n".getBytes(StandardCharsets.US_ASCII)));
+            node.removeCurrentReadOp();
+            assertTrue(first.get(1, TimeUnit.SECONDS));
+        } else {
+            assertTrue(first.isDone());
+            if (rejection != null) {
+                assertEquals(OperationState.COMPLETE, partial.getState());
+                assertFalse(first.isCancelled());
+                assertSame(rejection, assertThrows(ExecutionException.class, first::get).getCause());
+            } else if ("expired".equals(outcome)) {
+                assertTrue(partial.isTimedOutUnsent());
+                assertFalse(first.isCancelled());
+                assertInstanceOf(TimeoutException.class, assertThrows(ExecutionException.class, first::get).getCause());
+            }
+            if ("replace".equals(position)) {
+                assertNull(partial.getBuffer(), "a discarded retry no longer needs the oversized request buffer");
+            }
+        }
+        assertSame(requests.getLast(), node.getCurrentReadOp());
+        node.getCurrentReadOp().readFromBuffer(ByteBuffer.wrap("NOT_STORED\r\n".getBytes(StandardCharsets.US_ASCII)));
+        node.removeCurrentReadOp();
+        assertFalse(next.get(1, TimeUnit.SECONDS));
+        assertFalse(node.hasReadOp());
+    }
+
+    @ParameterizedTest
+    @ValueSource(booleans = { false, true })
+    void reconnectRegistersAnUnstartedRequestJustOnce(final boolean startEmpty) {
+        final MemcachedNode node = connectionFactory.createMemcachedNode(new InetSocketAddress("127.0.0.1", 11211), mock(SocketChannel.class), 128);
+        node.reconnecting();
+        node.setupResend();
+        node.connected();
+        if (startEmpty) {
+            node.fillWriteBuffer(false);
+        }
+
+        final Operation request = operationFactory.get("a", mock(GetOperation.Callback.class));
+        request.initialize();
+        request.setHandlingNode(node);
+        node.addOp(request);
+        node.copyInputQueue();
+        assertEquals(OperationState.WRITE_QUEUED, request.getState());
+        node.fillWriteBuffer(false);
+        assertFalse(node.hasWriteOp());
+        assertSame(request, node.removeCurrentReadOp());
+        assertFalse(node.hasReadOp());
     }
 
     @ParameterizedTest
@@ -1599,8 +2153,15 @@ class SpyMemcachedBatchTest {
         assertTrue(op1.getClass().getSimpleName().equals("SizedStoreOperation"), op1.getClass().getName());
         op1.initialize();
         assertTrue(op1.getBuffer() != null);
+        final ByteBuffer queued = op1.getBuffer();
+        queued.get();
+        op1.initialize();
+        assertSame(queued, op1.getBuffer(), "a queued retry can rewind the existing request");
+        assertEquals(0, queued.position());
         op1.cancel();
         assertNull(op1.getBuffer(), "cancelled WRITE_QUEUED store must release its byte buffer");
+        op1.initialize();
+        assertNull(op1.getBuffer(), "late initialization must not resurrect the cancelled request");
 
         final StoreOperation op2 = operationFactory.store(StoreType.replace, "a", 123_456, 2_000_000_000, new byte[1_000_000],
                 mock(StoreOperation.Callback.class));
@@ -1609,6 +2170,8 @@ class SpyMemcachedBatchTest {
         assertTrue(op2.getBuffer() != null);
         assertTrue(op2.isTimedOut(-1L));
         assertNull(op2.getBuffer(), "timed-out WRITE_QUEUED store must release its byte buffer");
+        op2.initialize();
+        assertNull(op2.getBuffer(), "late initialization must not resurrect the timed-out request");
     }
 
     @Test

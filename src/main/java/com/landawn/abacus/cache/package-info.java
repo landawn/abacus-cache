@@ -92,6 +92,18 @@
  *     and disk I/O timings.</li>
  * </ul>
  *
+ * <h2>Choosing expiration settings</h2>
+ *
+ * <p>Durations on {@link com.landawn.abacus.cache.Cache#put(Object, Object, long, long) put}
+ * are in milliseconds. Local and off-heap caches support both a total lifetime and an
+ * idle timeout. A successful read refreshes the idle timer. It cannot extend the total
+ * lifetime. Periodic eviction controls when expired entries are reclaimed, so a size
+ * estimate can include entries that a read would already treat as missing.
+ *
+ * <p>Distributed caches forward only the total lifetime. The server and client determine
+ * its effective precision. Caffeine and Ehcache use the policy configured on the
+ * supplied delegate for both kinds of expiration.
+ *
  * <h2>Example</h2>
  *
  * <p>A cache normally lives as long as the component that owns it:
@@ -151,7 +163,8 @@
  * executor. Saturation can reject a submission immediately. Accepted operations report
  * exceptions through the returned future. A callback submission can fail independently,
  * so keep the original future to check the outcome. Wait for a write before submitting a
- * dependent read. Independent operations may run out of order.
+ * dependent read. Independent operations may run out of order. Cancelling a future can
+ * leave a started operation running, including a write to a remote server.
  *
  * <p>The cache owner should finish outstanding work and call
  * {@link com.landawn.abacus.cache.Cache#close() close()} when retiring a cache. For example,

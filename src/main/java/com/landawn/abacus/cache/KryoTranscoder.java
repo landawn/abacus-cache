@@ -205,7 +205,7 @@ public class KryoTranscoder<T> implements Transcoder<T> {
      * <p><b>Usage Examples:</b>
      * <pre>{@code
      * KryoParser parser = ParserFactory.createKryoParser();
-     * parser.register(User.class, 100);
+     * parser.register(User.class, 100);   // reserve this ID for User on every reader and writer
      * KryoTranscoder<User> transcoder = new KryoTranscoder<>(parser);
      * }</pre>
      *
@@ -292,13 +292,15 @@ public class KryoTranscoder<T> implements Transcoder<T> {
      * binary representation using Kryo's optimized serialization protocol. The resulting byte
      * array is wrapped in a {@link CachedData} with flag value {@code 0}. The maximum size is
      * enforced while writing the payload, so an oversized value need not be fully serialized or
-     * copied before rejection; the exception message therefore reports the size reached when
-     * serialization stopped, a lower bound of the full encoded size. If a serializer catches the
+     * copied before rejection. The exception reports the known encoded size or, when streaming
+     * stops early, a lower bound on the full size. If a serializer catches the
      * rejection and then fails in another way, that failure is attached to the
      * {@code IllegalArgumentException} as a suppressed exception. Cleanup failures suppressed
      * on wrappers around the rejection are preserved as well. Kryo's intermediate output buffer
      * and allocations made by custom serializers are separate from this encoded-payload limit. The
-     * limit is not recorded in the returned {@code CachedData}.
+     * limit is not recorded in the returned {@code CachedData}. For large primitive arrays with a
+     * fixed-width stock encoding, the default parser can reserve the exact output size before
+     * serialization. Variable-width arrays and custom encodings grow the output as needed.
      *
      * <p><b>Usage Examples:</b>
      * <pre>{@code
@@ -340,10 +342,10 @@ public class KryoTranscoder<T> implements Transcoder<T> {
     private byte[] encodeStreaming(final T o) throws IllegalArgumentException, RuntimeException, StackOverflowError {
         final KryoParser parser = parser();
         final SizeLimitedOutputStream output = new SizeLimitedOutputStream(maxSize);
-        if (customParser == null && o instanceof final byte[] bytes && bytes.length >= SizeLimitedOutputStream.INITIAL_CHUNK_SIZE) {
+        if (customParser == null && o != null && o.getClass().isArray()) {
             // The stock serializer's size is known. Let Kryo write the actual wire format
             // into one final array, avoiding a second payload-sized copy after chunking.
-            output.reserve(CacheKryo.byteArrayPayloadSize(parser, bytes.length));
+            output.reserve(CacheKryo.fixedArrayPayloadSize(parser, o, SizeLimitedOutputStream.INITIAL_CHUNK_SIZE));
         }
 
         try {
@@ -407,7 +409,7 @@ public class KryoTranscoder<T> implements Transcoder<T> {
      * (the common case) arrives in one write, whose exact-size copy becomes the payload itself. Later
      * writes accumulate into chunks that start at 8 KiB and double up to 1 MiB within the
      * remaining {@code maxSize} budget. A short final flush at a chunk boundary gets an
-     * exact-size chunk. The chunks are joined once at the end. For a known byte-array payload
+     * exact-size chunk. The chunks are joined once at the end. For a known primitive array payload
      * size, {@link #reserve(long)} allocates the final array up front.
      */
     private static final class SizeLimitedOutputStream extends OutputStream {

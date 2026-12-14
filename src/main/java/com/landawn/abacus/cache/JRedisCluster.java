@@ -17,7 +17,6 @@ package com.landawn.abacus.cache;
 import java.net.InetSocketAddress;
 import java.util.ArrayList;
 import java.util.HashMap;
-import java.util.LinkedHashMap;
 import java.util.LinkedHashSet;
 import java.util.List;
 import java.util.Map;
@@ -54,6 +53,12 @@ import redis.clients.jedis.exceptions.JedisException;
  * Each counter command executes atomically on its primary. Jedis can retry after a connection
  * failure, so losing the response to an applied command can cause a single client call to
  * change the counter more than once.
+ *
+ * <p><b>Bulk reads.</b> Keys in the same hash slot, such as {@code "{tenant}:name"} and
+ * {@code "{tenant}:region"}, share an {@code MGET} of up to 1,000 keys. A single key in
+ * a slot uses {@code GET}. Redis treats non-string values as misses in {@code MGET} and
+ * rejects them in {@code GET}. Subclasses use individual {@code GET} commands so that
+ * custom key encoding and routing also apply to bulk reads.
  *
  * <p><b>When to use this vs {@link JRedis}:</b>
  * <ul>
@@ -94,7 +99,8 @@ import redis.clients.jedis.exceptions.JedisException;
  * // Use atomic counters
  * long pageViews = cache.incr("page:views");
  *
- * // Retain and share the client; optionally disconnect it during application shutdown.
+ * // At application shutdown, after the final operation
+ * cache.disconnect();
  * }</pre>
  *
  * @param <T> the type of objects to be cached
@@ -119,7 +125,7 @@ public class JRedisCluster<T> extends AbstractJedisCacheClient<T> {
         }
     }
 
-    private final RedisClusterClient cluster;
+    private volatile RedisClusterClient cluster;
 
     /**
      * Creates a new JRedisCluster instance with the default timeout.
@@ -129,19 +135,15 @@ public class JRedisCluster<T> extends AbstractJedisCacheClient<T> {
      *
      * <p><b>Usage Examples:</b>
      * <pre>{@code
-     * // A single seed node is enough to discover the whole cluster
-     * JRedisCluster<User> cache = new JRedisCluster<>("10.0.0.1:7000");        // uses DEFAULT_TIMEOUT
-     * String url = cache.serverUrl();                                          // returns "10.0.0.1:7000" (verbatim)
-     *
-     * // Several seed nodes for resilient bootstrapping
-     * JRedisCluster<User> ha = new JRedisCluster<>("10.0.0.1:7000,10.0.0.2:7000,10.0.0.3:7000");
-     * // Retain and share cache/ha; optionally disconnect them during application shutdown.
-     *
-     * // Negative: null serverUrl is rejected up-front
-     * JRedisCluster<User> bad = new JRedisCluster<>((String) null);           // throws IllegalArgumentException
-     *
-     * // Negative: blank serverUrl is rejected (checkArgNotBlank)
-     * JRedisCluster<User> blank = new JRedisCluster<>("   ");                  // throws IllegalArgumentException
+     * // A single seed suffices. Multiple seeds provide alternative points of contact.
+     * String seeds = "10.0.0.1:7000,10.0.0.2:7000,10.0.0.3:7000";
+     * JRedisCluster<User> cache = new JRedisCluster<>(seeds);
+     * try {
+     *     cache.serverUrl();        // returns the supplied seeds, even after topology discovery
+     *     cache.get("user:123");    // routes the read to the node responsible for this key
+     * } finally {
+     *     cache.disconnect();      // closes the cluster client's pools
+     * }
      * }</pre>
      *
      * <p><b>Implementation note:</b> if topology discovery fails partway (after Jedis has created
@@ -217,6 +219,18 @@ public class JRedisCluster<T> extends AbstractJedisCacheClient<T> {
      * Use this constructor when authentication (password/ACL), TLS/SSL, client naming, or custom pool sizing
      * is required.
      *
+     * <p><b>Usage Examples:</b>
+     * <pre>{@code
+     * GenericObjectPoolConfig<Connection> pools = new GenericObjectPoolConfig<>();
+     * pools.setMaxTotal(8);   // limits each node's pool to eight connections
+     * JRedisCluster<String> cache = new JRedisCluster<>(seeds, clientConfig, pools);
+     * try {
+     *     cache.get("theme");   // routes the request using the discovered slot map
+     * } finally {
+     *     cache.disconnect();   // releases the node pools
+     * }
+     * }</pre>
+     *
      * @param serverUrl the Redis Cluster seed node(s) as comma- or whitespace-separated {@code host:port} pairs
      *                  (ports in {@code [1, 65535]}); must not be {@code null}, empty, or blank
      * @param clientConfig the Jedis client configuration (timeouts, credentials, TLS, etc.); must not be {@code null}
@@ -253,6 +267,16 @@ public class JRedisCluster<T> extends AbstractJedisCacheClient<T> {
      * its own. This instance takes ownership of {@code cluster} and closes it on {@link #disconnect()};
      * if this constructor throws, the caller keeps ownership and must close {@code cluster} itself.
      *
+     * <p><b>Usage Examples:</b>
+     * <pre>{@code
+     * JRedisCluster<String> cache = new JRedisCluster<>("orders", cluster);
+     * try {
+     *     cache.serverUrl();    // returns the supplied label "orders"
+     * } finally {
+     *     cache.disconnect();   // closes the supplied cluster client
+     * }
+     * }</pre>
+     *
      * @param serverUrl the seed node URL(s) to report via {@link #serverUrl()}; must not be {@code null}, empty, or blank
      * @param cluster the pre-built cluster client to use; must not be {@code null}
      * @throws IllegalArgumentException if {@code serverUrl} is {@code null}/empty/blank or {@code cluster} is {@code null}
@@ -281,17 +305,15 @@ public class JRedisCluster<T> extends AbstractJedisCacheClient<T> {
         }
 
         final Map<String, T> result = HashMap.newHashMap(Math.min(keyCount, JRedis.MGET_BATCH_SIZE));
-        final Map<Integer, SlotGroup> bySlot = LinkedHashMap.newLinkedHashMap(Math.min(keyCount, 1024));
-        int previousSlot = -1;
+        final SlotGroups bySlot = new SlotGroups(keyCount);
         SlotGroup current = null;
         for (final String key : keyBytesByKey.keySet()) {
             // Compute the Redis Cluster slot directly over UTF-8 code units without allocating
             // a byte[] and without depending on Jedis's mutable SafeEncoder.DEFAULT_CHARSET.
             final int slot = utf8ClusterSlot(key);
-            // Adjacent hash-tagged keys often share a slot. Skip boxing and looking it up again.
-            if (slot != previousSlot) {
-                current = bySlot.computeIfAbsent(slot, _ -> new SlotGroup());
-                previousSlot = slot;
+            // Adjacent hash-tagged keys often share a slot. Skip looking it up again.
+            if (current == null || current.slot != slot) {
+                current = bySlot.forSlot(slot);
             }
             current.add(key);
             if (current.size() == JRedis.MGET_BATCH_SIZE) {
@@ -300,7 +322,7 @@ public class JRedisCluster<T> extends AbstractJedisCacheClient<T> {
             }
         }
 
-        for (final SlotGroup group : bySlot.values()) {
+        for (SlotGroup group = bySlot.first; group != null; group = group.next) {
             final int size = group.size();
             if (size == 1 && !group.multiKey) {
                 final T value = read(group.firstKey.getBytes(Charsets.UTF_8));
@@ -368,15 +390,66 @@ public class JRedisCluster<T> extends AbstractJedisCacheClient<T> {
         for (int i = 0; i < encoded.length; i++) {
             encoded[i] = names.get(i).getBytes(Charsets.UTF_8);
         }
-        readBatch(cluster, encoded, names.iterator(), result);
+        readBatch(requireConnected(cluster), encoded, names.iterator(), result);
+    }
+
+    /**
+     * Group by Redis slot without boxing every slot number or allocating a map entry per group.
+     * Keep a separate chain in encounter order so that colliding buckets cannot reorder requests.
+     */
+    private static final class SlotGroups {
+        private final int bucketCount;
+        private SlotGroup[] buckets;
+        private SlotGroup first;
+        private SlotGroup last;
+
+        SlotGroups(final int keyCount) {
+            // Redis has 16,384 possible slots. At most min(keyCount, ceil(16384 / keyCount))
+            // distinct slots can share one bucket, and none collide once the table is full-sized.
+            bucketCount = Math.min(keyCount, 1 << 14);
+        }
+
+        SlotGroup forSlot(final int slot) {
+            if (first == null) {
+                first = new SlotGroup(slot, null);
+                last = first;
+                return first;
+            }
+            if (buckets == null) {
+                // A large hash-tagged request may need just one group and no lookup table.
+                buckets = new SlotGroup[bucketCount];
+                buckets[first.slot % bucketCount] = first;
+            }
+
+            final int bucket = slot % bucketCount;
+            for (SlotGroup group = buckets[bucket]; group != null; group = group.collision) {
+                if (group.slot == slot) {
+                    return group;
+                }
+            }
+
+            final SlotGroup group = new SlotGroup(slot, buckets[bucket]);
+            buckets[bucket] = group;
+            last.next = group;
+            last = group;
+            return group;
+        }
     }
 
     /** Compact slot accumulator storing only String keys (encoding UTF-8 lazily per batch). */
     private static final class SlotGroup {
+        final int slot;
+        final SlotGroup collision;
+        SlotGroup next;
         String firstKey;
         List<String> keys;
         /** True once this slot has flushed an MGET batch, keeping any 1-key remainder on MGET too. */
         boolean multiKey;
+
+        SlotGroup(final int slot, final SlotGroup collision) {
+            this.slot = slot;
+            this.collision = collision;
+        }
 
         void add(final String key) {
             if (firstKey == null) {
@@ -408,10 +481,11 @@ public class JRedisCluster<T> extends AbstractJedisCacheClient<T> {
      *
      * @param keyBytes the UTF-8 encoded key bytes (ignored; the cluster routes by hash slot)
      * @return the {@link RedisClusterClient}, never {@code null}
+     * @throws IllegalStateException if pool closure has begun
      */
     @Override
     protected RedisClusterClient clientFor(final byte[] keyBytes) {
-        return cluster;
+        return requireConnected(cluster);
     }
 
     /**
@@ -419,6 +493,12 @@ public class JRedisCluster<T> extends AbstractJedisCacheClient<T> {
      * primary in the client's current cluster view. A role change can leave that view stale
      * and a former primary can return {@code READONLY}. Jedis reports broadcast failures
      * after attempting the other nodes, which may already have flushed their data.
+     *
+     * <p><b>Usage Examples:</b>
+     * <pre>{@code
+     * // Use only a dedicated test cluster.
+     * testClient.flushAll();   // sends FLUSHALL to the known primary nodes
+     * }</pre>
      *
      * @throws IllegalStateException if this client has been disconnected or is being disconnected
      * @throws JedisException if the broadcast returns no {@code OK} acknowledgement (including
@@ -432,19 +512,26 @@ public class JRedisCluster<T> extends AbstractJedisCacheClient<T> {
 
         // RedisClusterClient.flushAll() is a broadcast command: Jedis sends FLUSHALL to every primary
         // node and aggregates the per-node results, so no manual node iteration is required here.
-        checkFlushReply(dispatch(cluster::flushAll));
+        checkFlushReply(dispatch(requireConnected(cluster)::flushAll));
     }
 
     /**
      * Closes the underlying {@link RedisClusterClient}, shutting down the connection pools for every
      * cluster node. Best-effort: a failure is logged at WARN level. Invoked once by the idempotent
-     * {@link #disconnect()} template. (Jedis 8's {@code UnifiedJedis.close()} itself swallows every
+     * {@link #disconnect()} template. Subsequent calls after the client is detached have no effect.
+     * (Jedis 8's {@code UnifiedJedis.close()} itself swallows every
      * {@link Exception} raised while closing the node pools, so normally only an {@link Error} escapes it.)
      *
      * @throws Error if closing the underlying cluster client raises an error
      */
     @Override
     protected void closeClients() throws Error {
-        closeClient(cluster, logger, "Failed to close the Redis Cluster client during disconnect()");
+        // Detach before calling driver code, even when that code fails or re-enters the cache.
+        final RedisClusterClient current = cluster;
+        if (current == null) {
+            return;
+        }
+        cluster = null;
+        closeClient(current, logger, "Failed to close the Redis Cluster client during disconnect()");
     }
 }

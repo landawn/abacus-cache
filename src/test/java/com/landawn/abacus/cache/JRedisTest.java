@@ -104,12 +104,16 @@ class JRedisTest {
 
     /** A shard-construction failure must close the shard clients that were already built. */
     @ParameterizedTest
-    @CsvSource({ "false, false", "true, false", "false, true" })
-    void constructorPartialFailureClosesAlreadyBuiltShards(final boolean throwInterrupt, final boolean setInterruptFlag) {
+    @ValueSource(strings = { "none", "direct", "wrapped", "status" })
+    void constructorPartialFailureClosesAlreadyBuiltShards(final String interruption) {
         ctorIntercept.close();
         final List<RedisClient> built = new ArrayList<>();
         final RuntimeException failure = new IllegalStateException("third shard fails");
-        final InterruptedException interrupted = new InterruptedException("first pool interrupted");
+        final Exception closeFailure = switch (interruption) {
+            case "direct" -> new InterruptedException("first pool interrupted");
+            case "wrapped" -> new JedisException(new InterruptedException("first pool interrupted"));
+            default -> null;
+        };
 
         ctorIntercept = Mockito.mockConstruction(RedisClient.class, (poolMock, context) -> {
             if (built.size() == 2) {
@@ -117,10 +121,10 @@ class JRedisTest {
             }
             if (built.isEmpty()) {
                 doAnswer(_ -> {
-                    if (throwInterrupt) {
-                        throw interrupted;
+                    if (closeFailure != null) {
+                        throw closeFailure;
                     }
-                    if (setInterruptFlag) {
+                    if ("status".equals(interruption)) {
                         Thread.currentThread().interrupt();
                     }
                     return null;
@@ -135,8 +139,8 @@ class JRedisTest {
         try {
             final RuntimeException thrown = assertThrows(RuntimeException.class, () -> new JRedis<>("h1:6379,h2:6379,h3:6379"));
             assertTrue(thrown == failure || thrown.getCause() == failure, String.valueOf(thrown));
-            assertEquals(throwInterrupt || setInterruptFlag, Thread.currentThread().isInterrupted());
-            assertArrayEquals(throwInterrupt ? new Throwable[] { interrupted } : new Throwable[0], thrown.getSuppressed());
+            assertEquals(!"none".equals(interruption), Thread.currentThread().isInterrupted());
+            assertArrayEquals(closeFailure == null ? new Throwable[0] : new Throwable[] { closeFailure }, thrown.getSuppressed());
             assertEquals(2, built.size());
             verify(built.get(0)).close();
             verify(built.get(1)).close();
@@ -370,6 +374,24 @@ class JRedisTest {
     }
 
     @Test
+    void flushAllContinuesAfterADirectInterruptionFromASuppliedClient() {
+        final JRedis<Object> sharded = newShardedCache("h1:6379,h2:6379");
+        final InterruptedException interrupted = new InterruptedException("pool wait");
+        when(shards.getFirst().flushAll()).thenAnswer(_ -> {
+            throw interrupted;
+        });
+        when(shards.getLast().flushAll()).thenReturn("OK");
+
+        try {
+            assertSame(interrupted, assertThrows(JedisException.class, sharded::flushAll).getCause());
+            assertTrue(Thread.currentThread().isInterrupted());
+            verify(shards.getLast()).flushAll();
+        } finally {
+            Thread.interrupted();
+        }
+    }
+
+    @Test
     void flushAllIteratesAllShards() {
         final JRedis<Object> sharded = newShardedCache("h1:6379,h2:6379");
         assertEquals(2, shards.size());
@@ -445,6 +467,59 @@ class JRedisTest {
         verify(shards.get(2)).flushAll();
     }
 
+    @ParameterizedTest
+    @CsvSource({ "false,false", "false,true", "true,false", "true,true" })
+    void fatalFlushOrDeferredCloseErrorKeepsEarlierShardFailures(final boolean earlierFailure, final boolean deferredClose) {
+        final JRedis<Object> sharded = newShardedCache("h1:6379,h2:6379,h3:6379");
+        final JedisException first = new JedisException("first shard unavailable");
+        final AssertionError fatal = new AssertionError("fatal shard failure");
+        if (earlierFailure) {
+            when(shards.get(0).flushAll()).thenThrow(first);
+        } else {
+            when(shards.get(0).flushAll()).thenReturn("OK");
+        }
+        if (deferredClose) {
+            // The last active command closes all pools as it leaves the dispatch gate.
+            when(shards.get(1).flushAll()).thenAnswer(_ -> {
+                sharded.disconnect();
+                return "OK";
+            });
+            doThrow(fatal).when(shards.get(1)).close();
+        } else {
+            when(shards.get(1).flushAll()).thenThrow(fatal);
+        }
+        try {
+            assertSame(fatal, assertThrows(AssertionError.class, sharded::flushAll));
+            assertArrayEquals(earlierFailure ? new Throwable[] { first } : new Throwable[0], fatal.getSuppressed());
+            verify(shards.get(2), never()).flushAll();
+        } finally {
+            sharded.disconnect();
+        }
+        verify(shards.get(2)).close();
+    }
+
+    @Test
+    void flushAllRecordsEachReusedFailureOnceAcrossShardsAndCalls() {
+        final JRedis<Object> sharded = newShardedCache("h1:6379,h2:6379,h3:6379,h4:6379");
+        final JedisException first = new JedisException("first shard unavailable");
+        final JedisException original = new JedisException("earlier connection attempt");
+        first.addSuppressed(original);
+        final JedisException shared = new JedisException("offline");
+        final JedisException distinct = new JedisException("offline");
+        when(shards.get(0).flushAll()).thenThrow(first);
+        when(shards.get(1).flushAll()).thenThrow(shared);
+        when(shards.get(2).flushAll()).thenThrow(shared);
+        when(shards.get(3).flushAll()).thenThrow(distinct);
+
+        for (int attempt = 0; attempt < 2; attempt++) {
+            assertSame(first, assertThrows(JedisException.class, sharded::flushAll));
+            assertArrayEquals(new Throwable[] { original, shared, distinct }, first.getSuppressed());
+        }
+        for (final RedisClient shard : shards) {
+            verify(shard, times(2)).flushAll();
+        }
+    }
+
     @Test
     void flushAllRejectsMissingAndUnexpectedAcknowledgementsButAttemptsEveryShard() {
         final JRedis<Object> sharded = newShardedCache("h1:6379,h2:6379,h3:6379");
@@ -486,6 +561,7 @@ class JRedisTest {
     void disconnectIsIdempotent() {
         cache.disconnect();
         cache.disconnect(); // safe to call again
+        cache.closeClients(); // A subclass can invoke the protected hook again after detachment.
 
         // The underlying shard client should only be closed once.
         verify(mockJedis, times(1)).close();
@@ -495,6 +571,7 @@ class JRedisTest {
     void disconnectPublishesShutdownBeforeClosingClient() {
         doAnswer(invocation -> {
             assertThrows(IllegalStateException.class, () -> cache.get("during-close"));
+            assertThrows(IllegalStateException.class, () -> cache.clientFor(utf8("during-close")));
             return null;
         }).when(mockJedis).close();
 
@@ -503,6 +580,8 @@ class JRedisTest {
         verify(mockJedis, never()).get(utf8("during-close"));
         assertThrows(IllegalStateException.class, () -> cache.getBulk());
         assertThrows(IllegalStateException.class, cache::flushAll);
+        assertThrows(IllegalStateException.class, () -> cache.clientFor(utf8("after-close")));
+        assertEquals("localhost:6379", cache.serverUrl());
     }
 
     /**
@@ -512,18 +591,21 @@ class JRedisTest {
      */
     @Test
     void disconnectReusedErrorDoesNotAbortRemainingShardCleanup() {
-        final JRedis<Object> sharded = newShardedCache("h1:6379,h2:6379,h3:6379");
+        final JRedis<Object> sharded = newShardedCache("h1:6379,h2:6379,h3:6379,h4:6379,h5:6379");
         final AssertionError sharedFailure = new AssertionError("shared close failure");
+        final AssertionError laterFailure = new AssertionError("later close failure");
         doThrow(sharedFailure).when(shards.get(0)).close();
         doThrow(sharedFailure).when(shards.get(1)).close();
+        doThrow(laterFailure).when(shards.get(2)).close();
+        doThrow(laterFailure).when(shards.get(3)).close();
 
         final Error thrown = assertThrows(Error.class, sharded::disconnect);
 
-        assertTrue(thrown == sharedFailure);
-        assertEquals(0, thrown.getSuppressed().length, "the same Error instance cannot be suppressed onto itself");
-        verify(shards.get(0)).close();
-        verify(shards.get(1)).close();
-        verify(shards.get(2)).close();
+        assertSame(sharedFailure, thrown);
+        assertArrayEquals(new Throwable[] { laterFailure }, thrown.getSuppressed());
+        for (final RedisClient shard : shards) {
+            verify(shard).close();
+        }
     }
 
     /**
@@ -613,11 +695,13 @@ class JRedisTest {
         }
     }
 
-    @Test
-    void undeclaredInterruptDuringCloseSurvivesClosingTheRemainingPools() {
+    @ParameterizedTest
+    @ValueSource(booleans = { false, true })
+    void interruptedCloseSurvivesClosingTheRemainingPools(final boolean wrapped) {
         final JRedis<Object> sharded = newShardedCache("h1:6379,h2:6379");
+        final InterruptedException interrupted = new InterruptedException("pool shutdown interrupted");
         doAnswer(_ -> {
-            throw new InterruptedException("pool shutdown interrupted");
+            throw wrapped ? new JedisException(interrupted) : interrupted;
         }).when(shards.get(0)).close();
         doAnswer(JRedisTest::clearInterrupt).when(shards.get(1)).close();
         try {
@@ -756,6 +840,36 @@ class JRedisTest {
         assertTrue(reentrant.put("a", "x", 0));
         assertTrue(reentrant.put("a", "z", 50));
         verify(shard, times(2)).set(eq(utf8("b")), any(byte[].class));
+    }
+
+    @ParameterizedTest
+    @ValueSource(strings = { "put", "add", "replace" })
+    void reentrantCommandCallbackCannotOverwriteTheOuterValue(final String operation) {
+        final JRedis<Object> writer = new JRedis<>("localhost:6379") {
+            private final byte[] scratch = new byte[1];
+
+            @Override
+            protected byte[] encode(final Object value) {
+                scratch[0] = (byte) value.toString().charAt(0);
+                return scratch;
+            }
+        };
+        additionalCaches.add(writer);
+        final RedisClient shard = shards.getLast();
+        when(shard.set(utf8("inner"), utf8("y"))).thenReturn("OK");
+        when(shard.set(eq(utf8("outer")), any(byte[].class), any(SetParams.class))).thenAnswer(call -> {
+            // A Jedis key preprocessor may re-enter the wrapper before the payload goes on the wire.
+            assertTrue(writer.put("inner", "y", 0));
+            assertArrayEquals(utf8("x"), (byte[]) call.getArgument(1));
+            return "OK";
+        });
+
+        assertTrue(switch (operation) {
+            case "put" -> writer.put("outer", "x", 100);
+            case "add" -> writer.add("outer", "x", 100);
+            case "replace" -> writer.replace("outer", "x", 100);
+            default -> throw new AssertionError(operation);
+        });
     }
 
     @ParameterizedTest

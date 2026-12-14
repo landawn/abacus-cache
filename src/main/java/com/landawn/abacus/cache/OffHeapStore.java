@@ -149,13 +149,10 @@ import com.landawn.abacus.annotation.MayReturnNull;
  *                 return false;
  *             }
  *             try {
- *                 if (!Files.deleteIfExists(file)) {
- *                     // The bytes vanished externally: drop the stale mapping too.
- *                     keyToFile.remove(key);
- *                     return false;
- *                 }
+ *                 boolean removed = Files.deleteIfExists(file);
+ *                 // Drop the index entry even if another process already deleted the file.
  *                 keyToFile.remove(key);
- *                 return true;
+ *                 return removed;
  *             } catch (IOException e) {
  *                 // false means confirmed absent; an operational failure must stay distinguishable.
  *                 throw new UncheckedIOException(file.toString(), e);
@@ -294,14 +291,13 @@ public interface OffHeapStore<K> extends AutoCloseable {
      *
      * <p>This {@code default} implementation does nothing, which is appropriate for stores that hold
      * no resources requiring explicit release. Implementations that open files, mmap regions, or
-     * connections should override it. During normal cache shutdown this is the cache's last cleanup step, so every other
-     * step has already run; an unchecked exception raised here propagates from the cache's
+     * connections should override it. The owning cache attempts all other cleanup steps
+     * before closing the store. An unchecked exception raised here propagates from the cache's
      * {@code close()} (or is attached as a suppressed exception when an earlier cleanup step already
      * failed). If cache construction fails after the cache's native memory was allocated, the cache
      * closes the store during its cleanup and attaches a store-close failure to the construction
-     * failure as a suppressed exception; a construction failure before that point (such as an
-     * invalid argument) leaves the store open
-     * and owned by the caller.
+     * failure as a suppressed exception. A construction failure before that point (such as an
+     * invalid argument) leaves the store open and owned by the caller.
      *
      * <p>The method is expected to be idempotent (safe to call more than once). Once closed,
      * implementations that reject subsequent {@code get}/{@code put}/{@code remove} calls should

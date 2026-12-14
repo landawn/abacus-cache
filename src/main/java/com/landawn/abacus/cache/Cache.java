@@ -39,6 +39,8 @@ import com.landawn.abacus.util.u.Optional;
  * underlying operation through the future. Independently submitted operations may execute in any order.
  * Wait for a write to complete before submitting a read that depends on it. A task
  * receives the original key and value references, so keep them stable while it runs.
+ * Cancelling the future can leave a started operation running. A write or removal
+ * may still take effect even if cancellation succeeds.
  * Avoid waiting for nested asynchronous cache calls from these workers. If all workers
  * block, queued operations cannot start.
  *
@@ -338,16 +340,14 @@ public interface Cache<K, V> {
     /**
      * Returns whether the cache contains an entry for the specified key.
      *
-     * <p><b>Behavior:</b>
-     * <ul>
-     * <li>Returns {@code true} if the implementation currently considers the key present</li>
-     * <li>Returns {@code false} if the key does not exist</li>
-     * <li>Whether the call updates access time / LRU ordering / idle counters is implementation-defined</li>
-     * <li>Whether expired-but-not-yet-evicted entries are visible here is implementation-defined</li>
-     * <li>Whether the call is side-effect-free is implementation-defined: some implementations
-     *     (e.g. {@link LocalCache}) reclaim an expired entry they encounter here, so a probe can
-     *     change {@link #size()}</li>
-     * </ul>
+     * <p>If you need the value, call {@link #get(Object)} once. A separate probe can
+     * double the work and the entry can change between calls. {@link DistributedCache}
+     * performs a full read, including deserialization, and can return {@code false} for
+     * a suppressed failure or an open circuit breaker.
+     *
+     * <p>Access time, eviction order and the visibility of expired entries depend on
+     * the backend. For example, the default {@link LocalCache} pool reclaims an expired
+     * entry during a probe, which can reduce {@link #size()}.
      *
      * <p><b>Usage Examples:</b>
      * <pre>{@code
@@ -535,9 +535,9 @@ public interface Cache<K, V> {
 
     /**
      * Returns a set of the keys currently in the cache.
-     * Whether the returned set is a live view or a snapshot, whether it includes
-     * expired-but-not-yet-evicted entries, and the cost of producing it are all
-     * implementation-defined.
+     * {@link LocalCache} and the built-in off-heap caches return detached sets that can
+     * include expired entries awaiting eviction. A concurrent change may or may not
+     * appear in the result. Other implementations may return a live view.
      *
      * <p><b>Usage Examples:</b>
      * <pre>{@code
@@ -546,17 +546,17 @@ public interface Cache<K, V> {
      * Set<String> keys = cache.keySet();
      * keys.forEach(key -> System.out.println("Cached key: " + key));
      *
-     * // The returned Set may be a snapshot, an unmodifiable set, or a live view. Copy it before
-     * // traversing while invalidating entries, and call remove() on the cache itself.
-     * Set.copyOf(cache.keySet()).stream()
+     * // This local cache returned a snapshot. Remove entries through the cache.
+     * keys.stream()
      *     .filter(key -> key.startsWith("temp:"))
      *     .forEach(cache::remove);
      * }</pre>
      *
-     * @return a set of cache keys; whether expired entries are included is implementation-defined
-     * @throws IllegalStateException if the cache has been closed
-     * @throws UnsupportedOperationException if the operation is not supported by this implementation
-     *         (e.g., {@link DistributedCache} and {@link Ehcache} always throw it)
+     * @return a set of cache keys, possibly including expired entries
+     * @throws IllegalStateException if the operation is supported and the cache has been closed
+     * @throws UnsupportedOperationException if the implementation does not support key enumeration.
+     *         {@link CaffeineCache}, {@link DistributedCache} and {@link Ehcache} always throw it,
+     *         including after shutdown
      * @see #size()
      * @see #containsKey(Object)
      */

@@ -54,8 +54,12 @@ import com.landawn.abacus.util.Strings;
  * <pre>{@code
  * DistributedCache<String, User> users = CacheFactory.createDistributedCache(
  *         new JRedis<User>("localhost:6379"), "users:", 10, 500);
- * users.put("123", user, 3_600_000L, 0);
- * User cached = users.getOrNull("123");
+ * try {
+ *     users.put("123", user, 3_600_000L, 0);
+ *     User cached = users.getOrNull("123");
+ * } finally {
+ *     users.close();
+ * }
  * }</pre>
  *
  * @param <K> the type of keys used to identify cache entries
@@ -254,13 +258,20 @@ public class DistributedCache<K, V> extends AbstractCache<K, V> {
      * only while the thread is still interrupted. A socket timeout counts as a backend failure.
      * {@link Error}s propagate unchanged.
      *
+     * <p><b>Usage Examples:</b>
+     * <pre>{@code
+     * String color = cache.getOrNull("theme");   // returns null on a miss or a suppressed read failure
+     * if (color == null) {
+     *     color = "blue";
+     * }
+     * }</pre>
+     *
      * @param key the cache key, must not be {@code null}
      * @return the cached value, or {@code null} if not found, expired, evicted, circuit breaker is open, or on error
      * @throws IllegalStateException if the cache has been closed
-     * @throws IllegalArgumentException if the key is null or its string representation is null or contains
-     *         an unpaired UTF-16 surrogate (validated locally by the null check and
-     *         {@link #generateKey(Object)} before the circuit breaker is consulted, so these are thrown even
-     *         while the circuit is open), or if the request reaches the underlying client and the client rejects the
+     * @throws IllegalArgumentException if the key is null, or its string representation or the key returned by
+     *         {@link #generateKey(Object)} is null or contains an unpaired UTF-16 surrogate. These checks apply
+     *         even while the circuit is open. Also thrown if the request reaches the client and it rejects the
      *         generated cache key (e.g. it exceeds Memcached's 250-byte key limit after prefixing
      *         and Base64 expansion); such validation errors are rethrown and do not affect the circuit
      *         breaker state
@@ -277,7 +288,7 @@ public class DistributedCache<K, V> extends AbstractCache<K, V> {
         // Subclasses can add validation in generateKey(). Run that hook before the circuit
         // check, but avoid allocating encoded keys on the built-in fail-fast path.
         final boolean defaultKeyGeneration = getClass() == DistributedCache.class;
-        final String keyString = defaultKeyGeneration ? toValidatedKeyString(key) : generateKey(N.checkArgNotNull(key, cs.key));
+        final String keyString = defaultKeyGeneration ? toValidatedKeyString(key) : checkedGeneratedKey(key);
         // A key's toString or a routing override may have closed the cache. Keep this
         // outside the read-failure handler so that shutdown cannot become a cache miss.
         final DistributedCacheClient<V> currentClient = openClient();
@@ -433,6 +444,11 @@ public class DistributedCache<K, V> extends AbstractCache<K, V> {
      * the client. Use {@link LocalCache} if entries must also expire after inactivity.
      * Writes proceed even with an open read circuit and leave its state unchanged.
      *
+     * <p><b>Usage Examples:</b>
+     * <pre>{@code
+     * cache.put("theme", "blue", 60_000, 5_000);   // sends a one-minute TTL and ignores the idle timeout
+     * }</pre>
+     *
      * @param key the cache key, must not be {@code null}
      * @param value the value to cache (null handling depends on underlying cache client implementation)
      * @param liveTime the time-to-live in milliseconds (0 or negative for no expiration)
@@ -440,8 +456,8 @@ public class DistributedCache<K, V> extends AbstractCache<K, V> {
      * @return {@code true} if the operation was successful, {@code false} otherwise (as reported
      *         by the underlying cache client)
      * @throws IllegalStateException if the cache has been closed
-     * @throws IllegalArgumentException if the key is null, its string representation is null or contains an
-     *         unpaired UTF-16 surrogate, if the underlying client rejects the generated
+     * @throws IllegalArgumentException if the key is null, its string representation or the generated key
+     *         is null or contains an unpaired UTF-16 surrogate, if the underlying client rejects the generated
      *         cache key (e.g. it exceeds Memcached's 250-byte key limit after prefixing and Base64
      *         expansion), if the underlying client rejects {@code value} (the bundled {@code SpyMemcached}
      *         client rejects a {@code null} value while spymemcached's stock {@code SerializingTranscoder} is
@@ -467,9 +483,7 @@ public class DistributedCache<K, V> extends AbstractCache<K, V> {
             throws IllegalStateException, IllegalArgumentException, UnsupportedOperationException, RuntimeException, StackOverflowError {
         openClient();
 
-        N.checkArgNotNull(key, cs.key);
-
-        final String cacheKey = generateKey(key);
+        final String cacheKey = checkedGeneratedKey(key);
         return openClient().put(cacheKey, value, liveTime);
     }
 
@@ -477,10 +491,15 @@ public class DistributedCache<K, V> extends AbstractCache<K, V> {
      * Invalidates a single key. A missing entry is harmless. The client's deletion result
      * is discarded and any exception propagates without affecting the read circuit.
      *
+     * <p><b>Usage Examples:</b>
+     * <pre>{@code
+     * cache.remove("theme");   // invalidates only the generated key, even with an open read circuit
+     * }</pre>
+     *
      * @param key the cache key, must not be {@code null}
      * @throws IllegalStateException if the cache has been closed
-     * @throws IllegalArgumentException if the key is null, its string representation is null or contains an
-     *         unpaired UTF-16 surrogate, or the underlying client rejects the
+     * @throws IllegalArgumentException if the key is null, its string representation or the generated key
+     *         is null or contains an unpaired UTF-16 surrogate, or the underlying client rejects the
      *         generated key (for example, because it exceeds Memcached's key-length limit)
      * @throws UnsupportedOperationException if the underlying client implements neither
      *         {@link DistributedCacheClient#remove(String)} nor its deprecated {@code delete} alias
@@ -494,9 +513,7 @@ public class DistributedCache<K, V> extends AbstractCache<K, V> {
     public void remove(final K key) throws IllegalStateException, IllegalArgumentException, UnsupportedOperationException, RuntimeException {
         openClient();
 
-        N.checkArgNotNull(key, cs.key);
-
-        final String cacheKey = generateKey(key);
+        final String cacheKey = checkedGeneratedKey(key);
         openClient().remove(cacheKey);
     }
 
@@ -504,6 +521,13 @@ public class DistributedCache<K, V> extends AbstractCache<K, V> {
      * Performs a full read and tests for a non-null value. This also returns {@code false}
      * for a suppressed failure, an open circuit, or a cached null. If the value is needed,
      * call {@link #getOrNull(Object)} once to avoid a second network request.
+     *
+     * <p><b>Usage Examples:</b>
+     * <pre>{@code
+     * // With a Redis client that stores null as an empty payload
+     * cache.put("theme", null);     // stores an entry
+     * cache.containsKey("theme");   // returns false because the decoded value is null
+     * }</pre>
      *
      * @param key the cache key, must not be {@code null}
      * @return {@code true} if the key exists and has a non-null value, {@code false} otherwise,
@@ -524,6 +548,11 @@ public class DistributedCache<K, V> extends AbstractCache<K, V> {
      * Key enumeration is unsupported. The client API cannot list keys in a single
      * wrapper's namespace.
      *
+     * <p><b>Usage Examples:</b>
+     * <pre>{@code
+     * cache.keySet();   // throws UnsupportedOperationException even with a key prefix
+     * }</pre>
+     *
      * @return this method never returns normally; it always throws
      * @throws UnsupportedOperationException always thrown for distributed caches
      * @see #size()
@@ -538,6 +567,11 @@ public class DistributedCache<K, V> extends AbstractCache<K, V> {
     /**
      * Entry counting is unsupported. A server-wide count would include other namespaces
      * and cannot be obtained consistently across all supported backends.
+     *
+     * <p><b>Usage Examples:</b>
+     * <pre>{@code
+     * cache.size();   // throws UnsupportedOperationException even on an empty server
+     * }</pre>
      *
      * @return this method never returns normally; it always throws
      * @throws UnsupportedOperationException always thrown for distributed caches
@@ -556,6 +590,12 @@ public class DistributedCache<K, V> extends AbstractCache<K, V> {
      * server, every database on each standalone Redis shard, or every Redis Cluster primary.
      * Some servers may already have cleared their data when another one fails. To invalidate
      * specific entries on a shared backend use {@link #remove(Object)}.
+     *
+     * <p><b>Usage Examples:</b>
+     * <pre>{@code
+     * // Use a dedicated test backend. A prefix does not restrict the flush.
+     * testCache.clear();   // requests a server-wide flush
+     * }</pre>
      *
      * @throws IllegalStateException if the cache has been closed or a Memcached server
      *         reports an unsuccessful flush
@@ -586,6 +626,12 @@ public class DistributedCache<K, V> extends AbstractCache<K, V> {
      *
      * <p>Close shared clients during application shutdown. In particular, the bundled
      * {@link SpyMemcached} uses a non-daemon I/O thread that can otherwise keep the JVM alive.
+     *
+     * <p><b>Usage Examples:</b>
+     * <pre>{@code
+     * cache.close();          // disconnects the client and leaves remote entries in place
+     * cache.getOrNull("k");   // throws IllegalStateException
+     * }</pre>
      *
      * @throws Error if the underlying client's {@link DistributedCacheClient#disconnect()} throws an {@link Error}
      * @see DistributedCacheClient#disconnect()
@@ -619,6 +665,12 @@ public class DistributedCache<K, V> extends AbstractCache<K, V> {
      * Reports whether shutdown has begun. A true result can precede completion of
      * {@link DistributedCacheClient#disconnect()}.
      *
+     * <p><b>Usage Examples:</b>
+     * <pre>{@code
+     * cache.close();      // starts permanent shutdown
+     * cache.isClosed();   // returns true even if the client failed to disconnect
+     * }</pre>
+     *
      * @return {@code true} if {@link #close()} has been called, {@code false} otherwise
      * @see #close()
      */
@@ -639,6 +691,11 @@ public class DistributedCache<K, V> extends AbstractCache<K, V> {
      * An empty string uses {@value #EMPTY_KEY_MARKER}, which cannot occur in standard Base64.
      * The prefix is prepended verbatim.
      *
+     * <p>Overrides must return a non-null key that can be encoded as UTF-8. Data operations
+     * check string inputs before calling an override and validate its result even when the
+     * read circuit is open. An override that accepts other key types is responsible for
+     * validating its own conversion of those keys.
+     *
      * @param key the original key, must not be null
      * @return the prefixed and Base64-encoded cache key suitable for distributed cache systems; an
      *         empty encoded key part is represented by {@value #EMPTY_KEY_MARKER}
@@ -651,6 +708,23 @@ public class DistributedCache<K, V> extends AbstractCache<K, V> {
      */
     protected String generateKey(final K key) throws IllegalArgumentException, RuntimeException {
         return encodeValidatedKey(toValidatedKeyString(key));
+    }
+
+    private String checkedGeneratedKey(final K key) {
+        if (getClass() == DistributedCache.class) {
+            return generateKey(key);
+        }
+
+        // Check both sides of an override. Converting malformed UTF-16 to bytes can
+        // silently replace it with '?', so checking the generated key alone is too late.
+        if (key instanceof final String text) {
+            AbstractDistributedCacheClient.checkUtf8Key(text);
+        } else {
+            N.checkArgNotNull(key, cs.key);
+        }
+        final String generated = generateKey(key);
+        AbstractDistributedCacheClient.checkUtf8Key(generated);
+        return generated;
     }
 
     private String toValidatedKeyString(final K key) {

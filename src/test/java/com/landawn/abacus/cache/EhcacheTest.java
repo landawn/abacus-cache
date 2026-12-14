@@ -401,6 +401,27 @@ class EhcacheTest {
     }
 
     @Test
+    void conditionalOperationsCanLoadMissingKeysBeforeComparingOrWriting() {
+        final RecordingWriter loader = new RecordingWriter(0);
+        try (CacheManager manager = CacheManagerBuilder.newCacheManagerBuilder().build(true)) {
+            final Ehcache<String, String> cache = new Ehcache<>(manager.createCache("conditional", heapConfig().withLoaderWriter(loader)));
+            try {
+                assertEquals("loaded-a", cache.replace("a", "replacement"));
+                assertTrue(cache.replace("b", "loaded-b", "replacement"));
+                assertTrue(cache.remove("c", "loaded-c"));
+                assertFalse(cache.remove("d", "different"));
+                assertEquals("replacement", cache.getOrNull("a"));
+                assertEquals("replacement", cache.getOrNull("b"));
+                assertFalse(cache.containsKey("c"));
+                assertTrue(cache.containsKey("d"), "a mismatch can leave the loaded value in the cache");
+                assertEquals(List.of("delete c", "load a", "load b", "load c", "load d", "write a", "write b"), loader.sortedCalls());
+            } finally {
+                cache.close();
+            }
+        }
+    }
+
+    @Test
     void putIfAbsentNullKey() {
         final CacheManager cm = CacheManagerBuilder.newCacheManagerBuilder().build(true);
         try {
@@ -720,6 +741,29 @@ class EhcacheTest {
         } finally {
             cacheManager.close();
         }
+    }
+
+    @Test
+    @SuppressWarnings("unchecked")
+    void ownedDelegateCleanupFailureKeepsTheCallersPendingInterrupt() {
+        final org.ehcache.UserManagedCache<String, String> delegate = mock(org.ehcache.UserManagedCache.class);
+        final Ehcache<String, String> cache = new Ehcache<>(delegate, true);
+        final IllegalStateException failure = new IllegalStateException("failed to close");
+        org.mockito.Mockito.doAnswer(call -> {
+            Thread.interrupted();
+            throw failure;
+        }).when(delegate).close();
+
+        Thread.currentThread().interrupt();
+        try {
+            assertSame(failure, assertThrows(IllegalStateException.class, cache::close));
+            assertTrue(Thread.currentThread().isInterrupted());
+        } finally {
+            Thread.interrupted();
+        }
+        assertTrue(cache.isClosed());
+        cache.close();
+        verify(delegate).close();
     }
 
     @Test

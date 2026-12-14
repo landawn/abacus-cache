@@ -36,10 +36,13 @@ import com.landawn.abacus.util.TypeAttrParser;
  * local capacity counts entries. Retain caches for reuse and call {@link Cache#close()}
  * when their owning component shuts down. See each factory for ownership of supplied resources.
  *
- * <pre>{@code
- * LocalCache<String, User> local = CacheFactory.createLocalCache(1000, 60_000);
- * Cache<String, User> remote = CacheFactory.createCache("Redis(localhost:6379,users:,5000)");
- * }</pre>
+ * <p>Choose a factory according to the resources the cache should own.
+ * <ul>
+ * <li>Local caches close the underlying pool, including one supplied by the caller.</li>
+ * <li>Off-heap caches release their native memory. Budget heap space for keys and metadata too.</li>
+ * <li>The Caffeine and Ehcache factories leave the supplied delegate under caller control.</li>
+ * <li>Distributed caches disconnect their client. Server entries keep their existing expiration.</li>
+ * </ul>
  *
  * @see LocalCache
  * @see OffHeapCache
@@ -65,6 +68,16 @@ public final class CacheFactory {
      * expired entries. A value of 0 disables the periodic eviction scan; entries can
      * still be lazily evicted when accessed.
      *
+     * <pre>{@code
+     * LocalCache<String, String> cache = CacheFactory.createLocalCache(1000, 60_000);
+     * try {
+     *     cache.put("color", "blue");     // uses the default lifetime and idle timeout
+     *     cache.getOrNull("color");       // returns "blue"
+     * } finally {
+     *     cache.close();                  // releases the pool and stops periodic eviction
+     * }
+     * }</pre>
+     *
      * @param <K> the type of keys maintained by the cache
      * @param <V> the type of cached values
      * @param capacity the maximum number of entries the cache can hold (must be positive)
@@ -85,6 +98,16 @@ public final class CacheFactory {
      * Creates a local cache with configurable expiration and periodic maintenance. An entry
      * expires when its age or time since last access exceeds the corresponding limit.
      * Both limits can be disabled independently.
+     *
+     * <p><b>Usage Examples:</b>
+     * <pre>{@code
+     * LocalCache<String, String> cache = CacheFactory.createLocalCache(128, 0, 60_000, 5_000);
+     * try {
+     *     cache.put("theme", "blue");   // expires at one minute or after five idle seconds, whichever comes first
+     * } finally {
+     *     cache.close();                // closes the local pool
+     * }
+     * }</pre>
      *
      * @param <K> the type of keys maintained by the cache
      * @param <V> the type of cached values
@@ -109,6 +132,13 @@ public final class CacheFactory {
      * framework default TTL ({@link Cache#DEFAULT_LIVE_TIME}) and idle time ({@link Cache#DEFAULT_MAX_IDLE_TIME}).
      * Closing the returned cache closes this pool. Give it a dedicated pool.
      *
+     * <p><b>Usage Examples:</b>
+     * <pre>{@code
+     * LocalCache<String, String> cache = CacheFactory.createLocalCache(pool);
+     * cache.close();     // closes the supplied pool
+     * pool.isClosed();   // returns true
+     * }</pre>
+     *
      * @param <K> the type of keys maintained by the cache
      * @param <V> the type of cached values
      * @param pool the pre-configured KeyedObjectPool to use for managing cache entries (must not be null)
@@ -123,6 +153,16 @@ public final class CacheFactory {
     /**
      * Uses the supplied pool for all storage, capacity and maintenance decisions.
      * Closing the returned cache closes this pool. Give it a dedicated pool.
+     *
+     * <p><b>Usage Examples:</b>
+     * <pre>{@code
+     * LocalCache<String, String> cache = CacheFactory.createLocalCache(pool, 0, 30_000);
+     * try {
+     *     cache.put("theme", "blue");   // uses only a 30-second idle timeout
+     * } finally {
+     *     cache.close();                // releases the supplied pool
+     * }
+     * }</pre>
      *
      * @param <K> the type of keys maintained by the cache
      * @param <V> the type of cached values
@@ -148,6 +188,16 @@ public final class CacheFactory {
      * (see {@link OffHeapCache}); for the {@code java.lang.foreign} (Foreign Function &amp; Memory) backend,
      * which needs no such flag, use {@link #createForeignMemoryOffHeapCache(int)}.
      *
+     * <p><b>Usage Examples:</b>
+     * <pre>{@code
+     * OffHeapCache<String, byte[]> cache = CacheFactory.createOffHeapCache(16);
+     * try {
+     *     cache.stats().allocatedMemory();   // returns 16_777_216 bytes
+     * } finally {
+     *     cache.close();                     // releases the native region
+     * }
+     * }</pre>
+     *
      * @param <K> the type of keys maintained by the cache
      * @param <V> the type of cached values
      * @param capacityInMB the number of 1 MiB segments to allocate
@@ -172,6 +222,16 @@ public final class CacheFactory {
      * using the framework default TTL ({@link Cache#DEFAULT_LIVE_TIME}) and idle time
      * ({@link Cache#DEFAULT_MAX_IDLE_TIME}).
      *
+     * <p><b>Usage Examples:</b>
+     * <pre>{@code
+     * OffHeapCache<String, byte[]> cache = CacheFactory.createOffHeapCache(16, 0);
+     * try {
+     *     cache.put("index", bytes);   // uses default expiration even with periodic scanning disabled
+     * } finally {
+     *     cache.close();               // releases the native region
+     * }
+     * }</pre>
+     *
      * @param <K> the type of keys maintained by the cache
      * @param <V> the type of cached values
      * @param capacityInMB the number of 1 MiB segments to allocate
@@ -195,6 +255,16 @@ public final class CacheFactory {
     /**
      * Creates a new {@link OffHeapCache} with fully customized off-heap capacity, eviction delay,
      * and default expiration behavior.
+     *
+     * <p><b>Usage Examples:</b>
+     * <pre>{@code
+     * OffHeapCache<String, byte[]> cache = CacheFactory.createOffHeapCache(16, 5_000, 60_000, 0);
+     * try {
+     *     cache.put("index", bytes);   // expires after a minute, independent of access
+     * } finally {
+     *     cache.close();               // cancels maintenance and frees native memory
+     * }
+     * }</pre>
      *
      * @param <K> the type of keys maintained by the cache
      * @param <V> the type of cached values
@@ -224,6 +294,16 @@ public final class CacheFactory {
      * {@link #createOffHeapCache(int)}. The arena is zero-filled at construction.
      * Use {@link ForeignMemoryOffHeapCache#builder()} to configure serialization or a secondary store.
      *
+     * <p><b>Usage Examples:</b>
+     * <pre>{@code
+     * ForeignMemoryOffHeapCache<String, byte[]> cache = CacheFactory.createForeignMemoryOffHeapCache(16);
+     * try {
+     *     cache.stats().allocatedMemory();   // returns 16_777_216 bytes
+     * } finally {
+     *     cache.close();                     // closes the shared arena
+     * }
+     * }</pre>
+     *
      * @param <K> the key type
      * @param <V> the value type
      * @param capacityInMB the number of 1 MiB segments to allocate
@@ -245,6 +325,16 @@ public final class CacheFactory {
      * Creates a foreign-memory cache with a custom maintenance interval and the same
      * expiration defaults as {@link #createForeignMemoryOffHeapCache(int)}.
      *
+     * <p><b>Usage Examples:</b>
+     * <pre>{@code
+     * ForeignMemoryOffHeapCache<String, byte[]> cache = CacheFactory.createForeignMemoryOffHeapCache(16, 0);
+     * try {
+     *     cache.getOrNull("index");   // checks expiry on access even with periodic scanning disabled
+     * } finally {
+     *     cache.close();              // closes the shared arena
+     * }
+     * }</pre>
+     *
      * @param <K> the key type
      * @param <V> the value type
      * @param capacityInMB the number of 1 MiB segments to allocate
@@ -265,6 +355,16 @@ public final class CacheFactory {
     /**
      * Creates a foreign-memory cache with explicit maintenance and expiration settings.
      * Disabling maintenance still allows expiry on access and eviction under memory pressure.
+     *
+     * <p><b>Usage Examples:</b>
+     * <pre>{@code
+     * ForeignMemoryOffHeapCache<String, byte[]> cache = CacheFactory.createForeignMemoryOffHeapCache(16, 5_000, 0, 60_000);
+     * try {
+     *     cache.put("index", bytes);   // expires after one idle minute, with no absolute lifetime limit
+     * } finally {
+     *     cache.close();               // cancels maintenance and closes the arena
+     * }
+     * }</pre>
      *
      * @param <K> the key type
      * @param <V> the value type
@@ -299,8 +399,9 @@ public final class CacheFactory {
      * <p><b>Usage Examples:</b>
      * <pre>{@code
      * com.github.benmanes.caffeine.cache.Cache<String, User> delegate =
-     *         com.github.benmanes.caffeine.cache.Caffeine.newBuilder().maximumSize(1000).recordStats().build();
+     *         com.github.benmanes.caffeine.cache.Caffeine.newBuilder().maximumSize(1000).recordStats().build();   // enables hit and miss counts
      * CaffeineCache<String, User> cache = CacheFactory.createCaffeineCache(delegate);
+     * cache.close();   // the owner can still use the delegate
      * }</pre>
      *
      * @param <K> the type of keys maintained by the cache
@@ -344,6 +445,16 @@ public final class CacheFactory {
      * The read circuit opens after 100 consecutive failures with a retry delay of 1,000 ms.
      * Closing the returned cache disconnects the client.
      *
+     * <p><b>Usage Examples:</b>
+     * <pre>{@code
+     * DistributedCache<String, String> cache = CacheFactory.createDistributedCache(client);
+     * try {
+     *     cache.getOrNull("abc");   // sends "YWJj" when the read circuit is closed
+     * } finally {
+     *     cache.close();            // disconnects the supplied client
+     * }
+     * }</pre>
+     *
      * @param <K> the type of keys maintained by the cache
      * @param <V> the type of cached values
      * @param client the distributed cache client to wrap (must not be null)
@@ -363,6 +474,16 @@ public final class CacheFactory {
      * {@code "users:"}. A prefix does not limit the scope of {@link DistributedCache#clear()}.
      *
      * <p>Only successful construction transfers ownership. Closing the cache disconnects the client.
+     *
+     * <p><b>Usage Examples:</b>
+     * <pre>{@code
+     * DistributedCache<String, String> cache = CacheFactory.createDistributedCache(client, "colors:");
+     * try {
+     *     cache.remove("abc");   // removes the entry for "colors:YWJj"
+     * } finally {
+     *     cache.close();         // disconnects the supplied client
+     * }
+     * }</pre>
      *
      * @param <K> the type of keys maintained by the cache
      * @param <V> the type of cached values
@@ -389,7 +510,12 @@ public final class CacheFactory {
      *
      * <pre>{@code
      * DistributedCache<String, User> users = CacheFactory.createDistributedCache(
-     *         new JRedis<User>("localhost:6379"), "users:", 50, 2000);
+     *         new JRedis<User>("localhost:6379"), "users:", 50, 2000);   // probe again after 2 seconds
+     * try {
+     *     users.getOrNull("123");   // returns null on a miss or a suppressed read failure
+     * } finally {
+     *     users.close();            // disconnects the owned Redis client
+     * }
      * }</pre>
      *
      * @param <K> the type of keys maintained by the cache
@@ -417,6 +543,16 @@ public final class CacheFactory {
      * Wraps a client with a configurable read circuit breaker and default entry time-to-live.
      *
      * <p>Only successful construction transfers ownership. Closing the cache disconnects the client.
+     *
+     * <p><b>Usage Examples:</b>
+     * <pre>{@code
+     * DistributedCache<String, String> cache = CacheFactory.createDistributedCache(client, "colors:", 3, 2_000, 60_000);
+     * try {
+     *     cache.put("theme", "blue");   // sends the default lifetime of one minute
+     * } finally {
+     *     cache.close();                // leaves stored entries to expire on the server
+     * }
+     * }</pre>
      *
      * @param <K> the type of keys maintained by the cache
      * @param <V> the type of cached values
@@ -450,37 +586,51 @@ public final class CacheFactory {
      * around IPv6 literals. In Memcached and standalone Redis specifications, a comma starts
      * the next argument, so a second address after a comma becomes the prefix.
      *
+     * <p>The Memcached provider uses {@link SpyMemcached}'s default redistribution policy.
+     * With several servers, an immediate read can miss a write sent to an alternate while
+     * the primary was connecting. To keep single-key operations on the primary, pass a
+     * {@link SpyMemcached} configured with {@code FailureMode.Retry} to
+     * {@link #createDistributedCache(DistributedCacheClient)}.
+     *
      * <pre>{@code
-     * CacheFactory.createCache("Memcached(host1:11211 host2:11211,users:)");
-     * CacheFactory.createCache("Redis(localhost:6379,5000)");
-     * CacheFactory.createCache("Redis(localhost:6379,123,5000)");
-     * CacheFactory.createCache("RedisCluster(host1:7000 host2:7000,3000)");
-     * CacheFactory.createCache("RedisCluster(host1:7000,host2:7000,users:,3000)");
-     * CacheFactory.createCache("com.example.Caches.CustomCache(a,b)");
+     * String provider = "Memcached(host1:11211 host2:11211,users:)";
+     * Cache<String, User> users = CacheFactory.createCache(provider);
+     * try {
+     *     users.getOrNull("123");   // reads a key in the users: namespace
+     * } finally {
+     *     users.close();            // stops the client's I/O thread
+     * }
      * }</pre>
      *
      * <p>A lone option containing decimal digits and an optional sign is a timeout in milliseconds.
-     * To use a numeric prefix, supply the timeout explicitly. The default is {@value DistributedCacheClient#DEFAULT_TIMEOUT} ms.
+     * For example, {@code Redis(localhost:6379,5000)} sets a timeout. Supply a timeout after
+     * a numeric prefix, as in {@code Redis(localhost:6379,123,5000)}. The default timeout is
+     * {@value DistributedCacheClient#DEFAULT_TIMEOUT} ms.
      * Timeouts must be positive, with a maximum of {@link Integer#MAX_VALUE} for Redis clients.
      * Redis applies the timeout separately to waiting for a connection, connecting and socket reads.
      *
      * <p>Redis Cluster also accepts consecutive comma-separated seed endpoints. The first
      * non-endpoint ends the seed list. Additional seeds must have a valid canonical port (without
      * leading zeros) and a hostname, a dotted-quad IPv4 address without zero padding, or a
-     * bracketed IPv6 literal. An additional host consisting only of digits and dots must be a full
+     * bracketed IPv6 literal. An IPv6 zone such as {@code %eth0} may follow the address
+     * inside the brackets. URI separators such as {@code ?}, {@code #} and {@code @}
+     * are invalid in the zone. An additional host consisting only of digits and dots must be a full
      * IPv4 address without a trailing dot. Other numeric forms, such as {@code 127.1:7000},
      * {@code 10.1.2.3.:7000}, or {@code tenant:001}, are interpreted as prefixes. Group servers in
      * the first argument to pass their addresses directly to the client. A final numeric option
      * immediately after an additional seed is ambiguous. For example, in
      * {@code RedisCluster(host:7000,tenant:1,1000)} the middle argument could be a seed or a
-     * prefix. Group all seeds in the first argument, or use a prefix such as {@code tenant:1:}.
+     * prefix. Group all seeds in the first argument, as in
+     * {@code RedisCluster(host1:7000 host2:7000,3000)}, or supply a distinct prefix as in
+     * {@code RedisCluster(host1:7000,host2:7000,users:,3000)}.
      *
      * <p>For a custom implementation supply its full binary or canonical class name. The class
      * is loaded without initialization, first by the library loader and then, if necessary, by
      * the thread context loader. It must be a concrete top-level or static nested {@link Cache}.
      * {@link TypeAttrParser} passes generic type arguments as leading strings, followed by a
      * string per constructor argument or one array of argument strings. Use empty parentheses
-     * or a bare class name to invoke a no-argument constructor.
+     * or a bare class name to invoke a no-argument constructor. The specification
+     * {@code com.example.Caches.CustomCache(a,b)} passes two arguments to a custom cache.
      *
      * @param <K> the type of keys maintained by the cache
      * @param <V> the type of cached values
@@ -498,9 +648,9 @@ public final class CacheFactory {
      *         constructor propagates as is; a checked exception or an {@link Error} (including a
      *         {@link LinkageError} raised while the constructor body runs) arrives wrapped in a
      *         {@code RuntimeException} whose cause is the original
-     * @throws ExceptionInInitializerError if the custom cache class's static initializer, which first runs
-     *         when the validated class is instantiated, throws (later attempts in the same JVM then fail with
-     *         {@link NoClassDefFoundError}); unlike an Error thrown by the constructor body, it propagates unwrapped
+     * @throws ExceptionInInitializerError if initialization of the custom cache class throws an exception.
+     *         An {@link Error} raised by a static initializer propagates directly. After either failure,
+     *         further attempts to initialize that class fail with {@link NoClassDefFoundError}
      * @see #createDistributedCache(DistributedCacheClient)
      * @see #createDistributedCache(DistributedCacheClient, String)
      * @see #createLocalCache(int, long)
@@ -609,11 +759,7 @@ public final class CacheFactory {
             try {
                 return forNameWithoutInitializing(className, contextClassLoader);
             } catch (final ClassNotFoundException contextFailure) {
-                // Custom/layered class loaders are allowed to reuse exception instances.
-                // Guard against Throwable's illegal self-suppression edge case.
-                if (contextFailure != primaryFailure) {
-                    primaryFailure.addSuppressed(contextFailure);
-                }
+                CacheCleanup.suppressOnce(primaryFailure, contextFailure);
             }
         }
 
@@ -640,22 +786,19 @@ public final class CacheFactory {
             // nested class while resolution went through ClassUtil.forName, and TypeAttrParser itself
             // normalizes "Owner<...>.Member" to the dotted "Owner.Member". Retry with the rightmost
             // remaining '.' turned into '$', innermost nesting level first, as ClassUtil.forName does.
-            String binaryName = className;
-            int lastPeriodIndex;
-
-            while ((lastPeriodIndex = binaryName.lastIndexOf('.')) > 0) {
-                binaryName = binaryName.substring(0, lastPeriodIndex) + '$' + binaryName.substring(lastPeriodIndex + 1);
+            final StringBuilder binaryName = new StringBuilder(className);
+            for (int dot = className.lastIndexOf('.'); dot > 0; dot = className.lastIndexOf('.', dot - 1)) {
+                binaryName.setCharAt(dot, '$');
 
                 try {
-                    return loadWithoutInitializing(binaryName, classLoader);
+                    return loadWithoutInitializing(binaryName.toString(), classLoader);
                 } catch (final ClassNotFoundException retryFailure) {
                     // Try the next enclosing level. A plain miss is expected for every wrong spelling,
                     // but a converted NoClassDefFoundError (which carries a cause) means this spelling
-                    // found a class file that could not be loaded: keep that diagnostic. A custom loader
-                    // may reuse one exception instance for every miss; self-suppression would throw
-                    // IllegalArgumentException and abort the remaining spellings.
-                    if (retryFailure != e && retryFailure.getCause() != null) {
-                        e.addSuppressed(retryFailure);
+                    // found a class file that could not be loaded. A custom loader can reuse a
+                    // failure for several spellings and across subsequent calls.
+                    if (retryFailure.getCause() != null) {
+                        CacheCleanup.suppressOnce(e, retryFailure);
                     }
                 }
             }
@@ -708,30 +851,7 @@ public final class CacheFactory {
         try {
             return new DistributedCache<>(client, keyPrefix);
         } catch (final Throwable e) {
-            // A pending interrupt must survive this cleanup. Disconnecting a Jedis client closes its
-            // connection pools; closing the JVM's last commons-pool2 pool cancels the shared evictor,
-            // whose EvictionTimer.cancel swallows the InterruptedException of its termination wait
-            // and so clears the caller's interrupt status.
-            boolean interrupted = e instanceof InterruptedException || Thread.currentThread().isInterrupted();
-
-            try {
-                client.disconnect();
-            } catch (final Throwable disconnectFailure) {
-                // A client implemented in another JVM language can throw an undeclared
-                // InterruptedException. Preserve the original failure and the interrupt.
-                interrupted |= disconnectFailure instanceof InterruptedException;
-                // Throwable.addSuppressed rejects self-suppression. A VM under severe resource
-                // pressure may reuse an Error instance, so cleanup must never replace the
-                // construction failure with IllegalArgumentException.
-                if (disconnectFailure != e) {
-                    e.addSuppressed(disconnectFailure);
-                }
-            } finally {
-                if (interrupted) {
-                    Thread.currentThread().interrupt();
-                }
-            }
-
+            CacheCleanup.collect(e, client::disconnect);
             throw e;
         }
     }
@@ -796,7 +916,8 @@ public final class CacheFactory {
     static boolean isIpv6Address(final String address) {
         final int len = address.length();
 
-        if (len < 2) {
+        // The longest form has six four-digit groups followed by a dotted-quad IPv4 address.
+        if (len < 2 || len > 45) {
             return false;
         }
 
@@ -915,50 +1036,43 @@ public final class CacheFactory {
         final String endpoint = stripAsciiWhitespace(parameter);
         final int portSeparatorIndex = endpoint.lastIndexOf(':');
 
-        if (portSeparatorIndex <= 0 || portSeparatorIndex == endpoint.length() - 1) {
+        // Use the same port grammar as the client. Misclassifying "tenant:001" as
+        // another seed silently removes the prefix from every key.
+        if (portSeparatorIndex <= 0 || parseRedisPort(endpoint, portSeparatorIndex + 1) < 0) {
             return false;
         }
 
-        // Reject leading zeros on additional seed ports (e.g. "tenant:001" or "host:07000")
-        // so zero-padded tenant/shard key prefixes are not misclassified as seed nodes.
-        if (endpoint.charAt(portSeparatorIndex + 1) == '0') {
-            return false;
+        if (endpoint.charAt(0) == '[') {
+            // Only a complete IPv6 literal makes a seed node. A merely colon-bearing token such as
+            // [a:b:c] is a key prefix; classifying it as a seed would silently drop the namespace.
+            return portSeparatorIndex >= 4 && endpoint.charAt(portSeparatorIndex - 1) == ']'
+                    && isBracketedIpv6Host(endpoint.substring(1, portSeparatorIndex - 1));
+        }
+
+        return isSeedHost(endpoint.substring(0, portSeparatorIndex));
+    }
+
+    /** Parses a canonical decimal port at the end of an endpoint, returning -1 for a non-port. */
+    static int parseRedisPort(final String endpoint, final int start) {
+        final int end = endpoint.length();
+        if (start >= end || end - start > 5 || endpoint.charAt(start) == '0') {
+            return -1;
         }
 
         int port = 0;
-
-        for (int i = portSeparatorIndex + 1; i < endpoint.length(); i++) {
+        for (int i = start; i < end; i++) {
             final char ch = endpoint.charAt(i);
-
             if (ch < '0' || ch > '9') {
-                return false;
+                return -1;
             }
-
-            port = (port * 10) + ch - '0';
-
-            // Check each digit so even an arbitrarily long port cannot overflow.
-            if (port > 65535) {
-                return false;
-            }
+            port = port * 10 + (ch - '0');
         }
 
-        if (port <= 0) {
-            return false;
-        }
+        return port <= 65535 ? port : -1;
+    }
 
-        final String host = endpoint.substring(0, portSeparatorIndex);
-
-        if (host.startsWith("[") || host.endsWith("]")) {
-            if (host.length() < 3 || !host.startsWith("[") || !host.endsWith("]")) {
-                return false;
-            }
-
-            // Only a complete IPv6 literal makes a seed node. A merely colon-bearing token such as
-            // [a:b:c] is a key prefix; classifying it as a seed would silently drop the namespace.
-            return isBracketedIpv6Host(host.substring(1, host.length() - 1));
-        }
-
-        return isSeedHost(host);
+    static boolean isRedisHostDelimiter(final char ch) {
+        return ":[],/\\?#@%".indexOf(ch) >= 0;
     }
 
     /**
@@ -976,7 +1090,9 @@ public final class CacheFactory {
             for (int i = zoneIndex + 1; i < literal.length(); i++) {
                 final char ch = literal.charAt(i);
 
-                if (ch <= ' ' || ch >= 127 || ch == ',' || ch == '[' || ch == ']' || ch == ':' || ch == '%' || ch == '/') {
+                // A zone is part of the host. Reject the same URI and list separators
+                // as in an unbracketed hostname, including for additional cluster seeds.
+                if (ch <= ' ' || ch >= 127 || isRedisHostDelimiter(ch)) {
                     return false;
                 }
             }

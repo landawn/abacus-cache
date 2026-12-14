@@ -21,18 +21,21 @@ import java.util.concurrent.Future;
 import java.util.concurrent.TimeUnit;
 
 import org.apache.logging.log4j.Level;
-import org.apache.logging.log4j.core.config.Configurator;
 import org.junit.jupiter.api.AfterAll;
 import org.junit.jupiter.api.BeforeAll;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.api.parallel.ResourceLock;
+
+import com.landawn.abacus.LogCapture;
+
+import net.spy.memcached.FailureMode;
 
 class DistributedCacheIT {
 
     private static final String SERVER_URL = com.landawn.abacus.cache.MemcachedTestSupport.serverUrl();
-    private static final String DISTRIBUTED_CACHE_LOGGER = "com.landawn.abacus.cache.DistributedCache";
 
-    /** Long-lived client used only to flush the server between tests and to host constructor-validation. */
+    /** Long-lived client used only to flush the servers between tests. */
     private static SpyMemcached<String> flushClient;
 
     @BeforeAll
@@ -125,14 +128,11 @@ class DistributedCacheIT {
         }
     }
 
-    /**
-     * A read failure is swallowed (treated as a cache miss) and logged at debug. Raising the logger
-     * level to DEBUG exercises the debug-logging line inside the read-failure catch block.
-     */
     @Test
+    @ResourceLock(LogCapture.RESOURCE)
     void getOrNullReadFailureLoggedAtDebug() {
-        Configurator.setLevel(DISTRIBUTED_CACHE_LOGGER, Level.DEBUG);
-        try {
+        // Restore the original configuration so a later test can capture the same logger.
+        try (LogCapture logs = new LogCapture(DistributedCache.class, Level.DEBUG)) {
             final SpyMemcached<String> client = newClient();
             // High threshold + long retry window so the breaker stays closed and the failing get reaches
             // the (shut-down) client and the debug-logging branch.
@@ -140,11 +140,10 @@ class DistributedCacheIT {
             try {
                 client.disconnect();
                 assertNull(cache.getOrNull("k"));
+                assertTrue(logs.messages().stream().anyMatch(message -> message.contains("treated as cache miss")));
             } finally {
                 cache.close();
             }
-        } finally {
-            Configurator.setLevel(DISTRIBUTED_CACHE_LOGGER, Level.ERROR);
         }
     }
 
@@ -337,6 +336,8 @@ class DistributedCacheIT {
     }
 
     private static SpyMemcached<String> newClient() {
-        return new SpyMemcached<>(SERVER_URL);
+        // These tests read back writes immediately. During startup Redistribute can send
+        // a write to an alternate and its read to the newly connected primary.
+        return new SpyMemcached<>(SERVER_URL, DistributedCacheClient.DEFAULT_TIMEOUT, FailureMode.Retry);
     }
 }

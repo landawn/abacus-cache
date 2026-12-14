@@ -46,6 +46,10 @@ import com.landawn.abacus.util.N;
  * {@link #putAll(Map)}, and {@link #removeAll(Set)}.
  * Keep bulk inputs and their contents stable until the call returns.
  *
+ * <p>On an {@code AsyncCache.synchronous()} view, a pending load looks absent to
+ * a read. Conditional writes and removals through {@code asMap()} can wait for
+ * that load. Avoid calling them from the code responsible for completing it.
+ *
  * <p><b>Application-wide usage example:</b>
  * <pre>{@code
  * import com.github.benmanes.caffeine.cache.Cache;
@@ -136,10 +140,14 @@ public class CaffeineCache<K, V> extends AbstractCache<K, V> {
      *
      * <p><b>Usage Examples:</b>
      * <pre>{@code
-     * Cache<String, User> caffeine = Caffeine.newBuilder().maximumSize(1000).build();
+     * com.github.benmanes.caffeine.cache.Cache<String, User> caffeine =
+     *         Caffeine.newBuilder().maximumSize(1000).build();   // holds at most 1,000 entries after eviction
      * CaffeineCache<String, User> owned = new CaffeineCache<>(caffeine, true);
-     * owned.put("user:123", user);
-     * owned.close();   // detaches wrapper and invalidates all entries in caffeine
+     * try {
+     *     owned.put("user:123", user);   // also visible through caffeine
+     * } finally {
+     *     owned.close();                 // invalidates all entries in caffeine
+     * }
      * }</pre>
      *
      * @param cache the underlying Caffeine cache instance to wrap (must not be {@code null})
@@ -293,16 +301,11 @@ public class CaffeineCache<K, V> extends AbstractCache<K, V> {
         }
         // A quiet identity check preserves a newer value's expiration and load statistics.
         // The conditional remove still cannot distinguish an equal replacement after the probe.
-        try {
+        CacheCleanup.collect(failure, () -> {
             if (cache.policy().getIfPresentQuietly(key) == value) {
                 cache.asMap().remove(key, value);
             }
-        } catch (final Throwable cleanupFailure) {
-            // Preserve the first failure even if the delegate rethrows the same instance.
-            if (cleanupFailure != failure) {
-                failure.addSuppressed(cleanupFailure);
-            }
-        }
+        });
     }
 
     /**
@@ -391,7 +394,7 @@ public class CaffeineCache<K, V> extends AbstractCache<K, V> {
      * <p><b>Usage Examples:</b>
      * <pre>{@code
      * CaffeineCache<String, User> cache = new CaffeineCache<>(caffeineInstance);
-     * cache.put("user:123", user1);
+     * cache.put("user:123", user1);      // installs the value to compare
      * cache.remove("user:123", user2);   // returns false (value mismatch)
      * cache.remove("user:123", user1);   // returns true (entry removed)
      * }</pre>
@@ -419,9 +422,9 @@ public class CaffeineCache<K, V> extends AbstractCache<K, V> {
      * <p><b>Usage Examples:</b>
      * <pre>{@code
      * CaffeineCache<String, User> cache = new CaffeineCache<>(caffeineInstance);
-     * cache.replace("user:123", user1);   // returns null (key absent; cache unchanged)
-     * cache.put("user:123", user1);
-     * cache.replace("user:123", user2);   // returns user1; user2 is stored
+     * cache.replace("user:123", user1);   // returns null for an absent key
+     * cache.put("user:123", user1);       // creates the entry
+     * cache.replace("user:123", user2);   // returns user1 and stores user2
      * }</pre>
      *
      * @param key the cache key (must not be {@code null})
@@ -460,7 +463,7 @@ public class CaffeineCache<K, V> extends AbstractCache<K, V> {
      * <p><b>Usage Examples:</b>
      * <pre>{@code
      * CaffeineCache<String, User> cache = new CaffeineCache<>(caffeineInstance);
-     * cache.put("user:123", user1);
+     * cache.put("user:123", user1);              // installs the expected value
      * cache.replace("user:123", user2, user3);   // returns false (value mismatch)
      * cache.replace("user:123", user1, user2);   // returns true (updated to user2)
      * }</pre>
@@ -496,14 +499,17 @@ public class CaffeineCache<K, V> extends AbstractCache<K, V> {
     }
 
     /**
-     * Retrieves all present values for the requested keys in a single call.
-     * Delegates to Caffeine's {@code getAllPresent(keys)}, which never loads missing entries
-     * and omits absent or expired keys from the returned map.
+     * Retrieves available values through Caffeine's {@code getAllPresent(keys)}. The result
+     * omits absent, expired and still-loading entries. A hit can trigger a configured refresh.
+     *
+     * <p>Caffeine deduplicates the requested keys by {@link Object#equals(Object)} even for
+     * {@code weakKeys()} caches. If an identity-based set holds distinct but equal keys,
+     * use {@link #getOrNull(Object)} for each key to look up each instance separately.
      *
      * <p><b>Usage Examples:</b>
      * <pre>{@code
      * CaffeineCache<String, User> cache = new CaffeineCache<>(caffeineInstance);
-     * cache.put("user:1", alice);
+     * cache.put("user:1", alice);   // the only entry in this example
      * Map<String, User> found = cache.getAll(Set.of("user:1", "user:2"));   // contains only "user:1"
      * }</pre>
      *
@@ -516,8 +522,7 @@ public class CaffeineCache<K, V> extends AbstractCache<K, V> {
     public Map<K, V> getAll(final Set<? extends K> keys) throws IllegalStateException, IllegalArgumentException, RuntimeException {
         final Cache<K, V> cache = openCache();
 
-        N.checkArgNotNull(keys, cs.keys);
-        N.checkElementNotNull(keys, cs.keys);
+        validateKeys(keys);
 
         return cache.getAllPresent(keys);
     }
@@ -531,7 +536,7 @@ public class CaffeineCache<K, V> extends AbstractCache<K, V> {
      * <p><b>Usage Examples:</b>
      * <pre>{@code
      * CaffeineCache<String, User> cache = new CaffeineCache<>(caffeineInstance);
-     * cache.putAll(Map.of("user:1", alice, "user:2", bob));
+     * cache.putAll(Map.of("user:1", alice, "user:2", bob));   // counts two puts on success
      * }</pre>
      *
      * @param entries the key-value pairs to store (must not be {@code null} and must not contain {@code null} keys or values)
@@ -567,8 +572,8 @@ public class CaffeineCache<K, V> extends AbstractCache<K, V> {
      * <p><b>Usage Examples:</b>
      * <pre>{@code
      * CaffeineCache<String, User> cache = new CaffeineCache<>(caffeineInstance);
-     * cache.putAll(Map.of("user:1", alice, "user:2", bob));
-     * cache.removeAll(Set.of("user:1", "user:2"));
+     * cache.putAll(Map.of("user:1", alice, "user:2", bob));   // stores both entries
+     * cache.removeAll(Set.of("user:1", "user:2"));             // invalidates both keys
      * }</pre>
      *
      * @param keys the keys to invalidate (must not be {@code null} and must not contain {@code null})
@@ -579,8 +584,7 @@ public class CaffeineCache<K, V> extends AbstractCache<K, V> {
     public void removeAll(final Set<? extends K> keys) throws IllegalStateException, IllegalArgumentException, RuntimeException {
         final Cache<K, V> cache = openCache();
 
-        N.checkArgNotNull(keys, cs.keys);
-        N.checkElementNotNull(keys, cs.keys);
+        validateKeys(keys);
 
         cache.invalidateAll(keys);
     }
@@ -634,6 +638,13 @@ public class CaffeineCache<K, V> extends AbstractCache<K, V> {
      * copying keys into a value-equality {@link Set} snapshot would silently drop distinct equal
      * weak keys and violate key identity semantics. Callers needing a live weakly-consistent key
      * view can inspect {@code asMap().keySet()} on the underlying Caffeine instance directly.
+     *
+     * <p><b>Usage Examples:</b>
+     * <pre>{@code
+     * // Keep the supplied Caffeine instance if a live view is needed.
+     * Set<String> keys = delegate.asMap().keySet();   // preserves the delegate's key semantics
+     * cache.keySet();                                 // throws UnsupportedOperationException
+     * }</pre>
      *
      * @return never returns normally; always throws {@link UnsupportedOperationException}
      * @throws UnsupportedOperationException always
@@ -712,11 +723,10 @@ public class CaffeineCache<K, V> extends AbstractCache<K, V> {
      * {@link #keySet()} continues to throw {@link UnsupportedOperationException}, and
      * {@link #isClosed()} remains available.
      *
-     * <p><b>Thread Safety:</b> This method is lock-free, thread-safe, and idempotent. Calling it
-     * again has no additional effect and does not throw. One call atomically detaches the delegate
-     * reference and (when {@code invalidateOnClose} is {@code true}) invalidates it. A repeated
-     * call returns immediately, even if that first invalidation is still running. Closing is not a
-     * quiescence barrier: an operation that captured the delegate before close may finish afterward.
+     * <p>One caller atomically detaches the delegate. If that caller also invalidates the
+     * entries, it can block on Caffeine's own work and retains any pending interrupt.
+     * Repeated calls return immediately, even while invalidation is still running or after
+     * it fails. An operation that captured the delegate before close may finish afterward.
      * No wrapper lock is held while invoking the delegate, so synchronous removal listeners can
      * reenter this wrapper without introducing a lock-order cycle with Caffeine's internal locks.
      *
@@ -747,7 +757,7 @@ public class CaffeineCache<K, V> extends AbstractCache<K, V> {
         // exactly one caller performs invalidation without holding a wrapper lock across callbacks.
         final Cache<?, ?> delegate = (Cache<?, ?>) CACHE_IMPL.getAndSet(this, null);
         if (invalidateOnClose && delegate != null) {
-            delegate.invalidateAll();
+            CacheCleanup.run(delegate::invalidateAll);
         }
     }
 
@@ -848,8 +858,8 @@ public class CaffeineCache<K, V> extends AbstractCache<K, V> {
      * <p><b>Usage Examples:</b>
      * <pre>{@code
      * com.github.benmanes.caffeine.cache.stats.CacheStats nativeStats = cache.caffeineStats();
-     * System.out.println("Average load penalty: " + nativeStats.averageLoadPenalty() + " ns");
-     * System.out.println("Load success count: " + nativeStats.loadSuccessCount());
+     * nativeStats.averageLoadPenalty();   // returns the mean load time in nanoseconds
+     * nativeStats.loadSuccessCount();     // returns the number of successful loads
      * }</pre>
      *
      * @return a snapshot of the Caffeine-native statistics (all zeros if recordStats() was not enabled)

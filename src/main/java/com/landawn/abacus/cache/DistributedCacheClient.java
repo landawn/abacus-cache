@@ -40,9 +40,13 @@ import com.landawn.abacus.annotation.MayReturnNull;
  *
  * <pre>{@code
  * DistributedCacheClient<User> users = new JRedis<>("localhost:6379");
- * users.put("user:123", user, 3_600_000L);
- * User cached = users.get("user:123");
- * long visits = users.incr("visits:123");
+ * try {
+ *     users.put("user:123", user, 3_600_000L);
+ *     User cached = users.get("user:123");
+ *     long visits = users.incr("visits:123");
+ * } finally {
+ *     users.disconnect();
+ * }
  * }</pre>
  *
  * @param <T> the type of objects to be cached
@@ -215,8 +219,10 @@ public interface DistributedCacheClient<T> {
     }
 
     /**
-     * Deletes an entry if present. The bundled clients report a missing key as {@code false}
-     * and throw on transport errors. The default delegates to {@link #delete(String)}.
+     * Deletes an entry if present. The default delegates to {@link #delete(String)}.
+     * The result describes the acknowledged attempt. For example, if a Redis Cluster
+     * primary deleted a key but the reply was lost, an automatic retry may return
+     * {@code false} or delete a replacement written between attempts.
      *
      * @param key the cache key, must not be {@code null}
      * @return {@code true} if the key existed and was removed, otherwise {@code false}

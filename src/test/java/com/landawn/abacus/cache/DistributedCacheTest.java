@@ -210,6 +210,63 @@ class DistributedCacheTest {
     // Reads and writes
 
     @Test
+    void customKeyGenerationAcceptsOtherKeyTypesButCannotMapNullToARealKey() {
+        final DistributedCacheClient<String> client = newClient();
+        final DistributedCache<Object, String> cache = new DistributedCache<>(client, "") {
+            @Override
+            protected String generateKey(final Object key) {
+                return "custom-" + key;
+            }
+        };
+        try {
+            assertThrows(IllegalArgumentException.class, () -> cache.getOrNull(null));
+            assertThrows(IllegalArgumentException.class, () -> cache.containsKey(null));
+            assertThrows(IllegalArgumentException.class, () -> cache.put(null, "value"));
+            assertThrows(IllegalArgumentException.class, () -> cache.remove(null));
+            verifyNoInteractions(client);
+
+            when(client.get("custom-123")).thenReturn("value");
+            assertEquals("value", cache.getOrNull(123));
+        } finally {
+            cache.close();
+        }
+    }
+
+    @ParameterizedTest
+    @ValueSource(booleans = { false, true })
+    void customKeyGenerationCannotBypassUnicodeValidation(final boolean open) throws Exception {
+        final DistributedCacheClient<String> client = newClient();
+        final DistributedCache<String, String> cache = new DistributedCache<>(client, "", 1, 60_000) {
+            @Override
+            protected String generateKey(final String key) {
+                return switch (key) {
+                    case "missing" -> null;
+                    case "malformed" -> "prefix:\uD800";
+                    // Default UTF-8 conversion would alias an isolated surrogate to "?".
+                    default -> new String(key.getBytes(StandardCharsets.UTF_8), StandardCharsets.UTF_8);
+                };
+            }
+        };
+
+        try {
+            if (open) {
+                setBreakerState(cache, 1, System.nanoTime());
+            }
+            final Object before = breakerState(cache);
+            for (final String key : List.of("\uD800", "\uDC00", "missing", "malformed")) {
+                assertThrows(IllegalArgumentException.class, () -> cache.getOrNull(key));
+                assertThrows(IllegalArgumentException.class, () -> cache.containsKey(key));
+                assertThrows(IllegalArgumentException.class, () -> cache.put(key, "value"));
+                assertThrows(IllegalArgumentException.class, () -> cache.remove(key));
+            }
+            assertSame(before, breakerState(cache));
+            verifyNoInteractions(client);
+        } finally {
+            cache.close();
+        }
+    }
+
+    @Test
     void nullKeyPrefixMeansNoPrefixAndNullValueIsForwardedToClient() {
         @SuppressWarnings("unchecked")
         final DistributedCacheClient<String> client = mock(DistributedCacheClient.class);

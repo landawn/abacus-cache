@@ -547,6 +547,42 @@ class AbstractCacheTest {
     }
 
     @Test
+    void copyingImmutablePropertiesPreservesSourceOrderAndReplacesExistingValues() {
+        final Properties<String, Object> target = new RecordingCache<>().getProperties();
+        final Object retained = new Object();
+        final Map<String, Object> source = Map.copyOf(Map.of("owner", "before", "value", retained, "size", 3));
+
+        target.putAll(source);
+        target.putAll(Map.of("owner", "after"));
+
+        assertEquals(new ArrayList<>(source.keySet()), new ArrayList<>(target.keySet()));
+        assertSame(retained, target.get("value"));
+        assertEquals("after", target.get("owner"));
+        assertEquals("before", source.get("owner"));
+    }
+
+    @Test
+    void copyingPropertiesFromAnotherCachePreservesOrderNullsAndShallowValues() {
+        final Properties<String, Object> source = new RecordingCache<>().getProperties();
+        final Properties<String, Object> target = new RecordingCache<>().getProperties();
+        final Object value = new Object();
+        source.put(null, value);
+        source.put("shared", null);
+        source.put("extra", "new");
+        target.put("shared", "old");
+        target.put("onlyInTarget", 1);
+
+        target.putAll(source);
+        source.clear();
+
+        assertEquals(java.util.Arrays.asList("shared", "onlyInTarget", null, "extra"), new ArrayList<>(target.keySet()));
+        assertNull(target.get("shared"));
+        assertSame(value, target.get(null));
+        assertEquals(1, target.get("onlyInTarget"));
+        assertEquals("new", target.get("extra"));
+    }
+
+    @Test
     void propertiesPutAllAndEqualsSynchronizePeersWithoutDeadlock() throws Exception {
         final LocalCache<String, String> cache1 = newCache();
         final LocalCache<String, String> cache2 = newCache();
@@ -559,8 +595,9 @@ class AbstractCacheTest {
             final var values = Properties.class.getDeclaredField("values");
             values.setAccessible(true);
             synchronized (values.get(p1)) {
-                // An empty peer has nothing to commit under the destination monitor.
+                // Empty sources have nothing to commit under the destination monitor.
                 pool.submit(() -> p1.putAll(p2)).get(5, TimeUnit.SECONDS);
+                pool.submit(() -> p1.putAll(Map.of())).get(5, TimeUnit.SECONDS);
             }
 
             p2.put("a", 1);
@@ -812,6 +849,34 @@ class AbstractCacheTest {
     }
 
     @Test
+    @SuppressWarnings("unchecked")
+    void cancellingAFutureCanLeaveAnAcceptedRemoteWriteInProgress() throws Exception {
+        final DistributedCacheClient<String> client = mock(DistributedCacheClient.class);
+        final Cache<String, String> cache = new DistributedCache<>(client);
+        final CountDownLatch received = new CountDownLatch(1);
+        final CountDownLatch release = new CountDownLatch(1);
+        final CountDownLatch committed = new CountDownLatch(1);
+        when(client.put("a2V5", "value", Cache.DEFAULT_LIVE_TIME)).thenAnswer(invocation -> {
+            received.countDown();
+            assertTrue(release.await(10, TimeUnit.SECONDS));
+            committed.countDown();
+            return true;
+        });
+
+        try {
+            final ContinuableFuture<Boolean> write = cache.asyncPut("key", "value");
+            assertTrue(received.await(5, TimeUnit.SECONDS));
+            assertTrue(write.cancel(false));
+            release.countDown();
+            assertTrue(committed.await(5, TimeUnit.SECONDS));
+            assertTrue(write.isCancelled());
+        } finally {
+            release.countDown();
+            cache.close();
+        }
+    }
+
+    @Test
     void asyncValidationFailuresRemainInFuture() {
         final LocalCache<String, String> cache = newCache();
         try {
@@ -1010,6 +1075,19 @@ class AbstractCacheTest {
         final ExceptionInInitializerError failure = assertThrows(ExceptionInInitializerError.class,
                 () -> AbstractCache.fieldHandle(MethodHandles.lookup(), "missingField", int.class));
         assertTrue(failure.getCause() instanceof NoSuchFieldException);
+    }
+
+    @Test
+    void bulkKeyValidationAcceptsNullForbiddingSetsAndChecksOtherViews() {
+        final Set<String> concurrent = java.util.concurrent.ConcurrentHashMap.newKeySet();
+        concurrent.add("a");
+        for (final Set<String> keys : List.of(Set.of("a"), Set.of("a", "b", "c"), concurrent)) {
+            assertDoesNotThrow(() -> AbstractCache.validateKeys(keys));
+        }
+        final Set<String> invalid = new java.util.LinkedHashSet<>();
+        invalid.add("a");
+        invalid.add(null);
+        assertThrows(IllegalArgumentException.class, () -> AbstractCache.validateKeys(java.util.Collections.unmodifiableSet(invalid)));
     }
 
     @Test

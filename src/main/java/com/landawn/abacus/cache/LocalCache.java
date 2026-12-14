@@ -216,9 +216,13 @@ public class LocalCache<K, V> extends AbstractCache<K, V> {
      * <p><b>Usage Examples:</b>
      * <pre>{@code
      * KeyedObjectPool<String, PoolableAdapter<User>> customPool =
-     *     PoolFactory.createKeyedObjectPool(1000, 60000);
+     *     PoolFactory.createKeyedObjectPool(1000, 60000);   // scans for expired entries once a minute
      * LocalCache<String, User> cache = new LocalCache<>(customPool);
-     * cache.put("user:123", user);                    // returns true
+     * try {
+     *     cache.put("user:123", user);   // returns true
+     * } finally {
+     *     cache.close();                 // closes customPool too
+     * }
      *
      * new LocalCache<String, User>((KeyedObjectPool<String, PoolableAdapter<User>>) null); // throws IllegalArgumentException
      * }</pre>
@@ -341,9 +345,7 @@ public class LocalCache<K, V> extends AbstractCache<K, V> {
      * if (success) {
      *     System.out.println("Entry cached successfully");   // prints this branch
      * } else {
-     *     // Not reached here. A full default pool evicts older entries to admit a new key, so false
-     *     // means the pool rejected the entry (e.g. it had already expired), not "cache is full".
-     *     System.out.println("Entry rejected by the pool");
+     *     System.out.println("Entry rejected by the pool");   // possible if the entry expired before admission
      * }
      *
      * // Temporary data with 5 second TTL, no idle timeout
@@ -398,10 +400,8 @@ public class LocalCache<K, V> extends AbstractCache<K, V> {
 
     /**
      * Removes the mapping for a key from the cache if it is present.
-     * This operation is idempotent - it succeeds whether the key exists or not.
-     * If the key is not found, the operation completes silently without throwing
-     * an exception. After this operation, {@link #containsKey(Object)} will return
-     * {@code false} for the specified key.
+     * Removing an absent key has no effect. A concurrent write can restore the mapping
+     * before a later call to {@link #containsKey(Object)}.
      *
      * <p><b>Thread Safety:</b> This method is thread-safe and can be called concurrently.
      *
@@ -696,8 +696,9 @@ public class LocalCache<K, V> extends AbstractCache<K, V> {
      * <p>The cache releases its reference to the pool on successful close or when the
      * pool confirms it has closed despite a cleanup failure. A subsequent close skips
      * a detached pool. If shutdown fails and the pool stays open or its state cannot
-     * be determined, a later call can retry shutdown. A failure checking the state
-     * is suppressed on the original shutdown failure.
+     * be determined, a later call can retry shutdown. A failure checking the state is
+     * suppressed on the original shutdown failure. The caller retains its interrupt
+     * status even if shutdown or the state check consumes a pending interrupt.
      * Local caches are commonly application-scoped. Call this method
      * only when deliberately decommissioning one before process termination and no component
      * will use it again. It is not per-operation or per-request cleanup. A pool created by
@@ -706,7 +707,8 @@ public class LocalCache<K, V> extends AbstractCache<K, V> {
      *
      * <p><b>&#9888;&#65039; Discarding without closing:</b> that shutdown hook (and, when
      * {@code evictDelay > 0}, the pool's scheduled eviction task) keeps the pool strongly reachable,
-     * so if a cache is merely dropped, its pool and every cached entry stay in memory until JVM exit.
+     * so dropping the cache can leave its pool reachable until JVM exit. Entries remain until
+     * evicted, potentially until shutdown if periodic eviction is disabled.
      * Close every cache instance created dynamically (for example one per tenant or per
      * reconfiguration) when it is retired.
      *
@@ -749,20 +751,16 @@ public class LocalCache<K, V> extends AbstractCache<K, V> {
             }
             // Pool.close() is idempotent. A failing state probe must not prevent the
             // owner from releasing the pool, so only ask for its state after a failure.
-            current.close();
+            CacheCleanup.run(current::close);
             pool = null;
         } catch (final Throwable failure) {
             // A pool can commit closure before a cleanup callback fails. Detach it
             // in that case, but keep a still-open pool reachable for a retry.
-            try {
+            CacheCleanup.collect(failure, () -> {
                 if (current.isClosed()) {
                     pool = null;
                 }
-            } catch (final Throwable stateFailure) {
-                if (stateFailure != failure) {
-                    failure.addSuppressed(stateFailure);
-                }
-            }
+            });
             throw failure;
         } finally {
             closing = false;
@@ -811,13 +809,13 @@ public class LocalCache<K, V> extends AbstractCache<K, V> {
      * @throws IllegalStateException if the cache has been closed
      */
     private KeyedObjectPool<K, PoolableAdapter<V>> openPool() throws IllegalStateException {
-        // Check closing before reading pool so a call begun after close() starts never probes a detached pool.
+        // If shutdown is already running, don't capture a pool it is about to detach.
         if (closing) {
             throw new IllegalStateException("This cache has been closed");
         }
         final KeyedObjectPool<K, PoolableAdapter<V>> current = pool;
-        // Reject newly started operations as soon as close() begins so a concurrent caller
-        // whose close() returned immediately cannot slip new calls into a pool being shut down.
+        // Recheck before calling even isClosed() on a custom pool. That call could
+        // otherwise block behind a close callback that started during the lookup.
         if (current == null || closing || current.isClosed()) {
             throw new IllegalStateException("This cache has been closed");
         }

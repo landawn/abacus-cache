@@ -32,13 +32,13 @@
  *     unavailable, the request waits for reconnection or timeout on that same server.</li>
  * </ul>
  *
- * <p><b>&#9888;&#65039; Lease safety.</b> {@code MemcachedLock} is best-effort, not a
- * correctness-grade distributed lock. Release deletes the key without proving ownership, and
+ * <p><b>&#9888;&#65039; Lease safety.</b> {@code MemcachedLock} provides advisory coordination.
+ * A lost acquisition reply leaves the outcome unknown. Skip the protected work and let any
+ * acquired lease expire because release deletes the key without proving ownership. Early
  * eviction, restart, failover, a global flush, a holder pausing past the TTL, or changing the
  * server list or its order while leases are held can all put two clients in the critical section
- * at once. Use it for advisory
- * coordination — deduplicating work, damping stampedes — and choose a lock service with fencing
- * tokens and atomic conditional release where overlap could corrupt data.
+ * at once. This can be acceptable for deduplicating work or damping stampedes. Choose a lock
+ * service with fencing tokens and atomic conditional release where overlap could corrupt data.
  *
  * <p>Lock keys share the underlying Memcached keyspace with ordinary cache entries and
  * native counters. The default key mapping adds no namespace. Pass a dedicated key prefix to

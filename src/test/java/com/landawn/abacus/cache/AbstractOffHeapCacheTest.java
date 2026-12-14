@@ -78,12 +78,18 @@ import org.mockito.MockedStatic;
 import org.mockito.Mockito;
 import org.mockito.stubbing.Answer;
 
+import com.esotericsoftware.kryo.Kryo;
+import com.esotericsoftware.kryo.Serializer;
+import com.esotericsoftware.kryo.io.Input;
+import com.esotericsoftware.kryo.io.Output;
 import com.landawn.abacus.logging.Logger;
 import com.landawn.abacus.logging.LoggerFactory;
+import com.landawn.abacus.parser.ParserFactory;
 import com.landawn.abacus.pool.ActivityPrint;
 import com.landawn.abacus.type.ByteBufferType;
 import com.landawn.abacus.type.Type;
 import com.landawn.abacus.util.N;
+import com.landawn.abacus.util.Objectory;
 import com.landawn.abacus.util.function.TriFunction;
 
 class AbstractOffHeapCacheTest {
@@ -203,6 +209,7 @@ class AbstractOffHeapCacheTest {
             }
             final AtomicInteger allocations = new AtomicInteger();
             final AtomicInteger releases = new AtomicInteger();
+            final AtomicReference<AbstractOffHeapCache<?, ?>> released = new AtomicReference<>();
             try (MockedStatic<Runtime> runtimes = Mockito.mockStatic(Runtime.class)) {
                 runtimes.when(Runtime::getRuntime).thenReturn(runtime);
                 final Exception failure = assertThrows(registrationFailure.getClass(),
@@ -216,6 +223,7 @@ class AbstractOffHeapCacheTest {
                             @Override
                             protected void deallocate() {
                                 releases.incrementAndGet();
+                                released.set(this);
                             }
 
                             @Override
@@ -231,6 +239,7 @@ class AbstractOffHeapCacheTest {
                 assertSame(registrationFailure, failure);
                 assertEquals(1, allocations.get());
                 assertEquals(1, releases.get());
+                assertReleasedConfiguration(released.get());
                 assertEquals(storeCloseFails ? 1 : 0, failure.getSuppressed().length);
                 if (withStore) {
                     if (storeCloseFails) {
@@ -261,6 +270,7 @@ class AbstractOffHeapCacheTest {
                         .offHeapStore(store)
                         .build();
                 assertTrue(cache.isClosed());
+                assertReleasedConfiguration(cache);
                 assertThrows(IllegalStateException.class, () -> cache.put("key", new byte[1]));
                 cache.close();
                 verify(store).close();
@@ -484,21 +494,25 @@ class AbstractOffHeapCacheTest {
          * stayed dedicated to the failed put's class for the cache's lifetime.
          */
         @ParameterizedTest
-        @ValueSource(ints = { AbstractOffHeapCache.DEFAULT_MAX_BLOCK_SIZE, AbstractOffHeapCache.DEFAULT_MAX_BLOCK_SIZE * 2 })
-        void initialCopyFailureWithUndeclaredCheckedExceptionDoesNotStrandSegment(final int valueSize) {
+        @CsvSource({ "1,false", "2,false", "1,true", "2,true" })
+        void initialCopyFailureWithUndeclaredCheckedExceptionDoesNotStrandSegment(final int blocks, final boolean interrupted) {
+            final int valueSize = blocks * AbstractOffHeapCache.DEFAULT_MAX_BLOCK_SIZE;
+            final Exception failure = interrupted ? new InterruptedException("copy interrupted") : new IOException("forced copy failure");
             final HeapOffHeapCache cache = new HeapOffHeapCache(LoggerFactory.getLogger(HeapOffHeapCache.class));
             try {
                 cache.beforeNextCopy.set(() -> {
-                    throw AbstractOffHeapCacheTest.<RuntimeException> sneakyThrow(new IOException("forced copy failure"));
+                    throw AbstractOffHeapCacheTest.<RuntimeException> sneakyThrow(failure);
                 });
 
-                assertThrows(IOException.class, () -> cache.put("large", new byte[valueSize]));
+                assertSame(failure, assertThrows(failure.getClass(), () -> cache.put("large", new byte[valueSize])));
+                assertEquals(interrupted, Thread.interrupted());
                 assertEquals(0, cache.size());
                 assertTrue(cache.stats().occupiedSlots().isEmpty(), "the failed put must release and reclaim its slots");
 
                 assertTrue(cache.put("small", new byte[] { 1 }), "a different size class must reuse the segment immediately after the failed copy");
                 assertArrayEquals(new byte[] { 1 }, cache.getOrNull("small"));
             } finally {
+                Thread.interrupted();
                 cache.close();
             }
         }
@@ -1280,6 +1294,100 @@ class AbstractOffHeapCacheTest {
 
     @Nested
     class Serialization {
+
+        @ParameterizedTest
+        @EnumSource(OffHeapBackend.class)
+        void impossibleFixedWidthArraySkipsTheSerializationBuffer(final OffHeapBackend backend) {
+            final int capacity = 2 * AbstractOffHeapCache.SEGMENT_SIZE;
+            final AbstractOffHeapCache<String, Object> cache = backend.create(2, 0);
+            try {
+                final double[] first = { 1.25 };
+                assertTrue(cache.put("key", first));
+                try (MockedStatic<Objectory> buffers = Mockito.mockStatic(Objectory.class, Mockito.CALLS_REAL_METHODS)) {
+                    // The elements alone fill the region. Kryo also needs to store the length.
+                    assertFalse(cache.put("key", new double[capacity / Double.BYTES]));
+                    // The two spare bytes are insufficient for the three-byte length prefix.
+                    assertFalse(cache.put("key", new short[capacity / Short.BYTES - 1]));
+                    buffers.verify(Objectory::createByteArrayOutputStream, Mockito.never());
+                }
+                assertArrayEquals(first, (double[]) cache.getOrNull("key"));
+                cache.clear();
+
+                // A typed boolean array of this length fills the region exactly.
+                final boolean[] exact = new boolean[capacity - 3];
+                assertTrue(cache.put("exact", exact));
+                assertArrayEquals(exact, (boolean[]) cache.getOrNull("exact"));
+                cache.clear();
+
+                // Kryo writes variable-length integers. This array fits despite its raw size.
+                final int[] compressible = new int[capacity / Integer.BYTES];
+                assertTrue(cache.put("ints", compressible));
+                assertArrayEquals(compressible, (int[]) cache.getOrNull("ints"));
+            } finally {
+                cache.close();
+            }
+        }
+
+        @Test
+        void oversizedKryoArrayStillReachesTheSelectorAndDiskStore() {
+            final double[] values = new double[AbstractOffHeapCache.SEGMENT_SIZE / Double.BYTES];
+            final AtomicInteger reportedSize = new AtomicInteger();
+            final OffHeapCache<String, double[]> selected = OffHeapCache.<String, double[]> builder()
+                    .capacityInMB(1)
+                    .evictDelay(0)
+                    .storeSelector((key, value, size) -> {
+                        reportedSize.set(size);
+                        return 1;
+                    })
+                    .build();
+            try {
+                assertFalse(selected.put("key", values));
+                assertTrue(reportedSize.get() > AbstractOffHeapCache.SEGMENT_SIZE);
+            } finally {
+                selected.close();
+            }
+
+            final Map<String, byte[]> disk = new ConcurrentHashMap<>();
+            final OffHeapCache<String, double[]> spilling = OffHeapCache.<String, double[]> builder()
+                    .capacityInMB(1)
+                    .evictDelay(0)
+                    .offHeapStore(newInMemoryStore(disk))
+                    .build();
+            try {
+                assertTrue(spilling.put("key", values));
+                assertEquals(reportedSize.get(), disk.get("key").length);
+                assertArrayEquals(values, spilling.getOrNull("key"));
+            } finally {
+                spilling.close();
+            }
+        }
+
+        @Test
+        void customKryoArraySerializerCanFitAnOtherwiseOversizedValue() {
+            final var parser = ParserFactory.createKryoParser();
+            parser.register(double[].class, new Serializer<double[]>() {
+                @Override
+                public void write(final Kryo kryo, final Output output, final double[] value) {
+                    output.writeInt(value.length);
+                }
+
+                @Override
+                public double[] read(final Kryo kryo, final Input input, final Class<? extends double[]> type) {
+                    return new double[input.readInt()];
+                }
+            });
+            try (MockedStatic<CacheKryo> codecs = Mockito.mockStatic(CacheKryo.class, Mockito.CALLS_REAL_METHODS)) {
+                codecs.when(CacheKryo::sharedParser).thenReturn(parser);
+                final AbstractOffHeapCache<String, double[]> cache = OffHeapBackend.UNSAFE.create(1, 0);
+                try {
+                    final double[] zeros = new double[AbstractOffHeapCache.SEGMENT_SIZE / Double.BYTES];
+                    assertTrue(cache.put("zeros", zeros));
+                    assertArrayEquals(zeros, cache.getOrNull("zeros"));
+                } finally {
+                    cache.close();
+                }
+            }
+        }
 
         @ParameterizedTest
         @EnumSource(OffHeapBackend.class)
@@ -4940,6 +5048,8 @@ class AbstractOffHeapCacheTest {
 
             assertTrue(cache.put("one", new byte[] { 1 }));
             assertTrue(cache.put("two", new byte[] { 2 }));
+            // The third removal succeeds and must not inherit the previous key's failure.
+            assertTrue(cache.put("three", new byte[] { 3 }));
             switch (operation) {
                 case "clear" -> cache.clear();
                 case "close" -> cache.close();
@@ -5150,6 +5260,37 @@ class AbstractOffHeapCacheTest {
     }
 
     @Test
+    void retrySummaryPreservesInterruptEvenWhenALaterRemovalIsInterrupted() {
+        final Logger logger = mock(Logger.class);
+        final OffHeapStore<Object> store = mock(OffHeapStore.class);
+        final IllegalStateException firstRetry = new IllegalStateException("still offline");
+        when(store.put(any(), any(byte[].class))).thenReturn(true);
+        // The retry order is unspecified. Make the second retry the interrupted one in either order.
+        when(store.remove(any())).thenThrow(new IllegalStateException("offline"))
+                .thenThrow(new IllegalStateException("offline"))
+                .thenThrow(firstRetry)
+                .thenAnswer(_ -> {
+                    throw new InterruptedException("second retry interrupted");
+                })
+                .thenReturn(true);
+        final HeapOffHeapCache cache = new HeapOffHeapCache(logger, store);
+        try {
+            for (final String key : List.of("one", "two")) {
+                assertTrue(cache.put(key, new byte[] { 1 }));
+                cache.remove(key);
+            }
+            cache.clear();
+            assertTrue(Thread.interrupted(), "summarizing the first failure must not lose another retry's interrupt");
+            verify(logger).warn(contains("2 of 2 off-heap cache keys"), eq(firstRetry));
+            cache.clear();
+            verify(store, times(6)).remove(any());
+        } finally {
+            Thread.interrupted();
+            cache.close();
+        }
+    }
+
+    @Test
     void failingRetrySummaryCannotHideAStoreErrorOrLoseTheKeys() {
         final Logger logger = mock(Logger.class);
         final OffHeapStore<Object> store = mock(OffHeapStore.class);
@@ -5219,6 +5360,194 @@ class AbstractOffHeapCacheTest {
             assertTrue(cache.stats().occupiedSlots().isEmpty(), () -> "expected emptied segment to be reclaimed: " + cache.stats().occupiedSlots());
         } finally {
             failKey.set(false);
+            cache.close();
+        }
+    }
+
+    @ParameterizedTest
+    @ValueSource(booleans = { false, true })
+    void closeDetachesCallbacksAndStoreEvenIfStoreShutdownFails(final boolean failClose) {
+        final OffHeapStore<String> store = mock(OffHeapStore.class);
+        final IllegalStateException failure = new IllegalStateException("store close failed");
+        when(store.put(any(), any(byte[].class))).thenReturn(true);
+        if (failClose) {
+            doThrow(failure).when(store).close();
+        }
+        final OffHeapCache<String, String> cache = OffHeapCache.<String, String> builder()
+                .capacityInMB(1)
+                .evictDelay(0)
+                .serializer((value, out) -> out.write(value.length()))
+                .deserializer((bytes, type) -> "value")
+                .storeSelector((key, value, size) -> 2)
+                .testerForLoadingItemFromDiskToMemory((activity, size, time) -> true)
+                .offHeapStore(store)
+                .build();
+        try {
+            when(store.remove(any())).thenAnswer(_ -> {
+                cache.close(); // A nested close during removal must leave the store attached.
+                assertSame(store, cache.offHeapStore);
+                return true;
+            });
+            assertTrue(cache.put("key", "value"));
+            if (failClose) {
+                assertSame(failure, assertThrows(IllegalStateException.class, cache::close));
+            } else {
+                cache.close();
+            }
+            assertReleasedConfiguration(cache);
+            assertThrows(IllegalStateException.class, () -> cache.getOrNull("key"));
+            verify(store).remove("key");
+            verify(store).close();
+        } finally {
+            cache.close();
+        }
+    }
+
+    private static void assertReleasedConfiguration(final AbstractOffHeapCache<?, ?> cache) {
+        assertNull(cache.serializer);
+        assertNull(cache.deserializer);
+        assertNull(cache.offHeapStore);
+        assertNull(cache.storeSelector);
+        assertNull(cache.testerForLoadingItemFromDiskToMemory);
+    }
+
+    @ParameterizedTest
+    @ValueSource(strings = { "remove", "clear", "close-remove", "close-store" })
+    void cleanupPreservesAnExistingInterruptConsumedByTheStore(final String operation) {
+        final OffHeapStore<Object> store = mock(OffHeapStore.class);
+        when(store.put(any(), any(byte[].class))).thenReturn(true);
+        when(store.remove(any())).thenAnswer(_ -> {
+            if (!"close-store".equals(operation)) {
+                Thread.interrupted();
+            }
+            return true;
+        });
+        Mockito.doAnswer(_ -> {
+            if ("close-store".equals(operation)) {
+                Thread.interrupted();
+            }
+            return null;
+        }).when(store).close();
+
+        final HeapOffHeapCache cache = new HeapOffHeapCache(mock(Logger.class), store);
+        try {
+            assertTrue(cache.put("key", new byte[] { 1 }));
+            Thread.currentThread().interrupt();
+            switch (operation) {
+                case "remove" -> cache.remove("key");
+                case "clear" -> cache.clear();
+                default -> cache.close();
+            }
+            assertTrue(Thread.interrupted());
+            verify(store).remove("key");
+            cache.close();
+            verify(store).close();
+        } finally {
+            Thread.interrupted();
+            cache.close();
+        }
+    }
+
+    @Test
+    void closePreservesAnInterruptReceivedWhileWaitingForTheLifecycleLock() throws Exception {
+        final OffHeapStore<Object> store = mock(OffHeapStore.class);
+        when(store.put(any(), any())).thenReturn(true);
+        when(store.remove(any())).thenAnswer(_ -> Thread.interrupted());
+        final HeapOffHeapCache cache = new HeapOffHeapCache(mock(Logger.class), store);
+        final ReentrantReadWriteLock lifecycle = lifecycleLockOf(cache);
+        final FutureTask<Boolean> close = new FutureTask<>(() -> {
+            cache.close();
+            return Thread.interrupted();
+        });
+        try {
+            assertTrue(cache.put("key", new byte[] { 1 }));
+            lifecycle.readLock().lock();
+            try {
+                final Thread writer = Thread.startVirtualThread(close);
+                awaitCondition("close queued behind reader", () -> lifecycle.hasQueuedThread(writer));
+                writer.interrupt();
+            } finally {
+                lifecycle.readLock().unlock();
+            }
+            assertTrue(close.get(5, TimeUnit.SECONDS));
+            verify(store).remove("key");
+        } finally {
+            cache.close();
+        }
+    }
+
+    @ParameterizedTest
+    @CsvSource({ "false,false", "true,false", "false,true", "true,true" })
+    void laterStoreRemovalCannotConsumeAnInterruptRaisedByAnEarlierRemoval(final boolean orphaned, final boolean clear) {
+        final OffHeapStore<Object> store = mock(OffHeapStore.class);
+        when(store.put(any(), any())).thenReturn(true);
+        final HeapOffHeapCache cache = new HeapOffHeapCache(mock(Logger.class), store);
+        try {
+            when(store.remove(any())).thenThrow(new IllegalStateException("unavailable"));
+            for (final String key : List.of("a", "b")) {
+                assertTrue(cache.put(key, new byte[] { 1 }));
+                if (orphaned) {
+                    cache.remove(key);
+                }
+            }
+            // The order of the keys is immaterial. The first callback signals and the second consumes it.
+            Mockito.doAnswer(_ -> {
+                Thread.currentThread().interrupt();
+                return true;
+            }).doAnswer(_ -> Thread.interrupted()).when(store).remove(any());
+            if (clear) {
+                cache.clear();
+            } else {
+                cache.close();
+            }
+            assertTrue(Thread.interrupted());
+            verify(store, times(orphaned ? 4 : 2)).remove(any());
+        } finally {
+            Thread.interrupted();
+            cache.close();
+        }
+    }
+
+    @Test
+    void closePreservesAnInterruptionFromNativeCleanupThroughStoreShutdown() {
+        final OffHeapStore<Object> store = mock(OffHeapStore.class);
+        final InterruptedException interrupted = new InterruptedException("native cleanup interrupted");
+        final HeapOffHeapCache cache = new HeapOffHeapCache(mock(Logger.class), store) {
+            @Override
+            protected void deallocate() {
+                sneakyThrow(interrupted);
+            }
+        };
+        try {
+            assertSame(interrupted, assertThrows(InterruptedException.class, cache::close));
+            assertTrue(Thread.interrupted());
+            verify(store).close();
+            assertReleasedConfiguration(cache);
+        } finally {
+            Thread.interrupted();
+            cache.close();
+        }
+    }
+
+    @Test
+    void closePreservesInterruptedStoreCloseSuppressedByAnEarlierFailure() {
+        final OffHeapStore<Object> store = mock(OffHeapStore.class);
+        final AssertionError failure = new AssertionError("remove failed");
+        final InterruptedException interrupted = new InterruptedException("store shutdown interrupted");
+        when(store.put(any(), any(byte[].class))).thenReturn(true);
+        when(store.remove(any())).thenThrow(failure);
+        Mockito.doAnswer(_ -> {
+            throw interrupted;
+        }).when(store).close();
+
+        final HeapOffHeapCache cache = new HeapOffHeapCache(mock(Logger.class), store);
+        try {
+            assertTrue(cache.put("key", new byte[] { 1 }));
+            assertSame(failure, assertThrows(AssertionError.class, cache::close));
+            assertArrayEquals(new Throwable[] { interrupted }, failure.getSuppressed());
+            assertTrue(Thread.interrupted());
+        } finally {
+            Thread.interrupted();
             cache.close();
         }
     }
@@ -6668,8 +6997,8 @@ class AbstractOffHeapCacheTest {
     }
 
     @ParameterizedTest
-    @ValueSource(booleans = { false, true })
-    void maintenanceLoggerErrorCannotCreateOrReplaceAPassFailure(final boolean failPass) throws Exception {
+    @CsvSource({ "false,false", "true,false", "true,true" })
+    void maintenanceLoggerErrorCannotCreateOrReplaceAPassFailure(final boolean failPass, final boolean failSuppression) throws Exception {
         final Logger logger = mock(Logger.class);
         final OffHeapStore<Object> store = mock(OffHeapStore.class);
         when(store.put(any(), any(byte[].class))).thenReturn(true);
@@ -6686,14 +7015,25 @@ class AbstractOffHeapCacheTest {
                 installFailingReclamation(cache).armed = true;
             }
 
-            runMaintenance(cache);
+            if (failSuppression) {
+                // Simulate the allocation failure in addSuppressed without exhausting the test JVM.
+                try (MockedStatic<CacheCleanup> cleanup = Mockito.mockStatic(CacheCleanup.class, Mockito.CALLS_REAL_METHODS)) {
+                    cleanup.when(() -> CacheCleanup.suppressOnce(isA(OutOfMemoryError.class), eq(diagnostic)))
+                            .thenThrow(new OutOfMemoryError("cannot attach diagnostic"));
+                    runMaintenance(cache);
+                    cleanup.verify(() -> CacheCleanup.suppressOnce(isA(OutOfMemoryError.class), eq(diagnostic)));
+                }
+            } else {
+                runMaintenance(cache);
+            }
             verify(logger).warn(startsWith("Failed to remove"), any(Throwable.class));
             verify(logger, times(0)).warn(startsWith("Off-heap cache maintenance pass failed"), eq(diagnostic));
             if (failPass) {
                 final var failure = org.mockito.ArgumentCaptor.forClass(Throwable.class);
                 verify(logger).warn(startsWith("Off-heap cache maintenance pass failed"), failure.capture());
                 org.junit.jupiter.api.Assertions.assertInstanceOf(OutOfMemoryError.class, failure.getValue());
-                assertArrayEquals(new Throwable[] { diagnostic }, failure.getValue().getSuppressed());
+                assertEquals("forced reclamation failure", failure.getValue().getMessage());
+                assertEquals(failSuppression ? List.of() : List.of(diagnostic), List.of(failure.getValue().getSuppressed()));
             }
             runMaintenance(cache);
             assertTrue(cache.stats().occupiedSlots().isEmpty());
@@ -6756,6 +7096,48 @@ class AbstractOffHeapCacheTest {
             runMaintenance(cache);
             assertTrue(cache.stats().occupiedSlots().isEmpty());
             assertTrue(cache.put("different-class", new byte[64]));
+        } finally {
+            cache.close();
+        }
+    }
+
+    @Test
+    void closeRetainsEachStoreFailureOnceAcrossEntriesOrphanedKeysAndStoreShutdown() {
+        final OffHeapStore<Object> store = mock(OffHeapStore.class);
+        when(store.put(any(), any())).thenReturn(true);
+        final StoreError first = new StoreError("first failure");
+        final StoreError earlier = new StoreError("earlier cleanup");
+        first.addSuppressed(earlier);
+        final StoreError repeated = new StoreError("backend unavailable");
+        final StoreError distinct = new StoreError("backend unavailable");
+        final AtomicInteger attempts = new AtomicInteger();
+        when(store.remove(any())).thenThrow(new IllegalStateException("busy")).thenAnswer(_ -> {
+            throw switch (attempts.getAndIncrement()) {
+                case 0 -> first;
+                case 2 -> distinct;
+                case 3 -> new IllegalStateException("removal needs a warning");
+                default -> repeated;
+            };
+        });
+        doThrow(repeated).when(store).close();
+        final Logger logger = mock(Logger.class);
+        final HeapOffHeapCache cache = new HeapOffHeapCache(logger, store);
+        try {
+            assertTrue(cache.put("orphan", new byte[] { 1 }));
+            cache.remove("orphan"); // The store rejected removal. Close must retry it after releasing all entries.
+            // Warnings run after the lifecycle lock is released. A failure already seen during
+            // store cleanup must not be attached again by the deferred warning.
+            doThrow(repeated).when(logger).warn(anyString(), isA(IllegalStateException.class));
+            for (int i = 0; i < 32; i++) {
+                assertTrue(cache.put(i, new byte[] { 2 }));
+            }
+
+            assertSame(first, assertThrows(StoreError.class, cache::close));
+            assertArrayEquals(new Throwable[] { earlier, repeated, distinct }, first.getSuppressed());
+            assertEquals(33, attempts.get());
+            verify(logger, times(2)).warn(anyString(), isA(IllegalStateException.class));
+            verify(store).close();
+            assertReleasedConfiguration(cache);
         } finally {
             cache.close();
         }

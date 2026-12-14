@@ -22,6 +22,7 @@ import java.util.Hashtable;
 import java.util.LinkedHashMap;
 import java.util.Map;
 import java.util.Objects;
+import java.util.Set;
 import java.util.concurrent.ArrayBlockingQueue;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.ConcurrentSkipListMap;
@@ -125,9 +126,9 @@ public abstract class AbstractCache<K, V> implements Cache<K, V> {
      * for queued and running ones to finish, so a backlog of slow backend calls can delay JVM
      * exit by up to that long.
      *
-     * <p>The executor is shared by every cache instance in the JVM: subclasses may submit work
-     * to it but must never shut it down, which would make the asynchronous operations of all
-     * caches fail.
+     * <p>All caches using this copy of {@code AbstractCache} share the executor. A separate
+     * class loader that defines its own copy creates a separate pool. Subclasses may submit
+     * work but must leave the executor running for the other caches.
      */
     protected static final AsyncExecutor asyncExecutor = createAsyncExecutor();
 
@@ -459,16 +460,18 @@ public abstract class AbstractCache<K, V> implements Cache<K, V> {
                 return;
             }
             if (m instanceof final SynchronizedProperties<? extends K, ? extends V> source) {
-                // Reuse the source's snapshot instead of copying it again via forEach.
-                final var snapshot = source.snapshot();
-                if (!snapshot.isEmpty()) {
-                    values.putAll(snapshot);
-                }
+                // Snapshot before taking the destination lock. A flat array avoids building
+                // a second hash table and one temporary map node per source property.
+                putEntries(source.snapshotEntries());
                 return;
             }
-
             final int size = m.size();
             if (size == 0) {
+                return;
+            }
+            if (isImmutableJdkMap(m.getClass())) {
+                // Map.of and Map.copyOf cannot change or acquire another map's monitor.
+                values.putAll(m);
                 return;
             }
 
@@ -478,6 +481,19 @@ public abstract class AbstractCache<K, V> implements Cache<K, V> {
             m.forEach(snapshot::put);
             if (!snapshot.isEmpty()) {
                 values.putAll(snapshot);
+            }
+        }
+
+        @SuppressWarnings("unchecked")
+        private void putEntries(final Object[] entries) {
+            if (entries.length == 0) {
+                return;
+            }
+            final Map<K, V> destination = values;
+            synchronized (destination) {
+                for (int i = 0; i < entries.length; i += 2) {
+                    destination.put((K) entries[i], (V) entries[i + 1]);
+                }
             }
         }
 
@@ -504,7 +520,7 @@ public abstract class AbstractCache<K, V> implements Cache<K, V> {
             return false;
         }
 
-        // Keep a full map only for operations that need key lookups or a Map source.
+        // Map equality needs key lookups, unlike a linear traversal or a copy to a peer.
         private Map<K, V> snapshot() {
             synchronized (values) {
                 return values.isEmpty() ? Collections.emptyMap() : new LinkedHashMap<>(values);
@@ -853,8 +869,8 @@ public abstract class AbstractCache<K, V> implements Cache<K, V> {
      * {@inheritDoc}
      *
      * <p>This base implementation returns the {@link #properties} instance held by this cache.
-     * Individual map operations are synchronized. Bulk updates read the source into a temporary
-     * snapshot before locking the destination. Equality, hashing, formatting, and
+     * Individual map operations are synchronized. Bulk updates snapshot mutable sources before
+     * locking the destination. Equality, hashing, formatting, and
      * {@code containsValue} take shallow snapshots before invoking methods on property values.
      * Comparing two cache property bags takes a separate snapshot of each.
      * Conditional {@code remove} and {@code replace} compare values outside the lock and
@@ -864,10 +880,9 @@ public abstract class AbstractCache<K, V> implements Cache<K, V> {
      * Callbacks passed to {@code compute}, {@code merge},
      * {@code replaceAll} and related methods run under the map lock, as can callbacks on live
      * collection views. Keep them short and avoid acquiring other locks in them.
-     * Iterators, spliterators, and streams obtained from
-     * {@code keySet()}, {@code values()}, or {@code entrySet()} are not safe during concurrent
-     * mutation because the synchronized backing map's mutex is not exposed; call
-     * {@link Properties#copy()} first when a stable traversal is required.
+     * Iterators, spliterators, streams and individual {@link Map.Entry} objects from the
+     * live collection views are unsafe during concurrent mutation. Use {@link Properties#copy()}
+     * for a stable traversal and the map's {@code replace} methods for concurrent updates.
      *
      * <p>The property bag accepts {@code null} names and values. Passing a {@code null} action or
      * callback function to {@code forEach}, {@code replaceAll}, {@code computeIfAbsent},
@@ -973,8 +988,7 @@ public abstract class AbstractCache<K, V> implements Cache<K, V> {
      * Cache<String, String> cache = new LocalCache<>(100, 0);
      * cache.setProperty("foo", "bar");           // returns null (no previous mapping)
      *
-     * String removed = cache.removeProperty("foo");
-     * assert "bar".equals(removed);
+     * String removed = cache.removeProperty("foo");   // returns "bar", the previous value
      * cache.getProperty("foo");                  // returns null (entry removed)
      *
      * // Edge: removing a name that was never set returns null.
@@ -994,6 +1008,21 @@ public abstract class AbstractCache<K, V> implements Cache<K, V> {
 
     private static final Class<?> IMMUTABLE_MAP_1_CLASS = Map.of("k", "v").getClass();
     private static final Class<?> IMMUTABLE_MAP_N_CLASS = Map.of("k1", "v1", "k2", "v2").getClass();
+    private static final Class<?> IMMUTABLE_SET_12_CLASS = Set.of("k").getClass();
+    private static final Class<?> IMMUTABLE_SET_N_CLASS = Set.of("a", "b", "c").getClass();
+
+    private static boolean isImmutableJdkMap(final Class<?> cls) {
+        return cls == IMMUTABLE_MAP_N_CLASS || cls == IMMUTABLE_MAP_1_CLASS;
+    }
+
+    static void validateKeys(final Set<?> keys) {
+        final Class<?> cls = N.checkArgNotNull(keys, cs.keys).getClass();
+        // Set.of/Set.copyOf reject nulls at construction. A ConcurrentHashMap key view
+        // also forbids them and may be expensive to traverse just for validation.
+        if (cls != IMMUTABLE_SET_N_CLASS && cls != IMMUTABLE_SET_12_CLASS && cls != ConcurrentHashMap.KeySetView.class) {
+            N.checkElementNotNull(keys, cs.keys);
+        }
+    }
 
     /**
      * Validates that no key or value in {@code entries} is {@code null}, skipping traversal for
@@ -1020,8 +1049,7 @@ public abstract class AbstractCache<K, V> implements Cache<K, V> {
 
     private static boolean isNullKeyAndValueForbiddingMap(final Map<?, ?> map) {
         final Class<?> cls = map.getClass();
-        return cls == ConcurrentHashMap.class || cls == ConcurrentSkipListMap.class || cls == Hashtable.class || cls == IMMUTABLE_MAP_N_CLASS
-                || cls == IMMUTABLE_MAP_1_CLASS;
+        return cls == ConcurrentHashMap.class || cls == ConcurrentSkipListMap.class || cls == Hashtable.class || isImmutableJdkMap(cls);
     }
 
     /**

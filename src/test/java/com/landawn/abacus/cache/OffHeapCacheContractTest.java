@@ -9,6 +9,7 @@ import static org.junit.jupiter.api.Assertions.assertTrue;
 
 import java.lang.foreign.Arena;
 import java.nio.ByteBuffer;
+import java.nio.ByteOrder;
 import java.util.Arrays;
 import java.util.Set;
 import java.util.stream.Stream;
@@ -94,7 +95,7 @@ class OffHeapCacheContractTest {
             expected[i] = (byte) (i + 31 * (i / block));
         }
         final ByteBuffer source = ByteBuffer.allocateDirect(size + 32).slice(11, size + 9).put(expected).asReadOnlyBuffer();
-        source.position(7).mark().position(size);
+        source.order(ByteOrder.LITTLE_ENDIAN).position(7).mark().position(size);
 
         final AbstractOffHeapCache<String, ByteBuffer> cache = backend.create(2, 0);
         try {
@@ -105,7 +106,10 @@ class OffHeapCacheContractTest {
             assertEquals(size, source.position());
             assertEquals(size + 9, source.limit());
             assertEquals(7, source.reset().position());
-            assertArrayEquals(expected, cache.getOrNull("key").array());
+            assertEquals(ByteOrder.LITTLE_ENDIAN, source.order());
+            final ByteBuffer restored = cache.getOrNull("key");
+            assertEquals(ByteOrder.BIG_ENDIAN, restored.order());
+            assertArrayEquals(expected, restored.array());
             assertArrayEquals(new byte[block], cache.getOrNull("second").array());
         } finally {
             cache.close();

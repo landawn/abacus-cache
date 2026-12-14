@@ -85,19 +85,29 @@ import lombok.experimental.Accessors;
  *     (a caller expecting an {@code EnumSet} gets a {@link ClassCastException}), an {@code EnumMap}
  *     as a {@code LinkedHashMap} with {@code String} keys, and an {@code EnumSet<?>[]} as a
  *     {@code LinkedHashSet<?>[]}. Other arrays keep their component type when the parser can
- *     reconstruct assignable elements. Bean properties keep their declared generic types.
- *     The paired defaults wrap top-level text and generic optionals in JSON
+ *     reconstruct assignable elements. Bean properties keep their declared generic types.</li>
+ * <li>The JSON fallback requires a type the parser can reconstruct. For example, the stock
+ *     parser rejects {@link java.time.Year} and {@link java.util.BitSet}. It stores only the
+ *     text of a {@link java.util.regex.Pattern}, losing flags supplied separately to
+ *     {@link java.util.regex.Pattern#compile(String, int)}. Supply both callbacks when
+ *     the parser cannot preserve the value's behavior.</li>
+ * <li>The paired JSON defaults wrap top-level text and generic optionals in
  *     arrays to preserve isolated UTF-16 surrogates and distinguish empty strings from absent
- *     values. They preserve millisecond precision for top-level
+ *     values. Typed arrays of optionals, holders and {@link com.landawn.abacus.util.u.Nullable}
+ *     preserve null elements, empty wrappers and wrapped nulls, including in nested arrays.</li>
+ * <li>The paired JSON defaults preserve millisecond precision for top-level
  *     {@link java.util.Date}, {@link java.sql.Date} and {@link java.sql.Time} values, and
- *     nanosecond precision for top-level {@link java.sql.Timestamp} values and {@code Timestamp[]}
- *     arrays. These date formats require integer JSON components. A timestamp array can
- *     contain explicit nulls. Missing elements and fractional fields fail decoding.
+ *     nanosecond precision for top-level {@link java.sql.Timestamp} values and timestamp
+ *     arrays of any dimension. These date formats require integer JSON components. A timestamp
+ *     array can contain null elements or rows. Missing elements and fractional fields fail decoding.
  *     Arrays of {@link java.time.Instant}, {@link java.time.OffsetDateTime} and
  *     {@link java.time.ZonedDateTime} retain nanoseconds and any offset or zone ID.
  *     Arrays of date subclasses require custom callbacks. Other nested dates
- *     follow the JSON parser's formatting rules. When only one callback is customized, the
- *     other uses the ordinary JSON parser format without the cache's scalar wrappers.</li>
+ *     follow the JSON parser's formatting rules.</li>
+ * <li>The cache can read older JSON arrays, but it cannot recover precision or null states
+ *     lost during encoding. Older readers may not understand nested timestamps with
+ *     nanoseconds or arrays with distinct null and empty wrappers. If you customize just
+ *     one callback, the other uses the ordinary parser format.</li>
  * <li>{@code byte[]} and {@link java.nio.ByteBuffer} values bypass serialization. A buffer stores
  *     bytes from index zero up to, but excluding, its position. A flipped buffer therefore stores
  *     zero bytes. A multi-block memory put stages direct and read-only buffers one block at a time.
@@ -105,9 +115,9 @@ import lombok.experimental.Accessors;
  *     return independent writable, array-backed heap buffers for all inputs, including direct,
  *     read-only, and file-mapped buffers. A returned buffer's position and limit both equal the
  *     number of stored bytes, mirroring how a put reads its value, so call {@code flip()} before
- *     reading from it. Directness, read-only status, and the original file mapping
- *     are not preserved. Use {@code ByteBuffer} as the cache's buffer value type;
- *     {@code V = MappedByteBuffer} is unsupported because that subtype is not preserved</li>
+ *     reading from it. The returned buffer uses {@link java.nio.ByteOrder#BIG_ENDIAN}.
+ *     Set its byte order explicitly before reading little-endian data. Use {@code ByteBuffer}
+ *     as the cache's value type because the cache cannot restore a file mapping.</li>
  * <li>Uses {@code Unsafe} memory access, which can trigger a warning on JDK 24+ (see below)</li>
  * <li><b>Native-memory accounting:</b> {@code Unsafe.allocateMemory} reserves native memory outside
  *     both the Java heap and {@code -XX:MaxDirectMemorySize}, so size OS/container memory limits
@@ -361,7 +371,7 @@ public class OffHeapCache<K, V> extends AbstractOffHeapCache<K, V> {
      *                                             based on access patterns. Receives the activity print, size, and
      *                                             I/O elapsed time. Return true to promote the value to memory.
      *                                             Use null to disable automatic promotion. Never consulted
-     *                                             for values the {@code storeSelector} routed disk-only.
+     *                                             for disk-only values or those too large for this cache's native memory.
      * @param storeSelector function to determine storage location for each put operation. Receives the key, value,
      *                      and size, and should return: 0 for default (try memory, fallback to disk), 1 for memory
      *                      only (never store to disk), or 2 for disk only (always store to disk, and never
@@ -711,6 +721,7 @@ public class OffHeapCache<K, V> extends AbstractOffHeapCache<K, V> {
          *
          * OffHeapCache<String, Data> cache = builder.build(); // allocates native memory for an application-scoped cache
          * }</pre>
+         *
          */
         public Builder() {
             // Default constructor with default values
@@ -860,6 +871,11 @@ public class OffHeapCache<K, V> extends AbstractOffHeapCache<K, V> {
          * Sets the total off-heap memory capacity in megabytes ({@code capacityInMB * 1048576L} bytes).
          * Must be set to a positive value before calling {@link #build()}.
          *
+         * <p><b>Usage Examples:</b>
+         * <pre>{@code
+         * builder.capacityInMB(64);   // reserves 64 MiB when build() runs
+         * }</pre>
+         *
          * @param capacityInMB the total off-heap memory capacity in megabytes
          * @return this builder
          */
@@ -872,6 +888,11 @@ public class OffHeapCache<K, V> extends AbstractOffHeapCache<K, V> {
          * Sets the maximum size of a single memory block in bytes.
          * Must be {@code 0} (replaced with the default {@code 8192} by {@link #build()}) or between
          * {@code 1024} and {@code 1,048,576} (rounded up to a multiple of {@code 64} bytes).
+         *
+         * <p><b>Usage Examples:</b>
+         * <pre>{@code
+         * builder.maxBlockSizeInBytes(4100);   // rounds up to 4160 bytes at build time
+         * }</pre>
          *
          * @param maxBlockSizeInBytes the maximum block size in bytes
          * @return this builder
@@ -886,6 +907,11 @@ public class OffHeapCache<K, V> extends AbstractOffHeapCache<K, V> {
          * A non-positive value disables periodic maintenance. Expiration on access and
          * asynchronous eviction under memory pressure remain active.
          *
+         * <p><b>Usage Examples:</b>
+         * <pre>{@code
+         * builder.evictDelay(0);   // disables periodic scans, leaving expiry on access enabled
+         * }</pre>
+         *
          * @param evictDelay the maintenance delay in milliseconds
          * @return this builder
          */
@@ -898,6 +924,11 @@ public class OffHeapCache<K, V> extends AbstractOffHeapCache<K, V> {
          * Sets the default time-to-live (TTL) for cache entries in milliseconds.
          * Use {@code 0} or negative for no default TTL expiration.
          *
+         * <p><b>Usage Examples:</b>
+         * <pre>{@code
+         * builder.defaultLiveTime(900_000);   // caps the lifetime at 15 minutes even for frequent reads
+         * }</pre>
+         *
          * @param defaultLiveTime the default TTL in milliseconds
          * @return this builder
          */
@@ -909,6 +940,11 @@ public class OffHeapCache<K, V> extends AbstractOffHeapCache<K, V> {
         /**
          * Sets the default maximum idle time for cache entries in milliseconds.
          * Use {@code 0} or negative for no default idle timeout.
+         *
+         * <p><b>Usage Examples:</b>
+         * <pre>{@code
+         * builder.defaultMaxIdleTime(30_000);   // expires entries after 30 seconds without access
+         * }</pre>
          *
          * @param defaultMaxIdleTime the default maximum idle time in milliseconds
          * @return this builder
@@ -924,6 +960,11 @@ public class OffHeapCache<K, V> extends AbstractOffHeapCache<K, V> {
          * accessed entries, sparing any read or replaced since selection. A value of
          * {@code 0.0f} selects the default ({@code 0.2f}).
          *
+         * <p><b>Usage Examples:</b>
+         * <pre>{@code
+         * builder.vacatingFactor(0.25f);   // targets a quarter of the in-memory entries under pressure
+         * }</pre>
+         *
          * @param vacatingFactor the vacating fraction in {@code [0.0, 1.0]}
          * @return this builder
          */
@@ -935,6 +976,11 @@ public class OffHeapCache<K, V> extends AbstractOffHeapCache<K, V> {
         /**
          * Sets the optional disk spillover store, or {@code null} for memory-only mode.
          *
+         * <p><b>Usage Examples:</b>
+         * <pre>{@code
+         * builder.offHeapStore(store);   // transfers the dedicated store to the cache at build time
+         * }</pre>
+         *
          * @param offHeapStore the spillover store, or {@code null}
          * @return this builder
          */
@@ -945,6 +991,11 @@ public class OffHeapCache<K, V> extends AbstractOffHeapCache<K, V> {
 
         /**
          * Sets whether disk read and write timing statistics are recorded when an {@link OffHeapStore} is configured.
+         *
+         * <p><b>Usage Examples:</b>
+         * <pre>{@code
+         * builder.offHeapStore(store).statsTimeOnDisk(true);   // includes disk timings in stats()
+         * }</pre>
          *
          * @param statsTimeOnDisk {@code true} to record disk I/O timing statistics, {@code false} otherwise
          * @return this builder
@@ -961,6 +1012,15 @@ public class OffHeapCache<K, V> extends AbstractOffHeapCache<K, V> {
          * {@link java.nio.ByteBuffer} values bypass this callback.
          * If you leave the deserializer unset, write the ordinary Kryo parser format when
          * Kryo is available, or the ordinary JSON parser format otherwise.
+         *
+         * <p><b>Usage Examples:</b>
+         * <pre>{@code
+         * // Pair this writer with a UTF-8 reader on a String-valued cache.
+         * builder.serializer((text, out) -> {
+         *     byte[] bytes = text.getBytes(StandardCharsets.UTF_8);
+         *     out.write(bytes, 0, bytes.length);   // writes the payload without a length prefix
+         * });
+         * }</pre>
          *
          * @param serializer the serializer to use
          * @return this builder
@@ -980,6 +1040,12 @@ public class OffHeapCache<K, V> extends AbstractOffHeapCache<K, V> {
          * If you leave the serializer unset, this callback receives the ordinary Kryo parser
          * format when Kryo is available, or the ordinary JSON parser format otherwise.
          *
+         * <p><b>Usage Examples:</b>
+         * <pre>{@code
+         * // Read the raw UTF-8 bytes produced by the matching String serializer.
+         * builder.deserializer((bytes, type) -> new String(bytes, StandardCharsets.UTF_8));   // also handles empty strings
+         * }</pre>
+         *
          * @param deserializer the deserializer to use
          * @return this builder
          * @throws IllegalArgumentException if {@code deserializer} is {@code null}
@@ -996,8 +1062,15 @@ public class OffHeapCache<K, V> extends AbstractOffHeapCache<K, V> {
          * The arguments are the entry's live {@link ActivityPrint} (treat as read-only), its
          * serialized size in bytes, and the elapsed store read time in whole milliseconds.
          * Returning {@code true} requests promotion if the value still fits and has not expired.
-         * It is never consulted for values the {@link #storeSelector(TriFunction)} routed disk-only ({@code 2}):
-         * those always stay on disk.
+         * The cache skips this predicate for values the {@link #storeSelector(TriFunction)}
+         * routed disk-only ({@code 2}) and for values that cannot fit even in an empty cache.
+         *
+         * <p><b>Usage Examples:</b>
+         * <pre>{@code
+         * // Request promotion for small entries whose disk reads take at least five milliseconds.
+         * builder.testerForLoadingItemFromDiskToMemory(
+         *         (activity, bytes, millis) -> bytes <= 4096 && millis >= 5);   // applies to spillover entries
+         * }</pre>
          *
          * @param testerForLoadingItemFromDiskToMemory the predicate to use
          * @return this builder
@@ -1018,6 +1091,13 @@ public class OffHeapCache<K, V> extends AbstractOffHeapCache<K, V> {
          * {@code 1} for memory only or {@code 2} for disk only. A disk-only put without
          * a store returns {@code false}. Any other result, including {@code null}, causes
          * the put to throw {@link IllegalArgumentException}.
+         *
+         * <p><b>Usage Examples:</b>
+         * <pre>{@code
+         * // Keep large values on disk. Smaller values can still spill to the store.
+         * builder.offHeapStore(store).storeSelector(
+         *         (key, value, bytes) -> bytes > 65_536 ? 2 : 0);   // disk only above 64 KiB
+         * }</pre>
          *
          * @param storeSelector the storage selector to use
          * @return this builder

@@ -311,6 +311,12 @@ public record OffHeapCacheStats(int capacity, int size, long sizeOnDisk, long pu
      * promote the entry to memory). See {@link #hitCount()}
      * for the treatment of exceptional reconstruction failures.
      *
+     * <p><b>Usage Examples:</b>
+     * <pre>{@code
+     * // After three memory hits, one disk hit and one miss
+     * double fraction = cache.stats().hitRate();   // returns 0.8
+     * }</pre>
+     *
      * @return the ratio of hits to total get requests, or {@code 0.0} when no get requests have been
      *         recorded (i.e. {@code hitCount + missCount == 0})
      * @see #missRate()
@@ -326,6 +332,12 @@ public record OffHeapCacheStats(int capacity, int size, long sizeOnDisk, long pu
      * Returns the cache miss rate as a fraction in {@code [0.0, 1.0]}.
      * The rate is computed as {@code missCount / (hitCount + missCount)}.
      *
+     * <p><b>Usage Examples:</b>
+     * <pre>{@code
+     * // Use missRate() directly. Both rates are zero before the first lookup.
+     * double fraction = cache.stats().missRate();   // returns 0.0 for a new cache
+     * }</pre>
+     *
      * @return the ratio of misses to total get requests, or {@code 0.0} when no get requests have been
      *         recorded (i.e. {@code hitCount + missCount == 0})
      * @see #hitRate()
@@ -337,7 +349,16 @@ public record OffHeapCacheStats(int capacity, int size, long sizeOnDisk, long pu
 
     /**
      * Returns the fraction of allocated off-heap memory currently occupied by memory-resident entries,
-     * computed as {@code (double) occupiedMemory / allocatedMemory}.
+     * computed as {@code (double) occupiedMemory / allocatedMemory}. Each occupied slot
+     * counts at its full size, including padding. Free slots in a partially used segment
+     * can serve only that segment's slot size, so even low utilization does not guarantee
+     * that a particular value will fit.
+     *
+     * <p><b>Usage Examples:</b>
+     * <pre>{@code
+     * // A single 100-byte payload occupies a 128-byte slot in a 1 MiB cache.
+     * double used = cache.stats().memoryUtilization();   // returns 128.0 / 1_048_576
+     * }</pre>
      *
      * @return the memory utilization ratio, or {@code 0.0} when {@code allocatedMemory == 0}
      * @see #occupiedMemory()

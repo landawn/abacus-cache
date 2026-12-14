@@ -63,6 +63,12 @@ public abstract class AbstractDistributedCacheClient<T> implements DistributedCa
     /**
      * Returns the original server list, including after disconnect.
      *
+     * <p><b>Usage Examples:</b>
+     * <pre>{@code
+     * client.disconnect();   // releases client resources
+     * client.serverUrl();    // still returns the original server list
+     * }</pre>
+     *
      * @return the server URL(s) for this client, never {@code null} or blank
      */
     @Override
@@ -72,6 +78,12 @@ public abstract class AbstractDistributedCacheClient<T> implements DistributedCa
 
     /**
      * Bulk retrieval is optional. This implementation rejects the operation before key validation.
+     *
+     * <p><b>Usage Examples:</b>
+     * <pre>{@code
+     * // A client that inherits the default implementation
+     * client.getBulk("one", "two");   // throws UnsupportedOperationException before dispatch
+     * }</pre>
      *
      * @param keys the keys to request
      * @return a map of hits in subclasses supporting bulk reads
@@ -86,6 +98,12 @@ public abstract class AbstractDistributedCacheClient<T> implements DistributedCa
     /**
      * Bulk retrieval is optional. This implementation rejects the operation before key validation.
      *
+     * <p><b>Usage Examples:</b>
+     * <pre>{@code
+     * // A client that inherits the default implementation
+     * client.getBulk(List.of());   // throws UnsupportedOperationException even for an empty request
+     * }</pre>
+     *
      * @param keys the keys to request
      * @return a map of hits in subclasses supporting bulk reads
      * @throws UnsupportedOperationException always in the base implementation
@@ -99,6 +117,12 @@ public abstract class AbstractDistributedCacheClient<T> implements DistributedCa
     /**
      * Flushing is optional. An override must document its scope because a flush may also
      * remove data belonging to other applications.
+     *
+     * <p><b>Usage Examples:</b>
+     * <pre>{@code
+     * // A test client that inherits the default implementation
+     * testClient.flushAll();   // throws UnsupportedOperationException without sending a command
+     * }</pre>
      *
      * @throws UnsupportedOperationException always in the base implementation
      */
@@ -166,8 +190,9 @@ public abstract class AbstractDistributedCacheClient<T> implements DistributedCa
     /**
      * Validates a bulk-operation key array, rejecting a {@code null} array, {@code null} elements,
      * and keys containing unpaired UTF-16 surrogates.
-     * Provided for custom subclasses implementing {@link #getBulk(String...)} (the built-in clients
-     * perform single-pass snapshotting and validation together).
+     * This helper validates the current array contents without retaining a snapshot.
+     * For a request that may outlive the caller's ownership of the array, copy the array
+     * first and validate the copy that will be sent.
      *
      * @param keys the keys to validate; must not be {@code null} or contain {@code null} elements
      * @throws IllegalArgumentException if {@code keys} is {@code null}, contains a {@code null} element,
@@ -184,8 +209,9 @@ public abstract class AbstractDistributedCacheClient<T> implements DistributedCa
     /**
      * Validates a bulk-operation key collection, rejecting a {@code null} collection, {@code null} elements,
      * and keys containing unpaired UTF-16 surrogates.
-     * Provided for custom subclasses implementing {@link #getBulk(Collection)} (the built-in clients
-     * perform single-pass snapshotting and validation together).
+     * This helper traverses the collection once and does not make a copy. When a collection
+     * can change between iterations, take a private snapshot first and validate that snapshot
+     * to ensure the dispatched keys match those checked.
      *
      * @param keys the keys to validate; must not be {@code null} or contain {@code null} elements
      * @throws IllegalArgumentException if {@code keys} is {@code null}, contains a {@code null} element,

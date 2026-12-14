@@ -14,6 +14,8 @@ import org.junit.jupiter.api.Test;
 
 import com.landawn.abacus.util.Strings;
 
+import net.spy.memcached.FailureMode;
+
 class AbstractDistributedCacheClientIT {
 
     private static final String SERVER_URL = com.landawn.abacus.cache.MemcachedTestSupport.serverUrl();
@@ -78,7 +80,8 @@ class AbstractDistributedCacheClientIT {
         MemcachedBackedClient(final String url) {
             // super(url) validates the URL and throws on null/empty/blank BEFORE any connection is opened.
             super(url);
-            delegate = new SpyMemcached<>(url);
+            // Keep each round trip on the same server even while connections are opening.
+            delegate = new SpyMemcached<>(url, DEFAULT_TIMEOUT, FailureMode.Retry);
         }
 
         @Override
@@ -119,11 +122,6 @@ class AbstractDistributedCacheClientIT {
         @Override
         public void disconnect() {
             delegate.disconnect();
-        }
-
-        // Test-only access to the protected toSeconds helper.
-        int callToSeconds(final long liveTime) {
-            return toSeconds(liveTime);
         }
     }
 }

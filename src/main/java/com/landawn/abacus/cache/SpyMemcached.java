@@ -18,16 +18,21 @@ import java.io.IOException;
 import java.lang.reflect.InvocationTargetException;
 import java.lang.reflect.Proxy;
 import java.net.InetSocketAddress;
+import java.net.SocketAddress;
 import java.nio.ByteBuffer;
+import java.nio.channels.SocketChannel;
 import java.nio.charset.StandardCharsets;
 import java.util.ArrayList;
 import java.util.Arrays;
+import java.util.BitSet;
 import java.util.Collection;
 import java.util.HashSet;
+import java.util.Iterator;
 import java.util.LinkedHashSet;
 import java.util.List;
 import java.util.Map;
 import java.util.Set;
+import java.util.concurrent.BlockingQueue;
 import java.util.concurrent.CancellationException;
 import java.util.concurrent.ConcurrentLinkedQueue;
 import java.util.concurrent.ExecutionException;
@@ -60,6 +65,7 @@ import net.spy.memcached.FailureMode;
 import net.spy.memcached.MemcachedClient;
 import net.spy.memcached.MemcachedClientIF;
 import net.spy.memcached.MemcachedConnection;
+import net.spy.memcached.MemcachedNode;
 import net.spy.memcached.OperationFactory;
 import net.spy.memcached.internal.BulkFuture;
 import net.spy.memcached.internal.CheckedOperationTimeoutException;
@@ -80,6 +86,7 @@ import net.spy.memcached.ops.OperationStatus;
 import net.spy.memcached.ops.StatusCode;
 import net.spy.memcached.ops.StoreOperation;
 import net.spy.memcached.ops.StoreType;
+import net.spy.memcached.protocol.ascii.AsciiMemcachedNodeImpl;
 import net.spy.memcached.protocol.ascii.AsciiOperationFactory;
 import net.spy.memcached.transcoders.SerializingTranscoder;
 import net.spy.memcached.transcoders.Transcoder;
@@ -100,7 +107,7 @@ interface LegacySpyMemcachedAsyncApi<T> {
      *
      * @param key the cache key whose associated value is to be retrieved
      * @return a {@link Future} that will yield the cached object of type {@code T}, or {@code null}
-     *         if absent, stored as {@code null}, or decoded as {@code null} by the fallback transcoder
+     *         if absent, stored as {@code null}, or decoded as {@code null} by the active transcoder
      * @throws IllegalStateException if this client has been disconnected or is being disconnected, or if the
      *         operation cannot be enqueued because the operation queue remains full beyond the client's maximum
      *         block time or the calling thread is interrupted before or while waiting for queue space
@@ -220,13 +227,15 @@ interface LegacySpyMemcachedAsyncApi<T> {
 
 /**
  * A Memcached distributed cache client implementation backed by the SpyMemcached library.
- * Provides synchronous and asynchronous access to one or more Memcached servers. When the
- * Kryo parser is available on the classpath ({@link ParserFactory#isKryoParserAvailable()}),
- * a {@link KryoTranscoder} is installed for serialization. Otherwise the default SpyMemcached
- * transcoder handles common scalar values and uses Java serialization for other objects.
+ * Provides synchronous and asynchronous access to one or more Memcached servers. Unless a
+ * {@linkplain #SpyMemcached(String, long, FailureMode, Transcoder) custom transcoder} is supplied,
+ * this client uses a {@link KryoTranscoder} when {@link ParserFactory#isKryoParserAvailable()}
+ * returns {@code true}. Otherwise the default SpyMemcached transcoder handles common scalar
+ * values and uses Java serialization for other objects.
  * All readers and writers of a key must agree on its encoding. The default transcoder can
  * return {@code null} for undecodable data. Use {@link #containsKey(String)} to test presence
- * independently of decoding. A temporary read error fails the operation, including bulk reads.
+ * independently of decoding. A single-key read rejects an unrelated or duplicate value before
+ * decoding it. A temporary read error fails the operation, including bulk reads.
  * A bulk read that encounters a server error or a queue timeout stops waiting for other
  * servers and attempts to cancel the remaining work.
  *
@@ -241,7 +250,7 @@ interface LegacySpyMemcachedAsyncApi<T> {
  * <p><b>Thread Safety:</b> Instances of this class are safe for concurrent use by multiple
  * threads. The wrapper delegates to a single shared {@link MemcachedClient}, which performs
  * network I/O on a dedicated selector thread and serializes commands through its internal
- * operation queue; concurrent calls from application threads enqueue operations safely.
+ * operation queue. A caller-supplied transcoder must also be safe for concurrent use.
  * Disconnect publishes a terminal lifecycle flag before delegate shutdown starts. Cache
  * operations begun afterward fail deterministically with {@link IllegalStateException}; an
  * operation already past its lifecycle check can still race with shutdown and surface the
@@ -282,6 +291,8 @@ interface LegacySpyMemcachedAsyncApi<T> {
  *
  * <p><b>Routing:</b> With multiple servers the default {@link FailureMode#Redistribute}
  * can redirect a key to a different server when the primary is unreachable or still connecting.
+ * The servers do not replicate these writes. A read after a successful write can therefore
+ * miss the value or return an older one once the primary connects.
  * Conditional writes and counters are atomic only on the server that handles the command.
  * Pass {@link FailureMode#Retry} to {@link #SpyMemcached(String, long, FailureMode)} to keep
  * single-key operations on the primary. Bulk reads can still select an available alternate server.
@@ -316,8 +327,9 @@ interface LegacySpyMemcachedAsyncApi<T> {
  * {@code RuntimeException} (see {@link #asyncFlushAll()}), and a bulk-get future cancels the
  * request and throws {@link ExecutionException} with a {@code TimeoutException} cause, unless the
  * reply arrived after the wait expired, which it then returns (see
- * {@link #asyncGetBulk(String...)}). Value decoding runs after that wait and is not bounded by
- * it; synchronous retrieval methods have the same limitation. In particular, this class wraps
+ * {@link #asyncGetBulk(String...)}). The response timeout excludes value decoding for both
+ * synchronous and asynchronous retrieval. A decoder can run on a worker or on the thread
+ * retrieving the result, depending on the transcoder. In particular, this class wraps
  * spymemcached's otherwise effectively-unbounded bulk-get {@code Future#get()} so a written
  * request to an unresponsive server cannot pin the caller indefinitely.
  * For a single-key future, spymemcached treats any expired wait, including a caller-timed
@@ -339,6 +351,10 @@ interface LegacySpyMemcachedAsyncApi<T> {
  * disconnect, both single-key and bulk requests preserve that error as the cause. A reconnect
  * also leaves an already timed-out single-key request in the failed state. Once {@code cancel} has cancelled a
  * future, a reply or failure that completes the request meanwhile is discarded.
+ * If a disconnect interrupts a partially written command, the driver rewinds that command.
+ * A server error received during the write prevents a replay. The client also checks for
+ * cancellation or expiry before resending on the new connection.
+ * A fully transmitted command can still take effect even when its reply is lost.
  *
  * <p><b>Subclassing:</b> the four bulk-get methods ({@link #getBulk(String...)},
  * {@link #getBulk(Collection)}, {@link #asyncGetBulk(String...)}, and
@@ -430,7 +446,9 @@ public class SpyMemcached<T> extends AbstractDistributedCacheClient<T> implement
 
         @Override
         public int getMaxSize() {
-            return CachedData.MAX_SIZE;
+            // The driver has already read the byte[] when it constructs CachedData. A second
+            // size limit here would fail on its I/O thread for entries written with a larger codec.
+            return Integer.MAX_VALUE;
         }
     };
 
@@ -438,7 +456,9 @@ public class SpyMemcached<T> extends AbstractDistributedCacheClient<T> implement
         static final KryoTranscoder<Object> INSTANCE = new KryoTranscoder<>();
     }
 
-    private final MemcachedClient mc;
+    // Keep the delegate available as the private shutdown monitor until teardown finishes.
+    // Dropping it afterward also releases the node queues, buffers and custom transcoder.
+    private volatile MemcachedClient mc;
 
     /**
      * The effective (clamped) operation timeout, used by {@link #resultOf(Future)} as the bound
@@ -525,6 +545,16 @@ public class SpyMemcached<T> extends AbstractDistributedCacheClient<T> implement
      * can route the request to another server. Spymemcached chooses servers for bulk reads
      * independently of this policy.
      *
+     * <p><b>Usage Examples:</b>
+     * <pre>{@code
+     * SpyMemcached<String> cache = new SpyMemcached<>(servers, 2_000, FailureMode.Retry);
+     * try {
+     *     cache.get("theme");   // waits for the assigned server subject to the operation timeout
+     * } finally {
+     *     cache.disconnect();   // stops the I/O thread
+     * }
+     * }</pre>
+     *
      * @param serverUrl one or more resolvable {@code host:port} addresses separated by commas or whitespace
      * @param timeout the positive operation timeout in milliseconds, capped as in {@link #SpyMemcached(String, long)}
      * @param failureMode the non-null spymemcached routing policy
@@ -540,6 +570,21 @@ public class SpyMemcached<T> extends AbstractDistributedCacheClient<T> implement
      * Creates a client with explicit routing policy and optional custom {@link Transcoder}.
      * When {@code transcoder} is {@code null}, a {@link KryoTranscoder} is installed if Kryo is
      * available on the classpath; otherwise spymemcached's default {@link SerializingTranscoder} is used.
+     * A custom transcoder can be called concurrently. Keep {@link Transcoder#getMaxSize()} and
+     * {@link Transcoder#asyncDecode(CachedData)} fast because the driver's I/O thread calls them.
+     * A payload above that limit or an exception preparing the decoder fails the
+     * affected read. Asynchronous reads expose the cause through {@link ExecutionException}.
+     *
+     * <p><b>Usage Examples:</b>
+     * <pre>{@code
+     * // Use matching transcoders on the readers and writers of these keys.
+     * SpyMemcached<String> cache = new SpyMemcached<>(servers, 2_000, FailureMode.Retry, new SerializingTranscoder());
+     * try {
+     *     cache.put("theme", "blue", 60_000);   // uses the explicit transcoder even when Kryo is available
+     * } finally {
+     *     cache.disconnect();                   // releases the client
+     * }
+     * }</pre>
      *
      * @param serverUrl one or more resolvable {@code host:port} addresses separated by commas or whitespace
      * @param timeout the positive operation timeout in milliseconds, capped as in {@link #SpyMemcached(String, long)}
@@ -603,8 +648,10 @@ public class SpyMemcached<T> extends AbstractDistributedCacheClient<T> implement
      *
      * @param key the cache key whose associated value is to be retrieved; must not be {@code null}
      * @return the cached object of type {@code T}, or {@code null} if not found, expired, evicted,
-     *         stored as {@code null}, or decoded as {@code null} by the fallback transcoder
-     * @throws IllegalStateException if this client has been disconnected or is being disconnected, or if the
+     *         stored as {@code null}, or decoded as {@code null} by the active transcoder
+     * @throws IllegalStateException if the response is inconsistent with the requested key,
+     *         the decoder rejects the received payload as an invalid argument, this
+     *         client has been disconnected or is being disconnected, or the
      *         operation cannot be enqueued because the operation queue remains full beyond the client's maximum
      *         block time or the calling thread is interrupted before or while waiting for queue space
      * @throws IllegalArgumentException if {@code key} is {@code null}, contains an unpaired UTF-16 surrogate,
@@ -622,18 +669,26 @@ public class SpyMemcached<T> extends AbstractDistributedCacheClient<T> implement
     /**
      * Checks whether the server currently has an entry for {@code key}. This performs a GET and
      * transfers the stored bytes without deserializing the value. A stored {@code null}, a native
-     * counter and an empty payload all count as present. The result can change immediately.
+     * counter and an empty payload all count as present, even if the payload exceeds this
+     * client's value transcoder limit. The result can change immediately.
+     *
+     * <p><b>Usage Examples:</b>
+     * <pre>{@code
+     * cache.incr("views", 1, 1, 60_000);   // creates or increments a native counter
+     * cache.containsKey("views");          // returns true without decoding it as an object
+     * }</pre>
      *
      * @param key a valid Memcached key as defined by {@link #checkKey(String)}
      * @return {@code true} if the server returned an entry, or {@code false} for a confirmed miss
-     * @throws IllegalStateException if disconnected or unable to enqueue the request
+     * @throws IllegalStateException if disconnected, unable to enqueue the request, or the server
+     *         returned an inconsistent response
      * @throws IllegalArgumentException if the key is invalid
      * @throws RuntimeException if the request fails, times out, is cancelled or is interrupted
      */
     public boolean containsKey(final String key) throws IllegalStateException, IllegalArgumentException, RuntimeException {
-        assertNotShutdown();
+        final MemcachedClient client = openClient();
         checkKey(key);
-        return Boolean.TRUE.equals(resultOf(enqueue(() -> mc.asyncGet(key, PRESENCE_TRANSCODER))));
+        return Boolean.TRUE.equals(resultOf(enqueue(() -> client.asyncGet(key, PRESENCE_TRANSCODER))));
     }
 
     /**
@@ -642,7 +697,9 @@ public class SpyMemcached<T> extends AbstractDistributedCacheClient<T> implement
      * returns after validation and enqueueing without waiting for the server response; enqueueing
      * can still block briefly if the operation queue is full. The returned Future can be used to
      * check completion status and retrieve the result when available. The operation timeout is
-     * configured during client construction.
+     * configured during client construction. An inconsistent reply or a decoder failure
+     * completes the future exceptionally. Its {@code get()} reports the cause through
+     * {@link ExecutionException}.
      *
      * <p><b>Thread Safety:</b> This method is thread-safe and can be called concurrently from multiple threads.
      *
@@ -666,7 +723,7 @@ public class SpyMemcached<T> extends AbstractDistributedCacheClient<T> implement
      *
      * @param key the cache key whose associated value is to be retrieved; must not be {@code null}
      * @return a {@link ContinuableFuture} that will yield the cached object of type {@code T}, or
-     *         {@code null} if absent, stored as {@code null}, or decoded as {@code null} by the fallback transcoder
+     *         {@code null} if absent, stored as {@code null}, or decoded as {@code null} by the active transcoder
      * @throws IllegalStateException if this client has been disconnected or is being disconnected, or if the
      *         operation cannot be enqueued because the operation queue remains full beyond the client's maximum
      *         block time or the calling thread is interrupted before or while waiting for queue space
@@ -683,24 +740,23 @@ public class SpyMemcached<T> extends AbstractDistributedCacheClient<T> implement
     // resultOf to restore the interrupt status that the delegate's blocking get discards.
     @SuppressWarnings("unchecked")
     private Future<T> enqueueGet(final String key) {
-        assertNotShutdown();
+        final MemcachedClient client = openClient();
         checkKey(key);
-        return (Future<T>) enqueue(() -> mc.asyncGet(key));
+        return (Future<T>) enqueue(() -> client.asyncGet(key));
     }
 
     /**
      * Retrieves multiple objects in one batched request. The client generally sends one operation
      * to each server owning at least one requested key, reducing round-trips versus individual gets.
-     * Keys not found in the cache or that have expired
-     * will not be present in the returned map; keys explicitly stored with a {@code null} value
-     * (when the Kryo transcoder is active) are included in the map with a {@code null} value.
-     * This is a synchronous operation that blocks until
-     * complete or timeout. The caller's array is copied before validation and dispatch, so later
-     * mutation cannot change the in-flight request.
+     * The result omits missing and expired keys. With the Kryo transcoder, a stored {@code null}
+     * appears as a mapping to {@code null}. The caller's array is copied before validation
+     * and dispatch, so later mutations cannot change the request.
      *
      * <p>If any server's request expires in the write queue, the whole read fails with a timeout
      * cause. This keeps keys omitted by a stalled or reconnecting server from being mistaken for
      * cache misses. A temporary read error from any server also fails the entire read.
+     * Each server may return its hits in any order. A duplicate value or a value for
+     * a key outside that server's request fails the read.
      *
      * <p><b>Thread Safety:</b> This method is thread-safe and can be called concurrently from multiple threads.
      * The implementation handles concurrent access safely across distributed cache clients.
@@ -731,7 +787,9 @@ public class SpyMemcached<T> extends AbstractDistributedCacheClient<T> implement
      * @return a map containing the found key-value pairs (including entries stored with a {@code null}
      *         value when the Kryo transcoder is active); never {@code null}, but possibly empty
      *         if no keys are found
-     * @throws IllegalStateException if this client has been disconnected or is being disconnected, or if the
+     * @throws IllegalStateException if a server returns an unrequested or repeated key,
+     *         the decoder rejects a stored payload as an invalid argument,
+     *         this client has been disconnected or is being disconnected, or the
      *         operation cannot be enqueued because the operation queue remains full beyond the client's maximum
      *         block time or the calling thread is interrupted before or while waiting for queue space
      * @throws IllegalArgumentException if {@code keys} is {@code null}, contains a {@code null} element or a
@@ -758,6 +816,8 @@ public class SpyMemcached<T> extends AbstractDistributedCacheClient<T> implement
      * <p>If a server's request expires before it is written, the future fails with an
      * {@link ExecutionException} whose cause is a {@link TimeoutException}. A temporary
      * read error on any server also fails the entire read, even if another server is pending.
+     * A duplicate or unrequested key in a server's reply fails the future with an
+     * {@link IllegalStateException} cause, even if another server was asked for that key.
      * A no-argument {@link Future#get()} is bounded by the configured operation timeout; if that
      * outer wait expires, the delegate is cancelled and {@link ExecutionException} is thrown with
      * a {@link TimeoutException} cause (a reply that arrived after the wait expired is returned
@@ -804,23 +864,17 @@ public class SpyMemcached<T> extends AbstractDistributedCacheClient<T> implement
 
     @SuppressWarnings("unchecked")
     private Future<Map<String, T>> enqueueBulkGet(final String[] keys) {
-        assertNotShutdown();
+        final MemcachedClient client = openClient();
         final String[] snapshot = snapshotBulkKeys(keys);
-        final Future<?> future = Batch.dispatch(() -> mc.asyncGetBulk(snapshot), BulkReadFuture::new);
+        final Future<?> future = Batch.dispatch(() -> client.asyncGetBulk(snapshot), BulkReadFuture::new);
         return (Future<Map<String, T>>) future;
     }
 
     /**
      * Retrieves multiple objects from the cache using a batched collection request. The client
-     * generally sends one operation to each server owning at least one requested key. Keys not
-     * found in the cache or that have expired
-     * will not be present in the returned map; keys explicitly stored with a {@code null} value
-     * (when the Kryo transcoder is active) are included in the map with a {@code null} value.
-     * This is a synchronous operation that blocks until
-     * complete or timeout. The collection is copied and that snapshot is validated before dispatch;
-     * later caller mutation cannot affect the request.
-     *
-     * <p>A timeout in any server's write queue fails the whole read, as described by
+     * generally sends one operation to each server owning at least one requested key. The client
+     * validates a snapshot of the collection before dispatch. Later mutations cannot affect the request.
+     * The rules for missing keys, stored nulls, timeouts and invalid replies are the same as for
      * {@link #getBulk(String...)}.
      *
      * <p><b>Thread Safety:</b> This method is thread-safe and can be called concurrently from multiple threads.
@@ -852,7 +906,9 @@ public class SpyMemcached<T> extends AbstractDistributedCacheClient<T> implement
      * @return a map containing the found key-value pairs (including entries stored with a {@code null}
      *         value when the Kryo transcoder is active); never {@code null}, but possibly empty
      *         if no keys are found
-     * @throws IllegalStateException if this client has been disconnected or is being disconnected, or if the
+     * @throws IllegalStateException if a server returns an unrequested or repeated key,
+     *         the decoder rejects a stored payload as an invalid argument,
+     *         this client has been disconnected or is being disconnected, or the
      *         operation cannot be enqueued because the operation queue remains full beyond the client's maximum
      *         block time or the calling thread is interrupted before or while waiting for queue space
      * @throws IllegalArgumentException if {@code keys} is {@code null}, contains a {@code null} element or a
@@ -876,7 +932,7 @@ public class SpyMemcached<T> extends AbstractDistributedCacheClient<T> implement
      * The client generally sends one operation to each
      * involved server. The collection is copied and that snapshot is validated before dispatch.
      *
-     * <p>A timeout in any server's write queue fails the whole read, as described by
+     * <p>A timeout in any server's write queue or an invalid reply fails the whole read, as described by
      * {@link #asyncGetBulk(String...)}.
      * No-argument and caller-timed {@code get} behavior is the same as documented by
      * {@link #asyncGetBulk(String...)}.
@@ -918,11 +974,11 @@ public class SpyMemcached<T> extends AbstractDistributedCacheClient<T> implement
 
     @SuppressWarnings("unchecked")
     private Future<Map<String, T>> enqueueBulkGet(final Collection<String> keys) {
-        assertNotShutdown();
+        openClient();
         final List<String> snapshot = snapshotBulkKeys(keys);
         // Collection.toArray can run application code, including disconnect().
-        assertNotShutdown();
-        final Future<?> future = Batch.dispatch(() -> mc.asyncGetBulk(snapshot), BulkReadFuture::new);
+        final MemcachedClient client = openClient();
+        final Future<?> future = Batch.dispatch(() -> client.asyncGetBulk(snapshot), BulkReadFuture::new);
         return (Future<Map<String, T>>) future;
     }
 
@@ -930,9 +986,8 @@ public class SpyMemcached<T> extends AbstractDistributedCacheClient<T> implement
      * Takes ownership of a stable key-array view before validation and dispatch. A caller retains
      * ownership of a varargs array and may mutate it as soon as this method starts; dispatching the
      * live array after validation would create a time-of-check/time-of-use gap. Repeated keys are
-     * dispatched once (and validated once): spymemcached's text protocol would otherwise send each
-     * repetition and decode its value again, while the result map has one entry per distinct key
-     * either way.
+     * validated and dispatched once. This avoids repeating the driver's key validation and
+     * routing work before the ASCII operation builds its own set.
      *
      * @param keys the caller-supplied key array; must not be {@code null}
      * @return a validated private copy of {@code keys}, without repeated keys
@@ -964,13 +1019,14 @@ public class SpyMemcached<T> extends AbstractDistributedCacheClient<T> implement
         // An arbitrary Set can use identity or a comparator inconsistent with String.equals.
         // Only skip deduplication for known implementations with string equality.
         final Class<?> type = keys.getClass();
-        final boolean distinct = type == HashSet.class || type == LinkedHashSet.class || type.getName().startsWith("java.util.ImmutableCollections$Set");
+        final boolean distinct = type == HashSet.class || type == LinkedHashSet.class || type == Set.of().getClass();
         return Arrays.asList(validateAndCompact(raw, distinct));
     }
 
     private static String[] validateAndCompact(final String[] snapshot, final boolean alreadyDistinct) {
-        // Bound the initial table for duplicate-heavy inputs. It grows with distinct keys only.
-        final Set<String> seen = alreadyDistinct || snapshot.length < 2 ? null : HashSet.newHashSet(Math.min(snapshot.length, 1024));
+        // At most six equality checks for a tiny request avoid a HashSet, table and one node per
+        // key. For larger duplicate-heavy inputs, cap the initial table and grow with distinct keys.
+        final Set<String> seen = alreadyDistinct || snapshot.length <= 4 ? null : HashSet.newHashSet(Math.min(snapshot.length, 1024));
         int distinct = 0;
 
         for (int i = 0; i < snapshot.length; i++) {
@@ -979,7 +1035,7 @@ public class SpyMemcached<T> extends AbstractDistributedCacheClient<T> implement
                 throw new IllegalArgumentException("'keys' cannot contain a null element at index: " + i);
             }
 
-            if (seen == null || seen.add(key)) {
+            if (alreadyDistinct || (seen == null ? !containsEarlierKey(snapshot, distinct, key) : seen.add(key))) {
                 checkKey(key);
                 // The write index never passes the read index, so this preserves encounter order.
                 snapshot[distinct++] = key;
@@ -987,6 +1043,15 @@ public class SpyMemcached<T> extends AbstractDistributedCacheClient<T> implement
         }
 
         return distinct == snapshot.length ? snapshot : Arrays.copyOf(snapshot, distinct);
+    }
+
+    private static boolean containsEarlierKey(final String[] keys, final int count, final String key) {
+        for (int i = 0; i < count; i++) {
+            if (key.equals(keys[i])) {
+                return true;
+            }
+        }
+        return false;
     }
 
     /**
@@ -1123,7 +1188,7 @@ public class SpyMemcached<T> extends AbstractDistributedCacheClient<T> implement
 
                 // With unknown completion status it is unsafe to cancel or poll for a late result.
                 // Keep the original failed wait visible to every reader, just as on a failed cancel.
-                waitFailure.addSuppressed(probeFailure);
+                CacheCleanup.suppressOnce(waitFailure, probeFailure);
                 result = FAILED;
                 terminalFailure = waitFailure instanceof final ExecutionException e ? e : new ExecutionException(waitFailure);
                 return false;
@@ -1469,9 +1534,7 @@ public class SpyMemcached<T> extends AbstractDistributedCacheClient<T> implement
                 throw settle(e, DECLINED);
             } catch (final TimeoutException unexpected) {
                 // Cannot happen (the delegate is done); report the original expiry if it does.
-                if (unexpected != waitTimeout) {
-                    waitTimeout.addSuppressed(unexpected);
-                }
+                CacheCleanup.suppressOnce(waitTimeout, unexpected);
                 throw new ExecutionException(waitTimeout);
             }
         }
@@ -1613,6 +1676,12 @@ public class SpyMemcached<T> extends AbstractDistributedCacheClient<T> implement
     /**
      * Compatibility alias for {@link #asyncPut(String, Object, long)}.
      *
+     * <p><b>Usage Examples:</b>
+     * <pre>{@code
+     * // Migrate an existing Future variable without changing its declared type.
+     * Future<Boolean> write = cache.asyncPut("theme", "blue", 60_000);   // dispatches the write
+     * }</pre>
+     *
      * @param key the cache key; must not be {@code null}
      * @param value the value to cache
      * @param liveTime the time-to-live in milliseconds
@@ -1657,9 +1726,8 @@ public class SpyMemcached<T> extends AbstractDistributedCacheClient<T> implement
      *     System.out.println("User already exists in cache"); // printed when add returned false (key present)
      * }
      *
-     * // Install a shared entry only once (no read-then-write race)
-     * boolean installed = cache.add("user:system", systemUser, 0); // no expiration; false when already present
-     * System.out.println(installed ? "System user installed" : "System user already exists");
+     * // Install a shared entry only once.
+     * cache.add("user:system", systemUser, 0);   // returns false if the key already exists
      *
      * cache.add((String) null, user, 3600000); // throws IllegalArgumentException (key must not be null)
      * }</pre>
@@ -1876,14 +1944,14 @@ public class SpyMemcached<T> extends AbstractDistributedCacheClient<T> implement
     }
 
     private Future<Boolean> enqueueStore(final StoreType type, final String key, final T value, final long liveTime) {
-        assertNotShutdown();
+        final MemcachedClient client = openClient();
         checkKey(key);
-        checkValue(value);
+        checkValue(client, value);
         final int expiration = toMemcachedExpiration(liveTime);
         return enqueue(() -> switch (type) {
-            case set -> mc.set(key, expiration, value);
-            case add -> mc.add(key, expiration, value);
-            case replace -> mc.replace(key, expiration, value);
+            case set -> client.set(key, expiration, value);
+            case add -> client.add(key, expiration, value);
+            case replace -> client.replace(key, expiration, value);
         });
     }
 
@@ -1982,13 +2050,19 @@ public class SpyMemcached<T> extends AbstractDistributedCacheClient<T> implement
     }
 
     private Future<Boolean> enqueueRemove(final String key) {
-        assertNotShutdown();
+        final MemcachedClient client = openClient();
         checkKey(key);
-        return enqueue(() -> mc.delete(key));
+        return enqueue(() -> client.delete(key));
     }
 
     /**
      * Compatibility alias for {@link #asyncRemove(String)}.
+     *
+     * <p><b>Usage Examples:</b>
+     * <pre>{@code
+     * // The replacement also works with an existing Future variable.
+     * Future<Boolean> removal = cache.asyncRemove("theme");   // resolves to false if the key was absent
+     * }</pre>
      *
      * @param key the cache key to remove; must not be {@code null}
      * @return a future that completes with {@code true} when the key was removed, or {@code false}
@@ -2156,8 +2230,8 @@ public class SpyMemcached<T> extends AbstractDistributedCacheClient<T> implement
      * @param key the cache key whose associated value is to be incremented; must not be {@code null}
      * @param delta the amount by which to increment the value when the key already exists;
      *              must be non-negative
-     * @param defaultValue the initial value to set if the key does not exist; on first-write this
-     *                     value is stored verbatim ({@code delta} is NOT added on insert)
+     * @param defaultValue the non-negative initial value stored for an absent key.
+     *                     The first insert stores this value unchanged, without applying {@code delta}.
      * @return the value after the operation: {@code defaultValue} if the key did not exist (no
      *         delta applied on insert), otherwise the previously stored value plus {@code delta};
      *         {@code -1} if the key could neither be found nor seeded (e.g., deleted concurrently
@@ -2221,8 +2295,8 @@ public class SpyMemcached<T> extends AbstractDistributedCacheClient<T> implement
      * @param key the cache key whose associated value is to be incremented; must not be {@code null}
      * @param delta the amount by which to increment the value when the key already exists;
      *              must be non-negative
-     * @param defaultValue the initial value to set if the key does not exist; on first-write this
-     *                     value is stored verbatim ({@code delta} is NOT added on insert)
+     * @param defaultValue the non-negative initial value stored for an absent key.
+     *                     The first insert stores this value unchanged, without applying {@code delta}.
      * @param liveTime the time-to-live in milliseconds for the key ({@code 0} or negative means no
      *                 expiration); a positive value is converted to seconds, rounded up if not exact;
      *                 values over 30 days are stored as an absolute expiration timestamp. A TTL whose
@@ -2402,8 +2476,8 @@ public class SpyMemcached<T> extends AbstractDistributedCacheClient<T> implement
      * @param key the cache key whose associated value is to be decremented; must not be {@code null}
      * @param delta the amount by which to decrement the value when the key already exists;
      *              must be non-negative
-     * @param defaultValue the initial value to set if the key does not exist; on first-write this
-     *                     value is stored verbatim ({@code delta} is NOT subtracted on insert)
+     * @param defaultValue the non-negative initial value stored for an absent key.
+     *                     The first insert stores this value unchanged, without applying {@code delta}.
      * @return the value after the operation: {@code defaultValue} if the key did not exist (no
      *         delta applied on insert), otherwise the previously stored value minus {@code delta},
      *         clamped at {@code 0}; {@code -1} if the key could neither be found nor seeded
@@ -2468,8 +2542,8 @@ public class SpyMemcached<T> extends AbstractDistributedCacheClient<T> implement
      * @param key the cache key whose associated value is to be decremented; must not be {@code null}
      * @param delta the amount by which to decrement the value when the key already exists;
      *              must be non-negative
-     * @param defaultValue the initial value to set if the key does not exist; on first-write this
-     *                     value is stored verbatim ({@code delta} is NOT subtracted on insert)
+     * @param defaultValue the non-negative initial value stored for an absent key.
+     *                     The first insert stores this value unchanged, without applying {@code delta}.
      * @param liveTime the time-to-live in milliseconds for the key ({@code 0} or negative means no
      *                 expiration); a positive value is converted to seconds, rounded up if not exact;
      *                 values over 30 days are stored as an absolute expiration timestamp. A TTL whose
@@ -2495,21 +2569,21 @@ public class SpyMemcached<T> extends AbstractDistributedCacheClient<T> implement
         return mutateWithAsciiSeed(Mutator.decr, key, delta, defaultValue, liveTime);
     }
 
-    private void checkCounter(final String key, final long delta) {
-        assertNotShutdown();
+    private MemcachedClient counterClient(final String key, final long delta) {
+        final MemcachedClient client = openClient();
         checkKey(key);
         N.checkArgNotNegative(delta, cs.delta);
+        return client;
     }
 
     private long mutate(final Mutator operation, final String key, final long delta) {
-        checkCounter(key, delta);
-        return sendMutation(operation, key, delta);
+        return sendMutation(counterClient(key, delta), operation, key, delta);
     }
 
     // Use the asynchronous operation even for synchronous counters. The driver's blocking API
     // loses the interrupt flag and returns the same -1 for errors and a missing key.
-    private long sendMutation(final Mutator operation, final String key, final long delta) {
-        final OperationFuture<Long> future = enqueue(() -> operation == Mutator.incr ? mc.asyncIncr(key, delta) : mc.asyncDecr(key, delta));
+    private long sendMutation(final MemcachedClient client, final Mutator operation, final String key, final long delta) {
+        final OperationFuture<Long> future = enqueue(() -> operation == Mutator.incr ? client.asyncIncr(key, delta) : client.asyncDecr(key, delta));
         final Long boxed = resultOf(future);
         if (boxed == null) {
             throw new IllegalStateException("Unexpected null Memcached counter response: " + future.getStatus());
@@ -2592,12 +2666,12 @@ public class SpyMemcached<T> extends AbstractDistributedCacheClient<T> implement
      *         interrupted while waiting, or if the key holds a value that is not an ASCII decimal counter
      */
     private long mutateWithAsciiSeed(final Mutator operation, final String key, final long delta, final long defaultValue, final long liveTime) {
-        checkCounter(key, delta);
+        final MemcachedClient client = counterClient(key, delta);
         // The server cannot mutate a negative ASCII seed. Validate the seed and TTL before
         // any mutation, even when a hit would not use either one.
         N.checkArgNotNegative(defaultValue, cs.defaultValue);
         final int expiration = toMemcachedExpiration(liveTime);
-        final long result = sendMutation(operation, key, delta);
+        final long result = sendMutation(client, operation, key, delta);
 
         if (result != -1) {
             return result;
@@ -2605,15 +2679,14 @@ public class SpyMemcached<T> extends AbstractDistributedCacheClient<T> implement
 
         // Recheck before each follow-up request. A graceful disconnect can start between
         // round-trips and leave work enqueued behind its queue-draining barrier.
-        assertNotShutdown();
-        final OperationFuture<Boolean> addFuture = enqueue(() -> mc.add(key, expiration, String.valueOf(defaultValue), ASCII_COUNTER_TRANSCODER));
+        final MemcachedClient seedClient = openClient();
+        final OperationFuture<Boolean> addFuture = enqueue(() -> seedClient.add(key, expiration, String.valueOf(defaultValue), ASCII_COUNTER_TRANSCODER));
         if (mutationResult(addFuture, StatusCode.ERR_NOT_STORED)) {
             return defaultValue;
         }
 
         // Only a confirmed lost add justifies applying the delta to a competing writer's value.
-        assertNotShutdown();
-        return sendMutation(operation, key, delta);
+        return sendMutation(openClient(), operation, key, delta);
     }
 
     /**
@@ -2635,26 +2708,10 @@ public class SpyMemcached<T> extends AbstractDistributedCacheClient<T> implement
      *
      * <p><b>Usage Examples:</b>
      * <pre>{@code
-     * // WARNING: This can remove ALL data from every configured cache server!
-     * cache.flushAll();                              // waits for all configured servers
-     * System.out.println("All servers accepted the flush");
-     *
-     * // Safe usage in testing
+     * // Use only with dedicated test servers. The flush affects every namespace.
      * @AfterEach
-     * public void cleanupCache() {
-     *     if (isTestEnvironment()) {
-     *         cache.flushAll(); // requests a flush from every configured server
-     *     }
-     * }
-     *
-     * // Production usage with confirmation
-     * public void clearCache(String confirmationToken) {
-     *     if (!"CONFIRM_FLUSH_ALL".equals(confirmationToken)) {
-     *         throw new IllegalArgumentException("Invalid confirmation");
-     *     }
-     *     logger.warn("Flushing all cache data"); // audit the impending destructive flush
-     *     cache.flushAll(); // requests a flush from every configured server
-     *     auditLog.record("CACHE_FLUSH_ALL", user); // record the destructive action
+     * void clearTestCache() {
+     *     cache.flushAll();   // waits for all servers and throws if any reject the flush
      * }
      * }</pre>
      *
@@ -2691,7 +2748,7 @@ public class SpyMemcached<T> extends AbstractDistributedCacheClient<T> implement
      * request, the future reports cancellation and abandons requests still queued for transmission.
      * If cancellation callbacks fail, the client attempts the remaining cancellations before
      * propagating the first failure with any subsequent failures suppressed.
-     * Reconnecting after a server error cannot change a completed rejection into cancellation.
+     * Each node's first status stands even if a reconnect cancels its operation before completion.
      * Requests whose transmission has already begun can still take effect.
      * No-argument {@link Future#get()} waits for server responses up to the configured operation timeout.
      * If the wait expires and a reply is already available during cleanup, the future keeps that result.
@@ -2709,21 +2766,13 @@ public class SpyMemcached<T> extends AbstractDistributedCacheClient<T> implement
      *
      * <p><b>Usage Examples:</b>
      * <pre>{@code
-     * // Simple async flush
-     * ContinuableFuture<Boolean> flushFuture = cache.asyncFlushAll(); // dispatched; never null
-     * boolean flushed = flushFuture.get();                            // waits for all servers
-     * if (flushed) {
-     *     System.out.println("All servers accepted the flush");
-     * }
-     *
-     * // Async flush with timeout (requires: import java.util.concurrent.TimeoutException;)
-     * ContinuableFuture<Boolean> timedFlush = cache.asyncFlushAll(); // dispatches the flush
+     * // Use only with dedicated test servers. Dispatch one flush.
+     * ContinuableFuture<Boolean> flush = cache.asyncFlushAll();   // requests a flush from every server
      * try {
-     *     boolean flushedInTime = timedFlush.get(2000, TimeUnit.MILLISECONDS); // waits up to 2s
-     *     System.out.println("Flush completed: " + flushedInTime); // true when every server accepted it
+     *     boolean accepted = flush.get(2, TimeUnit.SECONDS);   // true only if every server accepted it
      * } catch (TimeoutException e) {
-     *     timedFlush.cancel(true); // stops the flush on servers it was not sent to yet; others stay flushed
-     *     logger.warn("Flush operation timed out"); // emitted if the result was not ready within 2s
+     *     flush.cancel(true);   // best effort, commands already sent can still take effect
+     *     throw e;
      * }
      * }</pre>
      *
@@ -2739,8 +2788,7 @@ public class SpyMemcached<T> extends AbstractDistributedCacheClient<T> implement
     }
 
     private Future<Boolean> enqueueFlush() {
-        assertNotShutdown();
-        return Batch.dispatch(mc::flush, (_, batch) -> new NodeFlushFuture(batch, operationTimeoutMillis));
+        return Batch.dispatch(openClient()::flush, (_, batch) -> new NodeFlushFuture(batch, operationTimeoutMillis));
     }
 
     /**
@@ -2851,11 +2899,11 @@ public class SpyMemcached<T> extends AbstractDistributedCacheClient<T> implement
     }
 
     private Future<Boolean> enqueueFlush(final long delay) {
-        assertNotShutdown();
+        final MemcachedClient client = openClient();
         // flush_all uses the same expiration encoding as stores. A raw 40-day delay would
         // be interpreted as a timestamp in 1970 and flush almost immediately.
         final int expiration = toMemcachedExpiration(delay);
-        return Batch.dispatch(() -> mc.flush(expiration), (_, batch) -> new NodeFlushFuture(batch, operationTimeoutMillis));
+        return Batch.dispatch(() -> client.flush(expiration), (_, batch) -> new NodeFlushFuture(batch, operationTimeoutMillis));
     }
 
     /**
@@ -2873,7 +2921,8 @@ public class SpyMemcached<T> extends AbstractDistributedCacheClient<T> implement
      * <p><b>Thread Safety:</b> This method is thread-safe and uses synchronization to ensure only
      * one disconnect occurs. It publishes the terminal state before delegate shutdown begins, so
      * new cache operations fail with {@link IllegalStateException} while teardown is in progress.
-     * Once called, no other operations should be attempted on this client instance.
+     * The wrapper releases its reference to the driver even if shutdown fails.
+     * The calling thread retains any pending interrupt.
      *
      * <p>Call this method when the application or component that owns the shared client shuts
      * down. It releases network connections, thread pools, and other client resources.
@@ -2925,7 +2974,8 @@ public class SpyMemcached<T> extends AbstractDistributedCacheClient<T> implement
      * so cache operations that start afterwards fail with {@link IllegalStateException} during
      * teardown. An operation already past its shutdown check when this method is called can still be
      * enqueued during the graceful wait, after the no-op barrier, and is then abandoned when the
-     * connections close. Once called, no other operations should be attempted on this client instance.
+     * connections close. The wrapper releases its reference to the driver even if shutdown
+     * fails. The calling thread retains any pending interrupt.
      *
      * <p>Call this method when the application or component that owns the shared client shuts
      * down. It releases connections, thread pools, and other resources after the optional
@@ -2966,32 +3016,38 @@ public class SpyMemcached<T> extends AbstractDistributedCacheClient<T> implement
     }
 
     private void shutdown(final long timeout) {
+        final MemcachedClient client = mc;
+        if (client == null) {
+            return;
+        }
+
         // Serialize teardown on the private delegate. MemcachedLock may already hold its
         // close lock, so taking the public client monitor would risk a lock-order inversion.
-        synchronized (mc) {
+        synchronized (client) {
             if (isShutdown) {
                 return;
             }
             // Publish first, even if teardown throws. A negative timeout denotes the no-arg overload.
             isShutdown = true;
-            if (timeout < 0) {
-                mc.shutdown();
-                return;
-            }
-
+            final Thread caller = Thread.currentThread();
+            boolean interrupted = caller.isInterrupted();
             try {
-                // The graceful wait first enqueues a no-op per server through the same addOp as a
-                // cache operation, so an interrupted caller gets the same cause-less refusal; tag
-                // that refusal like every other dispatch.
-                enqueue(() -> mc.shutdown(timeout, TimeUnit.MILLISECONDS));
-            } catch (final RuntimeException e) {
-                // spymemcached wraps InterruptedException from its graceful queue wait without
-                // restoring the flag. Preserve cooperative cancellation just as resultOf does.
-                if (e.getCause() instanceof InterruptedException) {
-                    Thread.currentThread().interrupt();
+                if (timeout < 0) {
+                    client.shutdown();
+                } else {
+                    // The no-op commands use the regular queue and can get the same
+                    // cause-less refusal when an interrupted caller tries to enqueue them.
+                    enqueue(() -> client.shutdown(timeout, TimeUnit.MILLISECONDS));
                 }
-
+            } catch (final Exception e) {
+                // The driver's graceful wait wraps InterruptedException without restoring the flag.
+                interrupted |= e instanceof InterruptedException || e.getCause() instanceof InterruptedException;
                 throw e;
+            } finally {
+                mc = null;
+                if (interrupted && !caller.isInterrupted()) {
+                    caller.interrupt();
+                }
             }
         }
     }
@@ -3059,13 +3115,14 @@ public class SpyMemcached<T> extends AbstractDistributedCacheClient<T> implement
      * Rejects a null value only when the stock fallback transcoder cannot encode it. Kryo and
      * custom transcoders retain their own null-value behavior.
      *
+     * @param client the delegate captured for the write
      * @param value the value to validate
      * @throws IllegalArgumentException if {@code value} is {@code null} and the active transcoder
      *         is exactly the stock {@link SerializingTranscoder}
      */
-    private void checkValue(final T value) throws IllegalArgumentException {
+    private static void checkValue(final MemcachedClient client, final Object value) throws IllegalArgumentException {
         if (value == null) {
-            final Transcoder<Object> transcoder = mc.getTranscoder();
+            final Transcoder<Object> transcoder = client.getTranscoder();
 
             // A subclass may deliberately support null, so only normalize the stock implementation.
             if (transcoder != null && transcoder.getClass() == SerializingTranscoder.class) {
@@ -3076,6 +3133,12 @@ public class SpyMemcached<T> extends AbstractDistributedCacheClient<T> implement
 
     /**
      * Returns whether this client has begun or completed disconnection.
+     *
+     * <p><b>Usage Examples:</b>
+     * <pre>{@code
+     * cache.disconnect();       // begins terminal shutdown
+     * cache.isDisconnected();   // returns true even if the delegate has already been released
+     * }</pre>
      *
      * @return {@code true} if {@link #disconnect()} or {@link #disconnect(long)} has been invoked
      */
@@ -3098,12 +3161,16 @@ public class SpyMemcached<T> extends AbstractDistributedCacheClient<T> implement
      * every operation the same deterministic lifecycle failure instead of relying on where the
      * underlying client happens to check its connection state.
      *
+     * @return the delegate to use for this dispatch, even if a concurrent disconnect
+     *         subsequently clears the wrapper's reference
      * @throws IllegalStateException if this client has been disconnected or is being disconnected
      */
-    private void assertNotShutdown() throws IllegalStateException {
-        if (isShutdown) {
+    private MemcachedClient openClient() throws IllegalStateException {
+        final MemcachedClient client = mc;
+        if (client == null || isShutdown) {
             throw new IllegalStateException("This Memcached client has been disconnected");
         }
+        return client;
     }
 
     /**
@@ -3161,6 +3228,8 @@ public class SpyMemcached<T> extends AbstractDistributedCacheClient<T> implement
      * @param future the {@link Future} whose result is to be retrieved; must not be {@code null}
      * @return the result value produced by the {@link Future}
      * @throws IllegalArgumentException if {@code future} is {@code null}
+     * @throws IllegalStateException if a single or bulk read rejects a stored payload with
+     *         {@link IllegalArgumentException} after key validation
      * @throws RuntimeException if the {@link Future} execution fails or is cancelled, the calling
      *         thread is interrupted, or the configured operation timeout elapses
      */
@@ -3197,8 +3266,14 @@ public class SpyMemcached<T> extends AbstractDistributedCacheClient<T> implement
             // BulkGetFuture checks per-node failures before reporting a timeout. A discarded
             // request can therefore fail this read while requests to other nodes remain queued.
             // Convert first so cleanup diagnostics survive unwrapping the ExecutionException.
-            final RuntimeException failure = ExceptionUtil.toRuntimeException(firstFailure(future, e));
-            if (isBulkRead(future)) {
+            final ExecutionException reported = firstFailure(future, e);
+            final boolean bulk = isBulkRead(future);
+            // Both read paths have already validated the keys. Keep a payload rejection
+            // distinct from invalid caller input and still cancel any pending bulk peers.
+            final RuntimeException failure = (bulk || future instanceof GetFuture<?>) && reported.getCause() instanceof IllegalArgumentException
+                    ? new IllegalStateException("Memcached decoder rejected the stored value", reported.getCause())
+                    : ExceptionUtil.toRuntimeException(reported);
+            if (bulk) {
                 cancelAfterFailure(future, failure, true);
             }
 
@@ -3227,6 +3302,9 @@ public class SpyMemcached<T> extends AbstractDistributedCacheClient<T> implement
     private static ExecutionException firstFailure(final Future<?> future, final ExecutionException failure) {
         final OperationStatus status = singleKeyStatus(future);
         if (status != null) {
+            if (status instanceof final RejectedReply rejection && failure.getCause() instanceof CancellationException) {
+                return new ExecutionException(rejection.cause);
+            }
             if (status.getStatusCode() == StatusCode.TIMEDOUT && !(failure.getCause() instanceof TimeoutException)) {
                 return new ExecutionException(new TimeoutException(status.getMessage()));
             }
@@ -3271,6 +3349,9 @@ public class SpyMemcached<T> extends AbstractDistributedCacheClient<T> implement
     // The driver checks flags on the original operation even when a retry supplied the
     // response. Only the callback status distinguishes a failed retry from a normal miss.
     private static Exception responseFailure(final String command, final OperationStatus status) {
+        if (status instanceof final RejectedReply rejection) {
+            return rejection.cause;
+        }
         if (status != null) {
             final StatusCode code = status.getStatusCode();
             if (code == StatusCode.CANCELLED) {
@@ -3302,7 +3383,7 @@ public class SpyMemcached<T> extends AbstractDistributedCacheClient<T> implement
     }
 
     // Keep the first failure across both node replies and redistributed clones.
-    // Only a server error or timeout can supersede a cancellation.
+    // A server error, invalid reply or timeout can supersede a cancellation.
     private static boolean preferReadFailure(final OperationStatus current, final OperationStatus next) {
         return current == null || (current.getStatusCode() == StatusCode.CANCELLED && next.getStatusCode() != StatusCode.CANCELLED);
     }
@@ -3413,8 +3494,8 @@ public class SpyMemcached<T> extends AbstractDistributedCacheClient<T> implement
                     // server. Report cleanup failures only after trying the entire batch.
                     if (failure == null) {
                         failure = cleanup;
-                    } else if (cleanup != failure) {
-                        failure.addSuppressed(cleanup);
+                    } else {
+                        CacheCleanup.suppressOnce(failure, cleanup);
                     }
                 }
             }
@@ -3461,6 +3542,15 @@ public class SpyMemcached<T> extends AbstractDistributedCacheClient<T> implement
 
         @Override
         public synchronized void initialize() {
+            // The driver re-enqueues an unwritten request by initializing the same operation
+            // again. Cancellation or expiry can win after the driver's initial state check.
+            if (delegate.isCancelled() || delegate.isTimedOut()) {
+                return;
+            }
+            if (buffer != null) {
+                buffer.reset();
+                return;
+            }
             final byte[] data = delegate.getData();
             // TCPMemcachedNodeImpl resets the buffer to its mark when resending a request.
             buffer = ByteBuffer.allocate(header.length + data.length + 2).put(header).put(data).put((byte) '\r').put((byte) '\n').flip().mark();
@@ -3532,7 +3622,7 @@ public class SpyMemcached<T> extends AbstractDistributedCacheClient<T> implement
                 // only to the operation that received it.
                 reply.clearPayload();
             }
-            return super.get(key, callback instanceof FirstReply ? callback : new SingleGetReply(callback));
+            return super.get(key, callback instanceof FirstReply ? callback : new SingleGetReply(key, callback));
         }
 
         @Override
@@ -3598,7 +3688,10 @@ public class SpyMemcached<T> extends AbstractDistributedCacheClient<T> implement
             // The driver can complete a node twice (error reply, then cancellation on reconnect).
             // Counting that chunk twice would release the bulk latch before the other servers reply.
             final Batch batch = Batch.CURRENT.isBound() ? Batch.CURRENT.get() : null;
-            final GetOperation operation = super.get(keys, new FirstReply(callback, batch));
+            final BulkGetReply reply = new BulkGetReply(callback, batch);
+            final GetOperation operation = super.get(keys, reply);
+            // GetOperationImpl copies the input into a HashSet. Use its actual wire order.
+            reply.keys = operation.getKeys();
             if (batch != null) {
                 batch.addNodeOperation(operation);
             }
@@ -3623,7 +3716,7 @@ public class SpyMemcached<T> extends AbstractDistributedCacheClient<T> implement
                     final ClonedBulkGetCallback aggregator = new ClonedBulkGetCallback(firstReply, batch, keys.size());
                     final List<Operation> clones = new ArrayList<>(keys.size());
                     for (final String key : keys) {
-                        final GetOperation clone = super.get(key, new FirstReply(aggregator, null));
+                        final GetOperation clone = super.get(key, new SingleGetReply(key, aggregator));
                         batch.operations.add(clone);
                         clones.add(clone);
                     }
@@ -3633,7 +3726,7 @@ public class SpyMemcached<T> extends AbstractDistributedCacheClient<T> implement
                 if (firstReply.delegate instanceof final ClonedBulkGetCallback aggregator && keys.size() == 1) {
                     // Re-cloning a previously cloned 1-key bulk operation: reuse firstReply so
                     // completing the re-clone suppresses any later cancellation on the superseded clone.
-                    final GetOperation clone = super.get(keys.iterator().next(), firstReply);
+                    final GetOperation clone = get(keys.iterator().next(), firstReply);
                     aggregator.batch.operations.add(clone);
                     return List.of(clone);
                 }
@@ -3658,11 +3751,14 @@ public class SpyMemcached<T> extends AbstractDistributedCacheClient<T> implement
                 // driver then cancels and completes the same operation again. Counting both
                 // would open the shared latch while a different server is still pending.
                 private boolean completed;
+                private boolean statusReceived;
                 private boolean accepted;
 
                 @Override
                 public synchronized void receivedStatus(final OperationStatus status) {
-                    if (!completed) {
+                    // A reconnect can also cancel between the first status and complete().
+                    if (!completed && !statusReceived) {
+                        statusReceived = true;
                         accepted = status.isSuccess();
                         if (status.getStatusCode() == StatusCode.CANCELLED) {
                             batch.flushCancelled = true;
@@ -3700,13 +3796,13 @@ public class SpyMemcached<T> extends AbstractDistributedCacheClient<T> implement
      * {@link FirstReply} callbacks notify the parent batch immediately.
      */
     private static final class ClonedBulkGetCallback implements GetOperation.Callback {
-        private final GetOperation.Callback original;
+        private final FirstReply original;
         private final Batch batch;
         private int remaining;
         private OperationStatus failureStatus;
         private OperationStatus lastStatus;
 
-        ClonedBulkGetCallback(final GetOperation.Callback original, final Batch batch, final int count) {
+        ClonedBulkGetCallback(final FirstReply original, final Batch batch, final int count) {
             this.original = original;
             this.batch = batch;
             this.remaining = count;
@@ -3735,20 +3831,38 @@ public class SpyMemcached<T> extends AbstractDistributedCacheClient<T> implement
         }
 
         @Override
-        public synchronized void gotData(final String key, final int flags, final byte[] data) {
-            original.gotData(key, flags, data);
+        public void gotData(final String key, final int flags, final byte[] data) {
+            // The single-key retry has reached END. Let it report any preparation
+            // failure immediately, even while another retry is still outstanding.
+            synchronized (original) {
+                original.forwardValue(key, flags, data);
+            }
+        }
+    }
+
+    // The driver constructs CachedData and asks the transcoder about scheduling on the
+    // selector thread. Throwing there closes the connection and discards unrelated reads.
+    private static final class RejectedReply extends OperationStatus {
+        private final Exception cause;
+
+        RejectedReply(final Exception cause) {
+            super(false, "Cannot accept Memcached reply", StatusCode.ERR_CLIENT);
+            this.cause = cause;
         }
     }
 
     /**
      * The I/O thread can complete an operation with a server error, then cancel it during
-     * reconnect. Likewise a caller can time out before the reply arrives. Forward the first
-     * terminal status only. Synchronized so callbacks invoked across different monitors or threads
-     * (e.g. a cloned operation or custom factory caller) observe a single consistent state.
+     * reconnect. Likewise a caller can time out before the reply arrives. The first terminal
+     * status ends data delivery, including CAS values, even if completion is still pending.
+     * Synchronized so callbacks invoked across different monitors or threads (e.g. a cloned
+     * operation or custom factory caller) observe a single consistent state.
      */
     private static class FirstReply implements GetOperation.Callback, StoreOperation.Callback, DeleteOperation.Callback {
         private final OperationCallback delegate;
         private final Batch bulkRead;
+        private RejectedReply rejection;
+        boolean statusReceived;
         volatile boolean completed;
 
         private static FirstReply single(final OperationCallback callback) {
@@ -3763,23 +3877,33 @@ public class SpyMemcached<T> extends AbstractDistributedCacheClient<T> implement
 
         @Override
         public synchronized void receivedStatus(final OperationStatus status) {
-            if (!completed) {
+            // Retries share the callback and can interleave a second status before complete().
+            if (!statusReceived) {
+                statusReceived = true;
+                // A server error or cancellation takes precedence over a partial VALUE.
+                final OperationStatus terminal = rejection != null && (status.isSuccess() || status.getStatusCode() == StatusCode.ERR_NOT_FOUND) ? rejection
+                        : status;
+                rejection = null;
                 // BulkGetFuture stores only the last status. A miss is a normal empty chunk,
                 // but a later success or cancellation must not hide a failed chunk.
-                if (!status.isSuccess() && status.getStatusCode() != StatusCode.ERR_NOT_FOUND) {
+                if (!terminal.isSuccess() && terminal.getStatusCode() != StatusCode.ERR_NOT_FOUND) {
                     if (bulkRead != null) {
-                        bulkRead.recordReadFailure(status, this);
+                        bulkRead.recordReadFailure(terminal, this);
                     } else if (delegate instanceof final ClonedBulkGetCallback retry) {
-                        retry.batch.recordReadFailure(status, this);
+                        retry.batch.recordReadFailure(terminal, this);
                     }
                 }
-                delegate.receivedStatus(status);
+                delegate.receivedStatus(terminal);
             }
         }
 
         @Override
         public synchronized void complete() {
             if (!completed) {
+                if (!statusReceived) {
+                    // A bare completion supplies no evidence of either a hit or a miss.
+                    receivedStatus(new RejectedReply(new IllegalStateException("Missing terminal Memcached response")));
+                }
                 completed = true;
                 try {
                     delegate.complete();
@@ -3793,23 +3917,99 @@ public class SpyMemcached<T> extends AbstractDistributedCacheClient<T> implement
 
         @Override
         public synchronized void gotData(final String key, final int flags, final byte[] data) {
-            if (!completed) {
+            try {
+                forwardValue(key, flags, data);
+            } catch (final Exception failure) {
+                // Drain the reply through END, including when a custom transcoder
+                // throws an undeclared checked exception on the selector thread.
+                rejection = new RejectedReply(failure);
+            }
+        }
+
+        // Caller holds this reply's monitor, including when forwarding a redistributed hit.
+        private void forwardValue(final String key, final int flags, final byte[] data) {
+            if (!statusReceived && rejection == null) {
+                if (this instanceof final BulkGetReply chunk && !chunk.claim(key)) {
+                    throw new IllegalStateException("Unexpected or repeated VALUE in a Memcached bulk reply");
+                }
                 ((GetOperation.Callback) delegate).gotData(key, flags, data);
             }
         }
 
         @Override
         public synchronized void gotData(final String key, final long cas) {
-            if (!completed) {
+            if (!statusReceived) {
                 ((StoreOperation.Callback) delegate).gotData(key, cas);
             }
         }
 
         @Override
         public synchronized void gotData(final long cas) {
-            if (!completed) {
+            if (!statusReceived) {
                 ((DeleteOperation.Callback) delegate).gotData(cas);
             }
+        }
+    }
+
+    /**
+     * Spymemcached shares one result map across servers, so checking membership in the
+     * original request alone lets one server overwrite another's hit. Consume the keys
+     * assigned to this operation once each, without changing the set used for retries.
+     */
+    private static final class BulkGetReply extends FirstReply {
+        private Collection<String> keys;
+        private Iterator<String> ordered;
+        private int index;
+        private BitSet skipped;
+        private Set<String> remaining;
+
+        BulkGetReply(final GetOperation.Callback callback, final Batch batch) {
+            super(callback, batch);
+        }
+
+        private boolean claim(final String key) {
+            if (remaining != null) {
+                return remaining.remove(key);
+            }
+
+            // Normally hits follow the request order and the server omits misses.
+            // Keep only one bit per skipped position until we see an out-of-order hit.
+            if (ordered == null) {
+                ordered = keys.iterator();
+            }
+            while (ordered.hasNext()) {
+                final int current = index++;
+                if (ordered.next().equals(key)) {
+                    return true;
+                }
+                if (skipped == null) {
+                    skipped = new BitSet(keys.size());
+                }
+                skipped.set(current);
+            }
+            if (skipped == null) {
+                return false;
+            }
+
+            // Redistributed requests can finish in any order. Switch once to keyed
+            // removal so reversed replies still take linear time overall.
+            remaining = HashSet.newHashSet(skipped.cardinality());
+            int position = 0;
+            for (final String candidate : keys) {
+                if (skipped.get(position++)) {
+                    remaining.add(candidate);
+                }
+            }
+            skipped = null;
+            return remaining.remove(key);
+        }
+
+        @Override
+        public synchronized void receivedStatus(final OperationStatus status) {
+            ordered = null;
+            skipped = null;
+            remaining = null;
+            super.receivedStatus(status);
         }
     }
 
@@ -3819,18 +4019,21 @@ public class SpyMemcached<T> extends AbstractDistributedCacheClient<T> implement
      * failed. Keep the single body until success so a decoder cannot mask the terminal status.
      */
     private static final class SingleGetReply extends FirstReply {
+        private final String requestedKey;
         private String key;
         private int flags;
         private byte[] value;
 
-        SingleGetReply(final GetOperation.Callback delegate) {
+        SingleGetReply(final String requestedKey, final GetOperation.Callback delegate) {
             super(delegate, null);
+            this.requestedKey = requestedKey;
         }
 
         @Override
         public synchronized void gotData(final String key, final int flags, final byte[] data) {
-            if (!completed) {
-                this.key = key;
+            if (!statusReceived) {
+                // Only one VALUE is legal. A duplicate invalidates the key even if it matches.
+                this.key = value == null ? key : null;
                 this.flags = flags;
                 value = data;
             }
@@ -3838,10 +4041,19 @@ public class SpyMemcached<T> extends AbstractDistributedCacheClient<T> implement
 
         @Override
         public synchronized void receivedStatus(final OperationStatus status) {
+            if (statusReceived) {
+                return;
+            }
             final byte[] data = value;
             final String receivedKey = key;
             clearPayload();
-            if (data != null && status.isSuccess()) {
+            if (status.isSuccess()) {
+                // The driver checks the returned key only with a Java assertion. Fail the read
+                // through its status channel instead of decoding unrelated data on a normal JVM.
+                if (!requestedKey.equals(receivedKey) || data == null) {
+                    super.receivedStatus(new RejectedReply(new IllegalStateException("Expected exactly one VALUE for the requested key")));
+                    return;
+                }
                 super.gotData(receivedKey, flags, data);
             }
             super.receivedStatus(status);
@@ -3936,6 +4148,9 @@ public class SpyMemcached<T> extends AbstractDistributedCacheClient<T> implement
 
         private ExecutionException nodeReadFailure(final ReadFailure failure) {
             final OperationStatus status = failure.status;
+            if (status instanceof final RejectedReply rejection) {
+                return new ExecutionException(rejection.cause);
+            }
             if (status.getStatusCode() == StatusCode.CANCELLED) {
                 return new ExecutionException(new CancellationException("Memcached bulk read was cancelled"));
             }
@@ -4044,6 +4259,82 @@ public class SpyMemcached<T> extends AbstractDistributedCacheClient<T> implement
     }
 
     /**
+     * Spymemcached 2.12.3 drains the response queue and rewinds a partially written
+     * command on reconnect. Only a live WRITING request can be replayed. It skips the
+     * driver's WRITE_QUEUED branch, so restore its response slot before resending it.
+     * Otherwise the next operation can consume the retry's reply and a failed ADD can appear to succeed.
+     */
+    private static final class ResendingNode implements MemcachedNode {
+        private interface LocalMethods {
+            void setupResend();
+
+            void fillWriteBuffer(boolean optimizeGets);
+        }
+
+        @Delegate(excludes = LocalMethods.class)
+        private final MemcachedNode delegate;
+        private final BlockingQueue<Operation> replies;
+        private final long timeoutMillis;
+        private boolean resuming; // The selector thread owns both the write queue and this flag.
+
+        ResendingNode(final MemcachedNode delegate, final BlockingQueue<Operation> replies, final long timeoutMillis) {
+            this.delegate = delegate;
+            this.replies = replies;
+            this.timeoutMillis = timeoutMillis;
+        }
+
+        @Override
+        public void setupResend() {
+            delegate.setupResend();
+            // Release rejected writes immediately, even if reconnect takes a long time.
+            checkPartialWrite(false);
+            resuming = true;
+        }
+
+        @Override
+        public void fillWriteBuffer(final boolean optimizeGets) {
+            if (resuming) {
+                resuming = false;
+                // Cancellation or expiry can still win during reconnect.
+                checkPartialWrite(true);
+            }
+            delegate.fillWriteBuffer(optimizeGets);
+        }
+
+        private void checkPartialWrite(final boolean beforeWrite) {
+            final Operation head = delegate.getCurrentWriteOp();
+            if (head == null) {
+                return;
+            }
+
+            synchronized (head) {
+                final OperationState state = head.getState();
+                if (state == OperationState.WRITE_QUEUED) {
+                    return; // The driver registers an unstarted command's reply itself.
+                }
+
+                // A server can reject the header before the body is fully written. The
+                // driver clears its own buffer on COMPLETE, but a SizedStoreOperation
+                // owns a separate buffer that setupResend can rewind and leave queued.
+                if (state != OperationState.WRITING || head.hasErrored() || head.isCancelled() || head.isTimedOut()
+                        || (beforeWrite && head.isTimedOut(timeoutMillis))) {
+                    delegate.removeCurrentWriteOp();
+                    if (head instanceof final SizedStoreOperation store) {
+                        store.buffer = null;
+                    }
+                } else if (beforeWrite) {
+                    replies.add(head);
+                }
+            }
+        }
+
+        @Override
+        public String toString() {
+            return delegate.toString();
+        }
+    }
+
+    /**
      * Static connection factory so the SpyMemcached IO thread does not retain an implicit outer
      * {@code SpyMemcached} reference.
      */
@@ -4078,6 +4369,15 @@ public class SpyMemcached<T> extends AbstractDistributedCacheClient<T> implement
         @Override
         public OperationFactory getOperationFactory() {
             return CacheOperationFactory.INSTANCE;
+        }
+
+        @Override
+        public MemcachedNode createMemcachedNode(final SocketAddress address, final SocketChannel channel, final int bufferSize) {
+            // Use the same queues and limits as DefaultConnectionFactory's ASCII node.
+            final BlockingQueue<Operation> replies = createReadOperationQueue();
+            final MemcachedNode node = new AsciiMemcachedNodeImpl(address, channel, bufferSize, replies, createWriteOperationQueue(), createOperationQueue(),
+                    getOpQueueMaxBlockTime(), getOperationTimeout(), getAuthWaitTime(), this);
+            return new ResendingNode(node, replies, effectiveTimeout);
         }
 
         @Override
@@ -4474,16 +4774,14 @@ public class SpyMemcached<T> extends AbstractDistributedCacheClient<T> implement
                 } catch (final TimeoutException | RuntimeException | Error e) {
                     // A failed status check during shutdown is secondary to the original wait
                     // timeout. Record the failure so another waiter cannot cancel the flush again.
-                    if (e != timeout) {
-                        timeout.addSuppressed(e);
-                    }
+                    CacheCleanup.suppressOnce(timeout, e);
                     record(new ExecutionException(timeout));
                     return true;
                 } finally {
                     cancelLock.writeLock().unlock();
                 }
             } catch (final InterruptedException e) {
-                e.addSuppressed(timeout);
+                CacheCleanup.suppressOnce(e, timeout);
                 throw e;
             }
         }
@@ -4540,7 +4838,9 @@ public class SpyMemcached<T> extends AbstractDistributedCacheClient<T> implement
     }
 
     private static void cancelAfterFailure(final Future<?> future, final Exception failure, final boolean onlyIfPending) {
-        try {
+        // A Future implementation or completion listener may wait during cancellation.
+        // Preserve the failed wait and the caller's interrupt even if that callback fails.
+        CacheCleanup.collect(failure, () -> {
             // A flush is the driver's keyless OperationFuture. It reports done when ANY
             // node cancels, but get() waits for ALL nodes. A failed wait can therefore
             // leave a destructive command queued on another node even when isDone() is true.
@@ -4550,13 +4850,7 @@ public class SpyMemcached<T> extends AbstractDistributedCacheClient<T> implement
                     || (future instanceof final OperationFuture<?> op && op.getKey() == null && op.isCancelled())) {
                 future.cancel(true);
             }
-        } catch (final RuntimeException | Error cancellationFailure) {
-            // As with resource cleanup, even a callback Error is secondary to a failed wait.
-            // The caller can still record that wait as the outcome for other readers.
-            if (failure != cancellationFailure) {
-                failure.addSuppressed(cancellationFailure);
-            }
-        }
+        });
     }
 
     /**
@@ -4691,13 +4985,7 @@ public class SpyMemcached<T> extends AbstractDistributedCacheClient<T> implement
         // in the MemcachedConnection constructor, which never returns the half-built connection;
         // nothing can be closed for it here (see SpyConnectionFactory.createdConnection).
         if (connection != null) {
-            try {
-                connection.shutdown();
-            } catch (final Throwable closeFailure) {
-                if (closeFailure != primaryFailure) {
-                    primaryFailure.addSuppressed(closeFailure);
-                }
-            }
+            CacheCleanup.collect(primaryFailure, connection::shutdown);
         }
     }
 }

@@ -320,6 +320,28 @@ class CaffeineCacheTest {
     }
 
     @Test
+    void getAllDeduplicatesByEqualityEvenWhenTheDelegateUsesWeakKeys() {
+        final CaffeineCache<String, String> cache = new CaffeineCache<>(Caffeine.newBuilder().weakKeys().recordStats().build());
+        try {
+            final String first = new String("key");
+            final String second = new String("key");
+            final Set<String> keys = java.util.Collections.newSetFromMap(new java.util.IdentityHashMap<>());
+            keys.add(first);
+            keys.add(second);
+            cache.put(first, "one");
+            cache.put(second, "two");
+
+            final Map<String, String> hits = cache.getAll(keys);
+            assertEquals(1, hits.size());
+            assertEquals(1L, cache.stats().getCount());
+            assertEquals("one", cache.getOrNull(first));
+            assertEquals("two", cache.getOrNull(second));
+        } finally {
+            cache.close();
+        }
+    }
+
+    @Test
     void putAllPrevalidationRejectsLaterNullKeyOrValueWithoutWritingEarlierEntries() {
         final CaffeineCache<String, String> cache = newCache();
         try {
@@ -1005,6 +1027,29 @@ class CaffeineCacheTest {
             verify(delegate, never()).asMap();
         } finally {
             cache.close();
+        }
+    }
+
+    @Test
+    @SuppressWarnings("unchecked")
+    void failedLateWritePreservesAnInterruptionDuringCleanup() {
+        final com.github.benmanes.caffeine.cache.Cache<String, String> delegate = mock(com.github.benmanes.caffeine.cache.Cache.class);
+        final CaffeineCache<String, String> cache = new CaffeineCache<>(delegate, true);
+        final RuntimeException failure = new RuntimeException("write failed");
+        final InterruptedException interrupted = new InterruptedException("checking publication");
+        doAnswer(call -> {
+            cache.close();
+            throw failure;
+        }).when(delegate).put("k", "v");
+        Mockito.when(delegate.policy()).thenAnswer(call -> {
+            throw interrupted;
+        });
+        try {
+            assertSame(failure, assertThrows(RuntimeException.class, () -> cache.put("k", "v")));
+            assertSame(interrupted, failure.getSuppressed()[0]);
+            assertTrue(Thread.currentThread().isInterrupted());
+        } finally {
+            Thread.interrupted();
         }
     }
 
