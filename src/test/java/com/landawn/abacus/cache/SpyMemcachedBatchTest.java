@@ -13,6 +13,7 @@ import static org.junit.jupiter.api.Assertions.assertSame;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 import static org.mockito.ArgumentMatchers.any;
+import static org.mockito.ArgumentMatchers.anyInt;
 import static org.mockito.Mockito.doAnswer;
 import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.mockConstruction;
@@ -59,15 +60,18 @@ import net.spy.memcached.MemcachedConnection;
 import net.spy.memcached.MemcachedNode;
 import net.spy.memcached.NodeLocator;
 import net.spy.memcached.OperationFactory;
+import net.spy.memcached.internal.BulkGetFuture;
 import net.spy.memcached.internal.CheckedOperationTimeoutException;
 import net.spy.memcached.internal.OperationFuture;
 import net.spy.memcached.ops.DeleteOperation;
+import net.spy.memcached.ops.GetOperation;
 import net.spy.memcached.ops.KeyedOperation;
 import net.spy.memcached.ops.Mutator;
 import net.spy.memcached.ops.Operation;
 import net.spy.memcached.ops.OperationCallback;
 import net.spy.memcached.ops.OperationErrorType;
 import net.spy.memcached.ops.OperationException;
+import net.spy.memcached.ops.OperationStatus;
 import net.spy.memcached.ops.StatusCode;
 import net.spy.memcached.ops.StoreOperation;
 import net.spy.memcached.ops.StoreType;
@@ -745,6 +749,29 @@ class SpyMemcachedBatchTest {
     }
 
     @Test
+    void bulkPollDuringFinalCallbackDoesNotReportAnUnknownTimedOutServer() throws Exception {
+        doAnswer(call -> {
+            final Map<MemcachedNode, Operation> nodes = call.getArgument(0);
+            reply(nodes.get(a), "END");
+            return null;
+        }).when(connection).addOperations(any());
+
+        // Keep the driver's future pending after FirstReply has marked the node
+        // complete, as happens just before the delegate signals its latch.
+        try (var drivers = mockConstruction(BulkGetFuture.class)) {
+            final Future<?> read = client.asyncGetBulk("a");
+            final var driver = drivers.constructed().getFirst();
+            final TimeoutException failure = assertThrows(TimeoutException.class, () -> read.get(0, TimeUnit.NANOSECONDS));
+            assertEquals(TimeoutException.class, failure.getClass());
+            verify(a, never()).setContinuousTimeout(true);
+            assertFalse(read.isCancelled());
+            when(driver.isDone()).thenReturn(true);
+            when(driver.get(0, TimeUnit.NANOSECONDS)).thenReturn(Map.of());
+            assertEquals(Map.of(), read.get(0, TimeUnit.NANOSECONDS));
+        }
+    }
+
+    @Test
     void pollingAPendingBulkReadDoesNotWaitForTheOperationMonitor() throws Exception {
         final AtomicReference<Operation> pending = new AtomicReference<>();
         doAnswer(call -> {
@@ -1333,6 +1360,27 @@ class SpyMemcachedBatchTest {
         }
     }
 
+    @ParameterizedTest
+    @ValueSource(booleans = { false, true })
+    void clonedBulkReadKeepsTheFirstCancellationUnlessAServerErrorArrives(final boolean serverError) {
+        when(connection.getLocator().getPrimary("a2")).thenReturn(a);
+        final OperationStatus first = new OperationStatus(false, "first", StatusCode.CANCELLED);
+        final OperationStatus next = new OperationStatus(false, "second", serverError ? StatusCode.ERR_TEMP_FAIL : StatusCode.CANCELLED);
+        doAnswer(call -> {
+            final Map<MemcachedNode, Operation> nodes = call.getArgument(0);
+            final List<Operation> retries = List.copyOf(operationFactory.clone((KeyedOperation) nodes.get(a)));
+            retries.getFirst().getCallback().receivedStatus(first);
+            retries.getFirst().getCallback().complete();
+            retries.getLast().getCallback().receivedStatus(next);
+            retries.getLast().getCallback().complete();
+            return null;
+        }).when(connection).addOperations(any());
+        try (var drivers = mockConstruction(BulkGetFuture.class)) {
+            client.asyncGetBulk("a", "a2");
+            verify(drivers.constructed().getFirst()).setStatus(serverError ? next : first);
+        }
+    }
+
     @Test
     void firstFailedBulkRetryKeepsItsErrorWhenAnotherRetryFailsLater() {
         final AtomicReference<Operation> firstFailure = failRetriesInReverseOrder(false);
@@ -1408,7 +1456,7 @@ class SpyMemcachedBatchTest {
         final StoreOperation.Callback storeDelegate = mock(StoreOperation.Callback.class);
         final StoreOperation storeOp = operationFactory.store(StoreType.set, "a", 0, 60, new byte[] { 1 }, storeDelegate);
         final StoreOperation.Callback wrappedStore = (StoreOperation.Callback) storeOp.getCallback();
-        wrappedStore.receivedStatus(new net.spy.memcached.ops.OperationStatus(true, "STORED", StatusCode.SUCCESS));
+        wrappedStore.receivedStatus(new OperationStatus(true, "STORED", StatusCode.SUCCESS));
         wrappedStore.complete();
         wrappedStore.gotData("a", 42L);
         verify(storeDelegate, times(0)).gotData("a", 42L);
@@ -1416,7 +1464,7 @@ class SpyMemcachedBatchTest {
         final DeleteOperation.Callback deleteDelegate = mock(DeleteOperation.Callback.class);
         final DeleteOperation deleteOp = operationFactory.delete("a", deleteDelegate);
         final DeleteOperation.Callback wrappedDelete = (DeleteOperation.Callback) deleteOp.getCallback();
-        wrappedDelete.receivedStatus(new net.spy.memcached.ops.OperationStatus(true, "DELETED", StatusCode.SUCCESS));
+        wrappedDelete.receivedStatus(new OperationStatus(true, "DELETED", StatusCode.SUCCESS));
         wrappedDelete.complete();
         wrappedDelete.gotData(42L);
         verify(deleteDelegate, times(0)).gotData(42L);
@@ -1506,6 +1554,32 @@ class SpyMemcachedBatchTest {
         final Map<String, Object> expected = withValues ? Map.of("a1", "a1", "a2", "a2") : Map.of();
         assertEquals(expected, async.get(2, TimeUnit.SECONDS));
         assertEquals(expected, client.getBulk("a1", "a2", "b"));
+    }
+
+    @ParameterizedTest
+    @ValueSource(strings = { "completion", "clone", "get" })
+    void singleGetReleasesPartialBodyOnCompletionOrRedistribution(final String path) throws Exception {
+        final GetOperation.Callback delegate = mock(GetOperation.Callback.class);
+        final GetOperation original = operationFactory.get("a", delegate);
+        final GetOperation.Callback callback = (GetOperation.Callback) original.getCallback();
+        callback.gotData("a", 0, new byte[] { 1 });
+
+        if ("completion".equals(path)) {
+            callback.complete();
+        } else if ("clone".equals(path)) {
+            assertSame(callback, operationFactory.clone(original).iterator().next().getCallback());
+        } else {
+            assertSame(callback, operationFactory.get("a", callback).getCallback());
+        }
+        for (final String field : List.of("key", "value")) {
+            final var payload = callback.getClass().getDeclaredField(field);
+            payload.setAccessible(true);
+            assertNull(payload.get(callback));
+        }
+        callback.receivedStatus(new OperationStatus(true, "END", StatusCode.SUCCESS));
+        callback.complete();
+        verify(delegate, never()).gotData(any(), anyInt(), any());
+        verify(delegate).complete();
     }
 
     @Test
@@ -1630,7 +1704,7 @@ class SpyMemcachedBatchTest {
             }
         }
 
-        for (final Executable request : List.<Executable>of(() -> client.containsKey("a"), () -> client.get("a"), () -> client.add("a", "v", 0),
+        for (final Executable request : List.<Executable> of(() -> client.containsKey("a"), () -> client.get("a"), () -> client.add("a", "v", 0),
                 () -> client.remove("a"), () -> client.incr("a", 1, 5))) {
             final RuntimeException failure = assertThrows(RuntimeException.class, request);
             if ("discard".equals(outcome)) {

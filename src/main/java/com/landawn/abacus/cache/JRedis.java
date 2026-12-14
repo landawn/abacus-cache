@@ -182,6 +182,8 @@ public class JRedis<T> extends AbstractJedisCacheClient<T> {
      * more Redis instances.
      * The timeout applies to pool waits, connection establishment and socket reads on every
      * shard. Data is distributed across all specified Redis instances using client-side sharding.
+     * Repeated endpoints with the same case-sensitive host and port share one connection
+     * pool and retain one routing position per occurrence.
      *
      * <p>Each wait has its own timeout. The waits can add up, and the socket read timeout
      * does not cover serialization or socket writes.
@@ -223,6 +225,8 @@ public class JRedis<T> extends AbstractJedisCacheClient<T> {
      * Creates a new {@code JRedis} instance with custom Jedis client and connection-pool configurations.
      * Use this constructor when authentication (password/ACL), TLS/SSL, non-default database selection,
      * client naming, or custom pool sizing is required.
+     * Repeated endpoints with the same case-sensitive host and port share one connection
+     * pool and retain one routing position per occurrence.
      *
      * @param serverUrl the Redis server URL(s) as comma- or whitespace-separated {@code host:port} pairs;
      *                  must not be {@code null}, empty, or blank
@@ -309,7 +313,7 @@ public class JRedis<T> extends AbstractJedisCacheClient<T> {
         N.checkArgNotNull(clients, cs.clients);
         // Validate the actual snapshot. A concurrent list can become empty between a
         // separate size check and iteration, leaving no shard for the modulo calculation.
-        final ArrayList<RedisClient> copy = new ArrayList<>(1);
+        final ArrayList<RedisClient> copy = new ArrayList<>(clients.size());
         for (final RedisClient client : clients) {
             if (client == null) {
                 throw new IllegalArgumentException("'clients' cannot contain a null element at index: " + copy.size());

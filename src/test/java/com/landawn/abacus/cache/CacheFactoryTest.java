@@ -344,10 +344,9 @@ class CacheFactoryTest {
         @Test
         void wrapperFailureSurvivesAnUndeclaredInterruptionDuringCleanup() {
             final InterruptedException interrupted = new InterruptedException("client interrupted");
-            try (MockedConstruction<SpyMemcached> clients = Mockito.mockConstruction(SpyMemcached.class,
-                    (client, _) -> Mockito.doAnswer(_ -> {
-                        throw interrupted;
-                    }).when(client).disconnect());
+            try (MockedConstruction<SpyMemcached> clients = Mockito.mockConstruction(SpyMemcached.class, (client, _) -> Mockito.doAnswer(_ -> {
+                throw interrupted;
+            }).when(client).disconnect());
                  MockedConstruction<DistributedCache> wrappers = failingWrapperConstruction()) {
                 final RuntimeException failure = assertThrows(RuntimeException.class, () -> CacheFactory.createCache("Memcached(127.0.0.1:11211)"));
                 assertTrue(Thread.interrupted());
@@ -1004,8 +1003,8 @@ class CacheFactoryTest {
         @Test
         void customProvidersRetainTheirOwnArgumentSyntax() {
             final String text = "custom\u3000value";
-            final DummyProviderCache<String, Object> custom = (DummyProviderCache<String, Object>) CacheFactory.<String, Object>createCache(
-                    DummyProviderCache.class.getName() + "(\"" + text + "\")");
+            final DummyProviderCache<String, Object> custom = (DummyProviderCache<String, Object>) CacheFactory
+                    .<String, Object> createCache(DummyProviderCache.class.getName() + "(\"" + text + "\")");
             try {
                 assertEquals(text, custom.serverUrl());
             } finally {

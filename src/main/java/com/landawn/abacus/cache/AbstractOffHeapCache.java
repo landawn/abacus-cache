@@ -1060,32 +1060,44 @@ abstract class AbstractOffHeapCache<K, V> extends AbstractCache<K, V> {
 
     /** Periodic maintenance: removes expired entries and reclaims empty segments. */
     private void runMaintenance() {
-        // Keep close() from deallocating while this pass is traversing cache structures. A pass
-        // admitted just before cancellation observes the closed flag and becomes a no-op.
+        runBackgroundPass(false);
+    }
+
+    private void runBackgroundPass(final boolean underPressure) {
+        // Keep close() from deallocating while this pass is traversing cache structures.
+        Throwable failure = null;
         try {
             lifecycleLock.readLock().lock();
             try {
                 if (!closed) {
-                    sweepExpiredEntries(false);
+                    if (underPressure) {
+                        // Expired memory entries count toward the eviction target. Leave
+                        // expired disk entries for maintenance because they free no native memory.
+                        evictLeastRecentlyAccessed(sweepExpiredEntries(true));
+                    } else {
+                        sweepExpiredEntries(false);
+                    }
                     reclaimEmptySegments();
                 }
             } finally {
                 lifecycleLock.readLock().unlock();
-                reportCleanupWarnings(null, false);
             }
         } catch (final Throwable e) {
-            // Swallowed so the scheduled task keeps running; the pass retries on the next cycle.
-            // scheduleWithFixedDelay silently suppresses every future run once any throwable
-            // escapes. That includes an Error, and a checked exception thrown undeclared by a
-            // user-supplied OffHeapStore or key (e.g. one written in Kotlin), so catch Throwable.
-            warnBackgroundFailure("Off-heap cache maintenance pass failed; will retry on the next scheduled run", e);
+            // A throwable escaping scheduled maintenance suppresses all subsequent runs.
+            failure = e;
+        }
+
+        reportCleanupWarnings(failure, WarningContext.BACKGROUND);
+        if (failure != null) {
+            warnBackgroundFailure(underPressure ? "Off-heap cache vacate pass failed; a later put under memory pressure will retry"
+                    : "Off-heap cache maintenance pass failed; will retry on the next scheduled run", failure);
         }
     }
 
     private void warnBackgroundFailure(final String message, final Throwable failure) {
         try {
             if (lifecycleLock.getReadHoldCount() != 0) {
-                deferWarning(message, failure, null, true);
+                deferWarning(message, failure);
             } else {
                 logger.warn(message, failure);
             }
@@ -1106,9 +1118,10 @@ abstract class AbstractOffHeapCache<K, V> extends AbstractCache<K, V> {
      * @throws IllegalArgumentException if {@code capacityInBytes} is negative (both built-in
      *         backends reject a negative size this way; unreachable through normal construction
      *         because {@code capacityInMB} is validated to be positive first)
+     * @throws IllegalStateException if a built-in backend has already allocated its memory region
      * @throws OutOfMemoryError if the implementation cannot reserve the requested amount of native memory
      */
-    protected abstract long allocate(long capacityInBytes) throws IllegalArgumentException, OutOfMemoryError;
+    protected abstract long allocate(long capacityInBytes) throws IllegalArgumentException, IllegalStateException, OutOfMemoryError;
 
     /**
      * Releases the off-heap memory reserved by {@link #allocate(long)}. Called at most once, from
@@ -1306,7 +1319,7 @@ abstract class AbstractOffHeapCache<K, V> extends AbstractCache<K, V> {
             throw e;
         } finally {
             lifecycleLock.readLock().unlock();
-            reportCleanupWarnings(failure, false);
+            reportCleanupWarnings(failure, WarningContext.OPERATION);
         }
     }
 
@@ -1401,7 +1414,7 @@ abstract class AbstractOffHeapCache<K, V> extends AbstractCache<K, V> {
                     }
                 });
             } catch (final Throwable e) {
-                addSuppressedIfDistinct(e, state.deferredFailure);
+                finishCleanupAfterFailure(state, e);
                 // Copy failures and a throwing key hashCode/equals must release unpublished slots.
                 // Throwable rather than RuntimeException | Error so an undeclared checked exception
                 // (Kotlin, sneaky throws) cannot strand the slots until close(); still rethrown.
@@ -1533,7 +1546,7 @@ abstract class AbstractOffHeapCache<K, V> extends AbstractCache<K, V> {
             throw e;
         } finally {
             lifecycleLock.readLock().unlock();
-            reportCleanupWarnings(failure, false);
+            reportCleanupWarnings(failure, WarningContext.OPERATION);
         }
     }
 
@@ -1631,7 +1644,7 @@ abstract class AbstractOffHeapCache<K, V> extends AbstractCache<K, V> {
                             return entry;
                         });
                     } catch (final Throwable e) {
-                        addSuppressedIfDistinct(e, state.deferredFailure);
+                        finishCleanupAfterFailure(state, e);
                         // Throwable, as in runMaintenance: code written in Kotlin (or using sneaky
                         // throws) can throw a checked exception undeclared, and it must not strand the
                         // slots either. Rethrown afterwards, so nothing is swallowed.
@@ -1827,7 +1840,7 @@ abstract class AbstractOffHeapCache<K, V> extends AbstractCache<K, V> {
                 }
             });
         } catch (final Throwable e) {
-            addSuppressedIfDistinct(e, state.deferredFailure);
+            finishCleanupAfterFailure(state, e);
             if (state.installed != null) {
                 if (storedAfterFailure(key, state.installed, e)) {
                     recordDiskPut(state.writeMillis);
@@ -1953,7 +1966,7 @@ abstract class AbstractOffHeapCache<K, V> extends AbstractCache<K, V> {
             throw e;
         } finally {
             lifecycleLock.readLock().unlock();
-            reportCleanupWarnings(failure, false);
+            reportCleanupWarnings(failure, WarningContext.OPERATION);
         }
     }
 
@@ -2106,7 +2119,7 @@ abstract class AbstractOffHeapCache<K, V> extends AbstractCache<K, V> {
             }
         } finally {
             lifecycleLock.readLock().unlock();
-            reportCleanupWarnings(failure, false);
+            reportCleanupWarnings(failure, WarningContext.OPERATION);
         }
     }
 
@@ -2197,7 +2210,7 @@ abstract class AbstractOffHeapCache<K, V> extends AbstractCache<K, V> {
             }
         } finally {
             lifecycleLock.writeLock().unlock();
-            reportCleanupWarnings(failure, true);
+            reportCleanupWarnings(failure, WarningContext.CLOSE);
         }
     }
 
@@ -2438,22 +2451,33 @@ abstract class AbstractOffHeapCache<K, V> extends AbstractCache<K, V> {
         }
     }
 
-    /**
-     * Keep warning delivery outside rollback. Only a failure that the caller will throw
-     * can take precedence over an appender Error. A logged removal exception cannot.
-     */
-    private void finishCleanup(final CleanupState cleanup) {
-        if (cleanup == null) {
-            return;
+    // A compute can fail after retiring the old entry, for example when treeifying
+    // its bin. Preserve both the map failure and any warnings recorded by free().
+    private void finishCleanupAfterFailure(final CleanupState cleanup, final Throwable failure) {
+        if (cleanup != null) {
+            addSuppressedIfDistinct(failure, cleanup.deferredFailure);
+            if (cleanup.orphanCountForWarning != 0 || cleanup.storeRemovalFailure != null) {
+                suppressCleanupFailure(failure, () -> queueRemovalWarnings(cleanup, failure));
+            }
         }
+    }
 
-        final Exception removalFailure = cleanup.storeRemovalFailure;
-        warnOrphanedStoreKeys(cleanup.orphanCountForWarning, cleanup.deferredFailure);
-        if (removalFailure != null) {
-            warnStoreCleanup("Failed to remove the backing bytes of an off-heap cache entry from the OffHeapStore", removalFailure, cleanup.deferredFailure);
+    private void finishCleanup(final CleanupState cleanup) {
+        if (cleanup != null) {
+            queueRemovalWarnings(cleanup, cleanup.deferredFailure);
+            if (cleanup.deferredFailure != null) {
+                rethrowUnchecked(cleanup.deferredFailure);
+            }
         }
-        if (cleanup.deferredFailure != null) {
-            rethrowUnchecked(cleanup.deferredFailure);
+    }
+
+    private void queueRemovalWarnings(final CleanupState cleanup, final Throwable pendingFailure) {
+        // A failed disk overwrite can record an orphan while attaching the removal
+        // failure directly to the write failure, leaving no separate exception to log.
+        warnOrphanedStoreKeys(cleanup.orphanCountForWarning, pendingFailure);
+        if (cleanup.storeRemovalFailure != null) {
+            warnStoreCleanup("Failed to remove the backing bytes of an off-heap cache entry from the OffHeapStore", cleanup.storeRemovalFailure,
+                    pendingFailure);
         }
     }
 
@@ -2493,27 +2517,33 @@ abstract class AbstractOffHeapCache<K, V> extends AbstractCache<K, V> {
     private Entry<V> removeIfCurrent(final K key, final Entry<V> entry, final FreeCause cause) {
         // A null store read already confirmed absence. Another I/O could fail and retain a spurious orphan key.
         final CleanupState cleanup = entry.isMemory() || cause == FreeCause.STORE_MISS ? null : new CleanupState();
-        final Entry<V> remaining = entries.computeIfPresent(key, (k, current) -> {
-            if (current != entry) {
-                return current;
-            }
-
-            synchronized (entry) {
-                entry.lockWrite();
-                try {
-                    // An in-flight read may refresh idle time after a sweep or another reader selected
-                    // this entry but before this call acquired its write hold. Retire only a still-expired entry.
-                    if (cause == FreeCause.EXPIRED && !entry.isExpired()) {
-                        return current;
-                    }
-
-                    free(k, entry, cause, cleanup);
-                    return null;
-                } finally {
-                    entry.unlockWrite();
+        final Entry<V> remaining;
+        try {
+            remaining = entries.computeIfPresent(key, (k, current) -> {
+                if (current != entry) {
+                    return current;
                 }
-            }
-        });
+
+                synchronized (entry) {
+                    entry.lockWrite();
+                    try {
+                        // An in-flight read may refresh idle time after a sweep or another reader selected
+                        // this entry but before this call acquired its write hold. Retire only a still-expired entry.
+                        if (cause == FreeCause.EXPIRED && !entry.isExpired()) {
+                            return current;
+                        }
+
+                        free(k, entry, cause, cleanup);
+                        return null;
+                    } finally {
+                        entry.unlockWrite();
+                    }
+                }
+            });
+        } catch (final Throwable e) {
+            finishCleanupAfterFailure(cleanup, e);
+            throw e;
+        }
 
         finishCleanup(cleanup);
 
@@ -2645,28 +2675,28 @@ abstract class AbstractOffHeapCache<K, V> extends AbstractCache<K, V> {
         }
     }
 
+    private enum WarningContext {
+        OPERATION, CLOSE, BACKGROUND
+    }
+
     private static final class CleanupWarning {
         final Throwable cause;
-        final Throwable pendingFailure;
-        final boolean background;
         int count;
         boolean interrupted;
 
-        CleanupWarning(final Throwable cause, final Throwable pendingFailure, final boolean background) {
+        CleanupWarning(final Throwable cause) {
             this.cause = cause;
-            this.pendingFailure = pendingFailure;
-            this.background = background;
         }
     }
 
     private void warnStoreCleanup(final String message, final Throwable failure, final Throwable pendingFailure) {
-        deferWarning(message, failure, pendingFailure, false);
+        deferWarning(message, failure);
         if (lifecycleLock.getReadHoldCount() == 0 && !lifecycleLock.isWriteLockedByCurrentThread()) {
-            reportCleanupWarnings(pendingFailure, false);
+            reportCleanupWarnings(pendingFailure, WarningContext.OPERATION);
         }
     }
 
-    private void deferWarning(final String message, final Throwable cause, final Throwable pendingFailure, final boolean background) {
+    private void deferWarning(final String message, final Throwable cause) {
         // A failing store can reject every entry during clear, maintenance or close. Retain
         // just the first cause and a count for each message, in order of first occurrence.
         Map<String, CleanupWarning> warnings = cleanupWarnings.get();
@@ -2675,12 +2705,12 @@ abstract class AbstractOffHeapCache<K, V> extends AbstractCache<K, V> {
             cleanupWarnings.set(warnings);
             pendingWarningBatches.incrementAndGet();
         }
-        final CleanupWarning warning = warnings.computeIfAbsent(message, _ -> new CleanupWarning(cause, pendingFailure, background));
+        final CleanupWarning warning = warnings.computeIfAbsent(message, _ -> new CleanupWarning(cause));
         warning.count++;
         warning.interrupted |= cause instanceof InterruptedException;
     }
 
-    private void reportCleanupWarnings(final Throwable primary, final boolean closing) {
+    private void reportCleanupWarnings(final Throwable primary, final WarningContext context) {
         // A queued close blocks new readers. An appender waiting for one of those readers
         // would deadlock even outside map.compute if we still held a lifecycle read lock.
         if (pendingWarningBatches.get() == 0 || lifecycleLock.getReadHoldCount() != 0 || lifecycleLock.isWriteLockedByCurrentThread()) {
@@ -2700,14 +2730,9 @@ abstract class AbstractOffHeapCache<K, V> extends AbstractCache<K, V> {
             try {
                 logCleanupWarning(entry.getKey(), warning);
             } catch (final Throwable diagnostic) {
-                if (warning.background) {
-                    continue;
-                }
-                if (warning.pendingFailure != null) {
-                    addSuppressedIfDistinct(warning.pendingFailure, diagnostic);
-                } else if (closing || diagnostic instanceof Error) {
-                    // Attempt every warning. In particular the threshold warning and the
-                    // removal warning can both fail, and the first Error must survive.
+                // Nested calls may catch their own failures. Only the outermost caller
+                // knows which failure will escape and whether this is a background pass.
+                if (failure != null || context == WarningContext.CLOSE || (context == WarningContext.OPERATION && diagnostic instanceof Error)) {
                     failure = mergeFailure(failure, diagnostic);
                 }
             }
@@ -2904,14 +2929,19 @@ abstract class AbstractOffHeapCache<K, V> extends AbstractCache<K, V> {
         final CleanupState cleanup = offHeapStore == null ? null : new CleanupState();
         // Free inside the key's compute so a cleanup cannot delete a later disk write. A
         // promotion keeps the activity record, whereas each put starts a fresh one.
-        entries.computeIfPresent(key, (k, current) -> {
-            if (observed != null && current.activityPrint != observed.activityPrint) {
-                return current;
-            }
+        try {
+            entries.computeIfPresent(key, (k, current) -> {
+                if (observed != null && current.activityPrint != observed.activityPrint) {
+                    return current;
+                }
 
-            free(k, current, FreeCause.REMOVED, cleanup);
-            return null;
-        });
+                free(k, current, FreeCause.REMOVED, cleanup);
+                return null;
+            });
+        } catch (final Throwable e) {
+            finishCleanupAfterFailure(cleanup, e);
+            throw e;
+        }
         finishCleanup(cleanup);
     }
 
@@ -3042,30 +3072,11 @@ abstract class AbstractOffHeapCache<K, V> extends AbstractCache<K, V> {
 
         try {
             asyncExecutor.execute(() -> {
-                lifecycleLock.readLock().lock();
                 try {
-                    if (!closed) {
-                        // Reclaim already-expired memory entries first so caches with evictDelay <= 0
-                        // do not evict live working-set entries when expired entries already make up
-                        // the vacatingFactor share. Expired disk entries are left to the maintenance
-                        // pass (or to their next read): they free no native memory.
-                        evictLeastRecentlyAccessed(sweepExpiredEntries(true));
-                        reclaimEmptySegments();
-                    }
-                } catch (final Throwable e) {
-                    // The task's future is never read; without this catch a failed pass would
-                    // abort silently. Throwable, as in runMaintenance: an Error or an undeclared
-                    // checked exception must be logged too (a victim's own removal failure is
-                    // already handled per victim). The next put under pressure schedules a fresh pass.
-                    warnBackgroundFailure("Off-heap cache vacate pass failed; a later put under memory pressure will retry", e);
+                    runBackgroundPass(true);
                 } finally {
-                    lifecycleLock.readLock().unlock();
-                    try {
-                        reportCleanupWarnings(null, false);
-                    } finally {
-                        lastVacateFinishedNanos = vacateClockNanos();
-                        vacating.set(false);
-                    }
+                    lastVacateFinishedNanos = vacateClockNanos();
+                    vacating.set(false);
                 }
             });
         } catch (final Throwable e) {

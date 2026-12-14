@@ -387,10 +387,9 @@ public class ForeignMemoryOffHeapCache<K, V> extends AbstractOffHeapCache<K, V> 
      * @return the base address of the allocated {@link MemorySegment}, as reported by
      *         {@link MemorySegment#address()}. It is recorded as the base address from which
      *         {@link #copyToMemory} and {@link #copyFromMemory} derive a relative offset into the segment.
-     * @throws IllegalArgumentException if {@code capacityInBytes} is negative ({@link Arena#allocate(long, long)}
-     *         rejects a negative size; a size of {@code 0} yields a zero-length segment). Unreachable through
-     *         normal construction because {@code capacityInMB} is validated to be positive first.
-     * @throws IllegalStateException if this cache already holds an allocated {@link Arena}
+     * @throws IllegalArgumentException if {@code capacityInBytes} is negative, even on a repeated call
+     * @throws IllegalStateException if the size is non-negative and this cache has already allocated
+     *         its native region, including after close
      * @throws OutOfMemoryError if the allocation fails due to insufficient native memory
      * @see #deallocate()
      * @see #copyToMemory(long, byte[], int, int)
@@ -398,6 +397,10 @@ public class ForeignMemoryOffHeapCache<K, V> extends AbstractOffHeapCache<K, V> 
      */
     @Override
     protected long allocate(final long capacityInBytes) throws IllegalArgumentException, IllegalStateException, OutOfMemoryError {
+        if (capacityInBytes < 0L) {
+            throw new IllegalArgumentException("capacityInBytes must be non-negative: " + capacityInBytes);
+        }
+
         // Prevent accidental re-allocation on an already-initialized cache from leaking the live
         // shared Arena and desynchronizing buffer from the final baseAddress.
         if (arena != null) {

@@ -731,7 +731,8 @@ class MemcachedLockTest {
         final SpyMemcached<String> delegate = lock.client();
         when(delegate.add("key", "holder", 1000)).thenReturn(true, false).thenThrow(new IllegalStateException("offline"));
         when(delegate.remove("key")).thenReturn(true, false, true, false).thenThrow(new IllegalStateException("offline"));
-        try (LogCapture logs = new LogCapture(MemcachedLock.class, Level.valueOf(level)); lock) {
+        try (LogCapture logs = new LogCapture(MemcachedLock.class, Level.valueOf(level));
+             lock) {
             assertTrue(lock.tryLock("key", "holder", 1000));
             assertFalse(lock.tryLock("key", "holder", 1000));
             assertTrue(lock.tryUnlock("key"));

@@ -55,12 +55,14 @@ class OffHeapCacheContractTest {
         final AbstractOffHeapCache<String, byte[]> cache = backend.create(1, 0);
         try {
             assertTrue(cache.put("key", new byte[] { 23 }));
+            assertThrows(IllegalArgumentException.class, () -> cache.allocate(-1));
             assertThrows(IllegalStateException.class, () -> cache.allocate(0));
             assertThrows(IllegalStateException.class, () -> cache.allocate(64));
             assertArrayEquals(new byte[] { 23 }, cache.getOrNull("key"));
         } finally {
             cache.close();
         }
+        assertThrows(IllegalArgumentException.class, () -> cache.allocate(-1));
         assertThrows(IllegalStateException.class, () -> cache.allocate(64));
     }
 

@@ -480,8 +480,9 @@ public class MemcachedLock<K, V> implements AutoCloseable {
                 throw (IllegalStateException) e;
             }
 
-            warn(e, () -> "Memcached lock acquisition failed for key: " + key + " (liveTime=" + liveTime + " ms); " + (isPreDispatchFailure(e)
-                    ? "command was rejected before dispatch" : "if dispatched to Memcached, acquisition state may be indeterminate"));
+            warn(e, () -> "Memcached lock acquisition failed for key: " + key + " (liveTime=" + liveTime + " ms); "
+                    + (isPreDispatchFailure(e) ? "command was rejected before dispatch"
+                            : "if dispatched to Memcached, acquisition state may be indeterminate"));
 
             throw new RuntimeException("Failed to acquire lock for key: " + key, e);
         }

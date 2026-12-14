@@ -403,9 +403,9 @@ public class OffHeapCache<K, V> extends AbstractOffHeapCache<K, V> {
      *                        is sized as {@code capacityInMB * 1048576L}.
      * @return the base address (pointer) of the allocated memory block in native memory. This address is
      *         used for all subsequent memory access operations via copyToMemory and copyFromMemory.
-     * @throws IllegalArgumentException if {@code capacityInBytes} is negative. Unreachable
-     *         through normal construction because {@code capacityInMB} is validated to be positive first.
-     * @throws IllegalStateException if this cache has already allocated its native region
+     * @throws IllegalArgumentException if {@code capacityInBytes} is negative, even on a repeated call
+     * @throws IllegalStateException if the size is non-negative and this cache has already allocated
+     *         its native region, including after close
      * @throws OutOfMemoryError if the allocation fails due to insufficient native memory available on the system
      * @see #deallocate()
      * @see #copyToMemory(long, byte[], int, int)
@@ -413,7 +413,7 @@ public class OffHeapCache<K, V> extends AbstractOffHeapCache<K, V> {
      */
     @SuppressWarnings("removal")
     @Override
-    protected long allocate(final long capacityInBytes) throws IllegalArgumentException, OutOfMemoryError {
+    protected long allocate(final long capacityInBytes) throws IllegalArgumentException, IllegalStateException, OutOfMemoryError {
         if (capacityInBytes < 0L) {
             throw new IllegalArgumentException("capacityInBytes must be non-negative: " + capacityInBytes);
         }

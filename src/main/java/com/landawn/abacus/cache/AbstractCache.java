@@ -151,7 +151,17 @@ public abstract class AbstractCache<K, V> implements Cache<K, V> {
 
     static ThreadPoolExecutor createAsyncPool(final int workers) {
         final ThreadFactory factory = cacheThread().daemon().name("abacus-cache-", 0).factory();
-        return new AsyncPool(workers, factory);
+        // A worker may serve many tasks. Count once per thread lifetime so ordinary
+        // submissions after a burst need no ThreadPoolExecutor.getPoolSize() lock.
+        final AtomicInteger liveWorkers = new AtomicInteger();
+        return new AsyncPool(workers, task -> factory.newThread(() -> {
+            liveWorkers.incrementAndGet();
+            try {
+                task.run();
+            } finally {
+                liveWorkers.decrementAndGet();
+            }
+        }), liveWorkers);
     }
 
     // A fixed core starts a thread on every submission until the core is full, even for
@@ -160,15 +170,23 @@ public abstract class AbstractCache<K, V> implements Cache<K, V> {
         // Count submissions in progress as well as queued and running work. A sample of
         // getActiveCount() misses tasks between dequeue and execution and can stall growth.
         private final AtomicInteger outstanding = new AtomicInteger();
+        private final AtomicInteger liveWorkers;
         private volatile boolean resetting;
 
-        AsyncPool(final int workers, final ThreadFactory factory) {
+        AsyncPool(final int workers, final ThreadFactory factory, final AtomicInteger liveWorkers) {
             super(1, workers, 180L, TimeUnit.SECONDS, new ArrayBlockingQueue<>(1024), factory);
+            this.liveWorkers = liveWorkers;
             allowCoreThreadTimeOut(true);
         }
 
         @Override
         public void execute(final Runnable task) {
+            if (task == null || isShutdown()) {
+                // Preserve the executor's validation and rejection policy without resizing.
+                super.execute(task);
+                return;
+            }
+
             final int demand = outstanding.incrementAndGet();
             try {
                 adjustWorkers(demand);
@@ -188,7 +206,7 @@ public abstract class AbstractCache<K, V> implements Cache<K, V> {
                 final boolean grow = demand > core && core < getMaximumPoolSize();
                 // A long-running request can outlive the other workers in a burst.
                 // Waiting for demand to fall to one would recreate the old peak on serial calls.
-                final boolean expired = demand < core && getPoolSize() < core;
+                final boolean expired = demand < core && liveWorkers.get() < core;
                 if (!grow && !expired) {
                     return;
                 }
@@ -200,7 +218,8 @@ public abstract class AbstractCache<K, V> implements Cache<K, V> {
                 resetting = true;
                 try {
                     if (demand < getCorePoolSize()) {
-                        // Keep live workers and enough capacity for all concurrent submissions.
+                        // A new worker may not have started running yet. Confirm the
+                        // exact pool size before reducing the core.
                         final int needed = Math.max(getPoolSize(), outstanding.get());
                         if (needed < getCorePoolSize()) {
                             setCorePoolSize(needed);
@@ -441,7 +460,10 @@ public abstract class AbstractCache<K, V> implements Cache<K, V> {
             }
             if (m instanceof final SynchronizedProperties<? extends K, ? extends V> source) {
                 // Reuse the source's snapshot instead of copying it again via forEach.
-                values.putAll(source.snapshot());
+                final var snapshot = source.snapshot();
+                if (!snapshot.isEmpty()) {
+                    values.putAll(snapshot);
+                }
                 return;
             }
 
@@ -903,9 +925,10 @@ public abstract class AbstractCache<K, V> implements Cache<K, V> {
      * {@inheritDoc}
      *
      * <p>This base implementation writes the value to {@link #properties} and returns the
-     * previous value via an unchecked cast to {@code T}. Like the data operations, this convenience
-     * mutator is lifecycle-guarded: once {@link #isClosed()} reports {@code true}, it throws
-     * {@link IllegalStateException}. The read accessors ({@link #getProperty(String)},
+     * previous value via an unchecked cast to {@code T}. This method throws
+     * {@link IllegalStateException} when the cache is closed. Implementations such as
+     * {@link LocalCache} also reject writes during close, before {@link #isClosed()}
+     * returns {@code true}. The read accessors ({@link #getProperty(String)},
      * {@link #getProperties()}) remain usable after close. The mutable map returned by
      * {@code getProperties()} is deliberately exposed directly, so callers that mutate that map
      * bypass this convenience method's lifecycle check.
@@ -924,7 +947,7 @@ public abstract class AbstractCache<K, V> implements Cache<K, V> {
      * cache.getProperty("name");                          // returns "beta"
      * }</pre>
      *
-     * @throws IllegalStateException if this cache has been closed
+     * @throws IllegalStateException if this cache is closed or rejects mutations while closing
      */
     @MayReturnNull
     @SuppressWarnings("unchecked")
@@ -940,8 +963,8 @@ public abstract class AbstractCache<K, V> implements Cache<K, V> {
      *
      * <p>This base implementation removes the entry from {@link #properties} and returns the
      * removed value via an unchecked cast to {@code T}. Like {@link #setProperty(String, Object)},
-     * this convenience mutator is lifecycle-guarded and throws {@link IllegalStateException} once
-     * the cache has been closed. Removing through the mutable map returned by
+     * this method throws {@link IllegalStateException} if the cache is closed or rejects
+     * mutations while closing. Removing through the mutable map returned by
      * {@link #getProperties()} bypasses this method's lifecycle check.
      * A {@code null} property name is accepted while the cache is open.
      *
@@ -958,7 +981,7 @@ public abstract class AbstractCache<K, V> implements Cache<K, V> {
      * cache.removeProperty("never-set");         // returns null
      * }</pre>
      *
-     * @throws IllegalStateException if this cache has been closed
+     * @throws IllegalStateException if this cache is closed or rejects mutations while closing
      */
     @MayReturnNull
     @SuppressWarnings("unchecked")
@@ -1002,11 +1025,10 @@ public abstract class AbstractCache<K, V> implements Cache<K, V> {
     }
 
     /**
-     * Rejects property mutation on a closed cache. Property reads remain usable after close (like
-     * other configuration accessors), but mutating the property bag of a closed cache is almost
-     * certainly a lifecycle bug in the caller, so it fails fast like the data operations do.
+     * Rejects property changes after close and, for implementations that distinguish
+     * the closing state, while close is in progress. Property reads remain available.
      *
-     * @throws IllegalStateException if this cache has been closed
+     * @throws IllegalStateException if {@link #isClosingOrClosed()} returns {@code true}
      */
     private void assertNotClosedForPropertyMutation() throws IllegalStateException {
         if (isClosingOrClosed()) {

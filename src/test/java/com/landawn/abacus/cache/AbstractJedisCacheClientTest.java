@@ -143,9 +143,8 @@ class AbstractJedisCacheClientTest {
 
     @Test
     void resolveServerAddressesValidatesUntrimmedInputAndRejectsUriComponents() {
-        for (final String invalid : List.of("\u0000host:6379", "host:6379\u001b", "host\u0000name:6379", "host\u3000name:6379",
-                "host:6379,\u00A0other:6380", "host\uD800:6379", "user@host:6379", "host/path:6379", "host\\path:6379", "host?query:6379",
-                "host#fragment:6379", "host%20name:6379")) {
+        for (final String invalid : List.of("\u0000host:6379", "host:6379\u001b", "host\u0000name:6379", "host\u3000name:6379", "host:6379,\u00A0other:6380",
+                "host\uD800:6379", "user@host:6379", "host/path:6379", "host\\path:6379", "host?query:6379", "host#fragment:6379", "host%20name:6379")) {
             assertThrows(IllegalArgumentException.class, () -> AbstractJedisCacheClient.resolveServerAddresses(invalid), invalid);
         }
         final var addresses = AbstractJedisCacheClient.resolveServerAddresses("\thost_1:6379,\r\n[::1]:6380\f");

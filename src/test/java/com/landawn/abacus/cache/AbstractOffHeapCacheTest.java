@@ -4605,8 +4605,11 @@ class AbstractOffHeapCacheTest {
         }
 
         HeapOffHeapCache(final Logger logger, final OffHeapStore<Object> store) {
-            super(1, DEFAULT_MAX_BLOCK_SIZE, 0, 60_000L, 60_000L, DEFAULT_VACATING_FACTOR, null, null, store, false, null,
-                    store == null ? null : (key, value, size) -> 2, logger);
+            this(logger, store, store == null ? null : (key, value, size) -> 2);
+        }
+
+        HeapOffHeapCache(final Logger logger, final OffHeapStore<Object> store, final TriFunction<Object, byte[], Integer, Integer> selector) {
+            super(1, DEFAULT_MAX_BLOCK_SIZE, 0, 60_000L, 60_000L, DEFAULT_VACATING_FACTOR, null, null, store, false, null, selector, logger);
         }
 
         @Override
@@ -4633,6 +4636,48 @@ class AbstractOffHeapCacheTest {
         @Override
         protected void copyFromMemory(final long startPtr, final byte[] bytes, final int destOffset, final int len) {
             System.arraycopy(memory, (int) startPtr, bytes, destOffset, len);
+        }
+    }
+
+    @Test
+    void mapFailureAfterRetirementKeepsWarningsInterruptAndReplacement() throws Exception {
+        final Logger logger = mock(Logger.class);
+        final OffHeapStore<Object> store = mock(OffHeapStore.class);
+        final InterruptedException interrupted = new InterruptedException("interrupted store removal");
+        final AssertionError diagnostic = new AssertionError("appender failed");
+        when(store.put(any(), any(byte[].class))).thenReturn(true);
+        when(store.remove(any())).thenAnswer(_ -> {
+            throw interrupted;
+        }).thenReturn(true);
+        doThrow(diagnostic).when(logger).warn(anyString(), eq(interrupted));
+
+        final AtomicInteger tier = new AtomicInteger(2);
+        final HeapOffHeapCache cache = new HeapOffHeapCache(logger, store, (key, value, size) -> tier.get());
+        try {
+            final Field threshold = AbstractOffHeapCache.class.getDeclaredField("orphanedStoreKeysWarnAt");
+            threshold.setAccessible(true);
+            threshold.setInt(cache, 1);
+            // Grow the table, then build a bin of eight keys. Replacing the last key
+            // treeifies the bin after compute has published the replacement.
+            for (int i = 10; i < 40; i++) {
+                assertTrue(cache.put(i, new byte[] { 0 }));
+            }
+            for (int i = 1; i < 8; i++) {
+                assertTrue(cache.put(new CollidingComparableKey(i, 0), new byte[] { 1 }));
+            }
+            final CollidingComparableKey last = new CollidingComparableKey(8, 0);
+            assertTrue(cache.put(last, new byte[] { 1 }));
+            tier.set(1);
+            final IllegalStateException failure = assertThrows(IllegalStateException.class, () -> cache.put(last, new byte[] { 2 }));
+            assertTrue(Thread.interrupted());
+            assertEquals("forced compareTo failure", failure.getMessage());
+            assertArrayEquals(new Throwable[] { diagnostic }, failure.getSuppressed());
+            verify(logger).warn(startsWith("1 off-heap cache keys have orphaned"));
+            verify(logger).warn(anyString(), eq(interrupted));
+            assertArrayEquals(new byte[] { 2 }, cache.getOrNull(last));
+        } finally {
+            Thread.interrupted();
+            cache.close();
         }
     }
 
@@ -4915,6 +4960,60 @@ class AbstractOffHeapCacheTest {
             assertNull(cache.getOrNull("k"));
             cache.clear();
             assertTrue(backing.isEmpty());
+        } finally {
+            cache.close();
+        }
+    }
+
+    @Test
+    void caughtNestedFailureCannotAbsorbAnOuterOperationsLoggerError() {
+        final Logger logger = mock(Logger.class);
+        final OffHeapStore<Object> store = mock(OffHeapStore.class);
+        final AssertionError fatal = new AssertionError("disk error");
+        when(store.put(any(), any(byte[].class))).thenReturn(true);
+        when(store.remove("one")).thenThrow(new IllegalStateException()).thenThrow(fatal).thenReturn(true);
+        when(store.remove("two")).thenThrow(new IllegalStateException()).thenThrow(new IllegalStateException()).thenReturn(true);
+        final AssertionError diagnostic = new AssertionError("appender failed");
+        doThrow(diagnostic).when(logger).warn(contains("orphaned OffHeapStore bytes"), any(Throwable.class));
+
+        final AtomicReference<HeapOffHeapCache> owner = new AtomicReference<>();
+        final HeapOffHeapCache cache = new HeapOffHeapCache(logger, store, (key, value, size) -> {
+            if ("outer".equals(key)) {
+                assertSame(fatal, assertThrows(AssertionError.class, owner.get()::clear));
+            }
+            return 2;
+        });
+        owner.set(cache);
+        try {
+            for (final String key : List.of("one", "two")) {
+                assertTrue(cache.put(key, new byte[] { 1 }));
+                cache.remove(key);
+            }
+            assertSame(diagnostic, assertThrows(AssertionError.class, () -> cache.put("outer", new byte[] { 2 })));
+            assertTrue(cache.containsKey("outer"));
+            assertEquals(0, fatal.getSuppressed().length);
+        } finally {
+            cache.close();
+        }
+    }
+
+    @Test
+    void clearAttachesCoalescedWarningFailureToTheActualReclamationFailure() throws Exception {
+        final Logger logger = mock(Logger.class);
+        final OffHeapStore<Object> store = mock(OffHeapStore.class);
+        when(store.put(any(), any(byte[].class))).thenReturn(true);
+        when(store.remove(any())).thenThrow(new IllegalStateException()).thenThrow(new IllegalStateException()).thenReturn(true);
+        final IllegalStateException diagnostic = new IllegalStateException("appender failed");
+        doThrow(diagnostic).when(logger).warn(contains("2 occurrences"), any(Throwable.class));
+        final HeapOffHeapCache cache = new HeapOffHeapCache(logger, store, (key, value, size) -> "memory".equals(key) ? 1 : 2);
+        try {
+            for (final String key : List.of("one", "two", "memory")) {
+                assertTrue(cache.put(key, new byte[] { 1 }));
+            }
+            installFailingReclamation(cache).armed = true;
+            final OutOfMemoryError primary = assertThrows(OutOfMemoryError.class, cache::clear);
+            assertArrayEquals(new Throwable[] { diagnostic }, primary.getSuppressed());
+            verify(logger).warn(contains("2 occurrences"), any(Throwable.class));
         } finally {
             cache.close();
         }
@@ -5324,14 +5423,13 @@ class AbstractOffHeapCacheTest {
             }
         };
 
-        final OffHeapCache<String, byte[]> cache = OffHeapCache.<String, byte[]> builder()
-                .capacityInMB(1)
-                .evictDelay(0)
-                .offHeapStore(store)
-                .storeSelector((k, v, s) -> 2)
-                .build();
+        final Logger logger = mock(Logger.class);
+        final PromotionCopyOffHeapCache cache = new PromotionCopyOffHeapCache(store, (key, value, size) -> 2, logger);
 
         try {
+            final Field threshold = AbstractOffHeapCache.class.getDeclaredField("orphanedStoreKeysWarnAt");
+            threshold.setAccessible(true);
+            threshold.setInt(cache, 1);
             assertTrue(cache.put("sameSize", new byte[] { 1, 2, 3 }));
             assertTrue(cache.put("otherSize", new byte[] { 1, 2, 3, 4 }));
 
@@ -5352,6 +5450,8 @@ class AbstractOffHeapCacheTest {
                 assertTrue(disk.containsKey(key), "the unremovable bytes stay in the store for now: " + key);
             }
 
+            verify(logger).warn(startsWith("1 off-heap cache keys have orphaned"));
+            verify(logger).warn(startsWith("2 off-heap cache keys have orphaned"));
             assertEquals(0, cache.size());
             assertEquals(0L, cache.stats().sizeOnDisk());
 
@@ -6432,6 +6532,69 @@ class AbstractOffHeapCacheTest {
             assertTrue(backing.isEmpty());
             assertTrue(cache.put("key", new byte[] { 4 }));
             assertArrayEquals(new byte[] { 4 }, cache.getOrNull("key"));
+        } finally {
+            cache.close();
+        }
+    }
+
+    @ParameterizedTest
+    @ValueSource(booleans = { false, true })
+    void maintenanceLoggerErrorCannotCreateOrReplaceAPassFailure(final boolean failPass) throws Exception {
+        final Logger logger = mock(Logger.class);
+        final OffHeapStore<Object> store = mock(OffHeapStore.class);
+        when(store.put(any(), any(byte[].class))).thenReturn(true);
+        when(store.remove("expiring")).thenThrow(new IllegalStateException("offline")).thenReturn(true);
+        final AssertionError diagnostic = new AssertionError("appender failed");
+        doThrow(diagnostic).when(logger).warn(startsWith("Failed to remove"), any(Throwable.class));
+        final HeapOffHeapCache cache = new HeapOffHeapCache(logger, store, (key, value, size) -> "memory".equals(key) ? 1 : 2);
+        try {
+            assertTrue(cache.put("memory", new byte[] { 1 }));
+            cache.remove("memory");
+            assertTrue(cache.put("expiring", new byte[] { 2 }));
+            setActivityTime(entriesOf(cache).get("expiring").activityPrint, "createdTime", 0L);
+            if (failPass) {
+                installFailingReclamation(cache).armed = true;
+            }
+
+            runMaintenance(cache);
+            verify(logger).warn(startsWith("Failed to remove"), any(Throwable.class));
+            verify(logger, times(0)).warn(startsWith("Off-heap cache maintenance pass failed"), eq(diagnostic));
+            if (failPass) {
+                final var failure = org.mockito.ArgumentCaptor.forClass(Throwable.class);
+                verify(logger).warn(startsWith("Off-heap cache maintenance pass failed"), failure.capture());
+                org.junit.jupiter.api.Assertions.assertInstanceOf(OutOfMemoryError.class, failure.getValue());
+                assertArrayEquals(new Throwable[] { diagnostic }, failure.getValue().getSuppressed());
+            }
+            runMaintenance(cache);
+            assertTrue(cache.stats().occupiedSlots().isEmpty());
+        } finally {
+            cache.close();
+        }
+    }
+
+    @Test
+    void vacateContainsLoggerErrorsFromReentrantDiskCleanup() throws Exception {
+        final Logger logger = mock(Logger.class);
+        final OffHeapStore<Object> store = mock(OffHeapStore.class);
+        when(store.put(any(), any(byte[].class))).thenReturn(true);
+        when(store.remove("disk")).thenThrow(new IllegalStateException("offline")).thenReturn(true);
+        doThrow(new AssertionError("appender failed")).when(logger).warn(startsWith("Failed to remove"), any(Throwable.class));
+        final HeapOffHeapCache cache = new HeapOffHeapCache(logger, store) {
+            @Override
+            long memoryEntryCount() {
+                remove("disk");
+                return super.memoryEntryCount();
+            }
+        };
+        try {
+            assertTrue(cache.put("disk", new byte[] { 1 }));
+            // Invoke the pass synchronously so an exception cannot hide in an unread future.
+            final Method pass = AbstractOffHeapCache.class.getDeclaredMethod("runBackgroundPass", boolean.class);
+            pass.setAccessible(true);
+            pass.invoke(cache, true);
+            verify(logger).warn(startsWith("Failed to remove"), any(Throwable.class));
+            verify(logger, times(0)).warn(startsWith("Off-heap cache vacate pass failed"), any(Throwable.class));
+            assertFalse(cache.containsKey("disk"));
         } finally {
             cache.close();
         }

@@ -1341,13 +1341,30 @@ class JRedisTest {
         }
     }
 
-    @Test
-    void repeatedSingleEndpointReusesOneClient() {
+    @ParameterizedTest
+    @ValueSource(booleans = { false, true })
+    void repeatedSingleEndpointReusesOneClient(final boolean prebuilt) {
         shards.clear();
-        final JRedis<Object> reader = new JRedis<>("host:6379 host:6379,host:6379");
+        final RedisClient shard;
+        final JRedis<Object> reader;
+        if (prebuilt) {
+            shard = Mockito.mock(RedisClient.class);
+            reader = new JRedis<>("weighted", List.of(shard, shard, shard));
+        } else {
+            reader = new JRedis<>("host:6379 host:6379,host:6379");
+            assertEquals(1, shards.size());
+            shard = shards.getFirst();
+        }
         additionalCaches.add(reader);
-        assertEquals(1, shards.size());
-        assertSame(shards.getFirst(), reader.clientFor(utf8("key")));
+        when(shard.flushAll()).thenReturn("OK");
+        when(shard.mget(any(byte[][].class))).thenAnswer(call -> Collections.nCopies(call.getArguments().length, null));
+        assertSame(shard, reader.clientFor(utf8("key")));
+        assertTrue(reader.getBulk(List.of("a", "b", "c")).isEmpty());
+        reader.flushAll();
+        reader.disconnect();
+        verify(shard).mget(any(byte[][].class));
+        verify(shard).flushAll();
+        verify(shard).close();
     }
 
     @Test

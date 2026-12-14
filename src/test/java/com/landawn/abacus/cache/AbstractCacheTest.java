@@ -552,6 +552,12 @@ class AbstractCacheTest {
             final Properties<String, Object> p2 = cache2.getProperties();
 
             assertThrows(NullPointerException.class, () -> p1.putAll(null));
+            final var values = Properties.class.getDeclaredField("values");
+            values.setAccessible(true);
+            synchronized (values.get(p1)) {
+                // An empty peer has nothing to commit under the destination monitor.
+                pool.submit(() -> p1.putAll(p2)).get(5, TimeUnit.SECONDS);
+            }
 
             p2.put("a", 1);
             p2.put("b", 2);
@@ -996,8 +1002,32 @@ class AbstractCacheTest {
     }
 
     @Test
-    void serialSubmissionsReuseOneIdleWorkerEvenAfterAnEarlierBurstTimesOut() throws Exception {
+    void rejectedSubmissionsDoNotGrowTheCoreWhileAWorkerIsBusy() throws Exception {
         try (ThreadPoolExecutor pool = AbstractCache.createAsyncPool(8)) {
+            final CountDownLatch started = new CountDownLatch(1);
+            final CountDownLatch release = new CountDownLatch(1);
+            try {
+                pool.submit(() -> {
+                    started.countDown();
+                    release.await();
+                    return null;
+                });
+                assertTrue(started.await(5, TimeUnit.SECONDS));
+                assertThrows(NullPointerException.class, () -> pool.execute(null));
+                assertEquals(1, pool.getCorePoolSize());
+                pool.shutdown();
+                assertThrows(RejectedExecutionException.class, () -> pool.execute(() -> {
+                }));
+                assertEquals(1, pool.getCorePoolSize());
+            } finally {
+                release.countDown();
+            }
+        }
+    }
+
+    @Test
+    void serialSubmissionsReuseOneIdleWorkerEvenAfterAnEarlierBurstTimesOut() throws Exception {
+        try (ThreadPoolExecutor pool = Mockito.spy(AbstractCache.createAsyncPool(8))) {
             // A failed submission has no afterExecute callback to reverse its contribution.
             assertThrows(NullPointerException.class, () -> pool.execute(null));
             assertSerialWorkerReuse(pool);
@@ -1017,6 +1047,11 @@ class AbstractCacheTest {
             } finally {
                 release.countDown();
             }
+
+            awaitCondition("burst to finish", () -> pool.getActiveCount() == 0);
+            Mockito.clearInvocations(pool);
+            assertEquals(42, pool.submit(() -> 42).get(5, TimeUnit.SECONDS));
+            Mockito.verify(pool, Mockito.never()).getPoolSize();
 
             pool.setKeepAliveTime(20, TimeUnit.MILLISECONDS);
             awaitCondition("all idle workers to expire", () -> pool.getPoolSize() == 0);

@@ -3301,6 +3301,12 @@ public class SpyMemcached<T> extends AbstractDistributedCacheClient<T> implement
     private record ReadFailure(OperationStatus status, FirstReply source) {
     }
 
+    // Keep the first failure across both node replies and redistributed clones.
+    // Only a server error or timeout can supersede a cancellation.
+    private static boolean preferReadFailure(final OperationStatus current, final OperationStatus next) {
+        return current == null || (current.getStatusCode() == StatusCode.CANCELLED && next.getStatusCode() != StatusCode.CANCELLED);
+    }
+
     /**
      * Spymemcached creates the node operations synchronously on the dispatching thread, then
      * exposes only an aggregate future. Keep the per-request state available to the operation
@@ -3324,9 +3330,7 @@ public class SpyMemcached<T> extends AbstractDistributedCacheClient<T> implement
         }
 
         private synchronized void recordReadFailure(final OperationStatus status, final FirstReply source) {
-            // Two nodes can fail concurrently. A cancellation during cleanup must yield
-            // to a server error or queue timeout, regardless of callback order.
-            if (readFailure == null || (readFailure.status.getStatusCode() == StatusCode.CANCELLED && status.getStatusCode() != StatusCode.CANCELLED)) {
+            if (preferReadFailure(readFailure == null ? null : readFailure.status, status)) {
                 readFailure = new ReadFailure(status, source);
                 notifyAll();
             }
@@ -3523,6 +3527,11 @@ public class SpyMemcached<T> extends AbstractDistributedCacheClient<T> implement
 
         @Override
         public GetOperation get(final String key, final GetOperation.Callback callback) {
+            if (callback instanceof final SingleGetReply reply) {
+                // Redistribution shares completion state, but a partial VALUE belongs
+                // only to the operation that received it.
+                reply.clearPayload();
+            }
             return super.get(key, callback instanceof FirstReply ? callback : new SingleGetReply(callback));
         }
 
@@ -3631,7 +3640,7 @@ public class SpyMemcached<T> extends AbstractDistributedCacheClient<T> implement
 
                 if (keys.size() == 1) {
                     // Reuse firstReply so a later cancel/timeout on the original op cannot double-deliver.
-                    return List.of(super.get(keys.iterator().next(), firstReply));
+                    return List.of(get(keys.iterator().next(), firstReply));
                 }
             }
 
@@ -3706,7 +3715,7 @@ public class SpyMemcached<T> extends AbstractDistributedCacheClient<T> implement
         @Override
         public synchronized void receivedStatus(final OperationStatus status) {
             if (!status.isSuccess() && status.getStatusCode() != StatusCode.ERR_NOT_FOUND) {
-                if (failureStatus == null || failureStatus.getStatusCode() == StatusCode.CANCELLED) {
+                if (preferReadFailure(failureStatus, status)) {
                     failureStatus = status;
                 }
             } else {
@@ -3831,12 +3840,23 @@ public class SpyMemcached<T> extends AbstractDistributedCacheClient<T> implement
         public synchronized void receivedStatus(final OperationStatus status) {
             final byte[] data = value;
             final String receivedKey = key;
-            value = null;
-            key = null;
+            clearPayload();
             if (data != null && status.isSuccess()) {
                 super.gotData(receivedKey, flags, data);
             }
             super.receivedStatus(status);
+        }
+
+        @Override
+        public synchronized void complete() {
+            // Some terminal paths complete without ever delivering a status.
+            clearPayload();
+            super.complete();
+        }
+
+        private synchronized void clearPayload() {
+            value = null;
+            key = null;
         }
     }
 
@@ -3870,6 +3890,11 @@ public class SpyMemcached<T> extends AbstractDistributedCacheClient<T> implement
                 final List<Operation> pending = timedOutOperations();
                 checkReadFailure();
                 if (!delegate.isDone()) {
+                    // The final callback marks its reply complete before it opens the
+                    // driver's latch. No server timed out if all replies have arrived.
+                    if (pending.isEmpty()) {
+                        throw new TimeoutException("Timed out waiting for Memcached bulk read completion");
+                    }
                     throw new CheckedOperationTimeoutException("Timed out waiting for a Memcached bulk read", pending);
                 }
             }

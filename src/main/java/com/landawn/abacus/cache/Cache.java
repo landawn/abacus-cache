@@ -744,7 +744,8 @@ public interface Cache<K, V> {
      * {@code getProperties().put(propName, propValue)}. The previous value (if any) is returned as
      * an unchecked cast to {@code T}; any {@link ClassCastException} surfaces at the call site, not
      * inside this method. Unlike mutation through the directly exposed property map, this
-     * convenience method rejects calls after the cache is closed.
+     * convenience method rejects calls after the cache is closed. Implementations such as
+     * {@link LocalCache} also reject calls during close, before {@link #isClosed()} returns {@code true}.
      *
      * <p><b>Usage Examples:</b>
      * <pre>{@code
@@ -767,9 +768,9 @@ public interface Cache<K, V> {
      * @param propValue the property value to set (may be {@code null})
      * @return the previous value associated with this property name, or {@code null} if there was none
      *         (or if the property was previously mapped to {@code null})
-     * @throws IllegalStateException if the cache has been closed (property reads remain usable;
-     *         direct mutation through the map returned by {@link #getProperties()} is not routed
-     *         through this lifecycle check)
+     * @throws IllegalStateException if the cache is closed or rejects mutations while closing.
+     *         Property reads remain usable and direct mutation through the map returned by
+     *         {@link #getProperties()} bypasses this lifecycle check.
      * @see #getProperty(String)
      * @see #removeProperty(String)
      */
@@ -780,7 +781,8 @@ public interface Cache<K, V> {
      * Removes a property by name. While the cache is open, this has the same map effect as
      * {@code getProperties().remove(propName)}. Idempotent: removing an absent property returns
      * {@code null} and has no other effect. Unlike mutation through the directly exposed property
-     * map, this convenience method rejects calls after the cache is closed.
+     * map, this convenience method rejects calls after the cache is closed. Implementations such as
+     * {@link LocalCache} also reject calls during close, before {@link #isClosed()} returns {@code true}.
      * The removed value is returned as an unchecked cast to {@code T}; any
      * {@link ClassCastException} surfaces at the call site, not inside this method.
      *
@@ -798,9 +800,9 @@ public interface Cache<K, V> {
      *                 (implementations extending {@link AbstractCache} accept {@code null})
      * @return the previous value associated with this property name, or {@code null} if there was none
      *         (or if the property was mapped to {@code null})
-     * @throws IllegalStateException if the cache has been closed (property reads remain usable;
-     *         direct mutation through the map returned by {@link #getProperties()} is not routed
-     *         through this lifecycle check)
+     * @throws IllegalStateException if the cache is closed or rejects mutations while closing.
+     *         Property reads remain usable and direct mutation through the map returned by
+     *         {@link #getProperties()} bypasses this lifecycle check.
      * @see #getProperty(String)
      * @see #setProperty(String, Object)
      */
