@@ -158,6 +158,12 @@
  * treated as absent even when it is on the classpath, and a warning is logged once: when an off-heap
  * cache first uses its JSON fallback, or when a Memcached client that needs the fallback is created.
  *
+ * <p>Keep Kryo registrations and time-zone rules consistent across readers and writers.
+ * The cache's default Kryo serializers preserve the nanoseconds of {@link java.sql.Timestamp}
+ * and distinguish both occurrences of a {@link java.time.ZonedDateTime} when clocks go back.
+ * When an entry omits the offset, the reader uses the earlier occurrence. Decoding fails if
+ * the reader cannot resolve the zone or the stored local time falls in a gap in its rules.
+ *
  * <h2>Lifecycle and thread safety</h2>
  *
  * <p>The built-in cache implementations support concurrent use. Custom pools, stores, serializers,

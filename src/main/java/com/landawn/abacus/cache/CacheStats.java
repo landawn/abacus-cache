@@ -82,9 +82,10 @@ package com.landawn.abacus.cache;
  * @param getCount the cumulative number of recorded lookups. Must be non-negative.
  *                 The built-in adapters report {@code hitCount + missCount} (saturated at
  *                 {@link Long#MAX_VALUE} by {@link CaffeineCache}); the record does not enforce that relationship.
- * @param hitCount the number of get operations that successfully found and returned a cached value.
+ * @param hitCount the number of recorded lookups that found an entry. A pool hit can count
+ *                 even when a pre-existing adapter in a supplied pool wraps {@code null}.
  *                 Must be non-negative. Not checked against {@code getCount}.
- * @param missCount the number of get operations that did not find a cached value (cache miss).
+ * @param missCount the number of recorded lookups that found no available entry.
  *                  Must be non-negative. Not checked against {@code getCount}.
  * @param evictionCount the number of automatic removals reported by the cache, including
  *                      capacity eviction, expiration, and collection of weak or soft references

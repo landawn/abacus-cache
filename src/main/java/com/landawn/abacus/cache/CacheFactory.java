@@ -604,10 +604,13 @@ public final class CacheFactory {
      *
      * <p>A lone option containing decimal digits and an optional sign is a timeout in milliseconds.
      * For example, {@code Redis(localhost:6379,5000)} sets a timeout. Supply a timeout after
-     * a numeric prefix, as in {@code Redis(localhost:6379,123,5000)}. The default timeout is
-     * {@value DistributedCacheClient#DEFAULT_TIMEOUT} ms.
+     * a numeric prefix, as in {@code Redis(localhost:6379,123,5000)}. Quoting a number does
+     * not change how it is classified. The default timeout is {@value DistributedCacheClient#DEFAULT_TIMEOUT} ms.
      * Timeouts must be positive, with a maximum of {@link Integer#MAX_VALUE} for Redis clients.
      * Redis applies the timeout separately to waiting for a connection, connecting and socket reads.
+     * For Memcached, queue admission and value decoding can add time to the response wait.
+     * The timeout is independent of the default lifetime of entries written with
+     * {@link Cache#put(Object, Object)}, which is {@link Cache#DEFAULT_LIVE_TIME}.
      *
      * <p>Redis Cluster also accepts consecutive comma-separated seed endpoints. The first
      * non-endpoint ends the seed list. Additional seeds must have a valid canonical port (without
@@ -628,7 +631,8 @@ public final class CacheFactory {
      * is loaded without initialization, first by the library loader and then, if necessary, by
      * the thread context loader. It must be a concrete top-level or static nested {@link Cache}.
      * {@link TypeAttrParser} passes generic type arguments as leading strings, followed by a
-     * string per constructor argument or one array of argument strings. Use empty parentheses
+     * string per constructor argument or one array of argument strings. For a parameterized
+     * nested class, only the innermost class's type arguments are passed. Use empty parentheses
      * or a bare class name to invoke a no-argument constructor. The specification
      * {@code com.example.Caches.CustomCache(a,b)} passes two arguments to a custom cache.
      *

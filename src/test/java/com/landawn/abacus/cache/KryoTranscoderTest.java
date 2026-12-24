@@ -215,6 +215,32 @@ class KryoTranscoderTest {
             assertNull(tx.decode(cd));
         }
 
+        @Test
+        void bodylessSerializerMayKeepTheClassTagButCannotEraseIt() {
+            final KryoParser parser = ParserFactory.createKryoParser();
+            final ChunkedPayload discarded = new ChunkedPayload();
+            parser.register(ChunkedPayload.class, new Serializer<ChunkedPayload>() {
+                @Override
+                public void write(final Kryo kryo, final Output output, final ChunkedPayload value) {
+                    if (value == discarded) {
+                        output.setPosition(0); // A serializer rewinding the output also discards Kryo's class tag.
+                    }
+                }
+
+                @Override
+                public ChunkedPayload read(final Kryo kryo, final Input input, final Class<? extends ChunkedPayload> type) {
+                    return new ChunkedPayload();
+                }
+            }, 50_001);
+
+            final KryoTranscoder<ChunkedPayload> codec = new KryoTranscoder<>(parser);
+            final KryoException error = assertThrows(KryoException.class, () -> codec.encode(discarded));
+            assertTrue(error.getMessage().contains("empty payload"));
+            // An object with no fields needs only its class tag. The same parser must still handle it.
+            assertNotNull(codec.decode(codec.encode(new ChunkedPayload())));
+            assertNull(codec.decode(new CachedData(0, new byte[0], 1)));
+        }
+
         /**
          * A payload larger than Kryo's internal output buffer reaches the size-limited stream in several
          * writes, which encode must join in order. Non-uniform content catches misplaced chunks that a

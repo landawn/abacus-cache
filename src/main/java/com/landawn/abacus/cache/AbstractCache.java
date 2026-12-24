@@ -110,6 +110,19 @@ public abstract class AbstractCache<K, V> implements Cache<K, V> {
         return Thread.ofPlatform().group(CACHE_THREADS).priority(Thread.NORM_PRIORITY).inheritInheritableThreadLocals(false);
     }
 
+    static void resetWorkerContext() {
+        // A backend callback can change the worker even if it throws. Release its class loader
+        // before the worker goes idle and restore the defaults for the next cache's task.
+        final Thread worker = Thread.currentThread();
+        final ClassLoader systemLoader = ClassLoader.getSystemClassLoader();
+        if (worker.getContextClassLoader() != systemLoader) {
+            worker.setContextClassLoader(systemLoader);
+        }
+        if (worker.getPriority() != Thread.NORM_PRIORITY) {
+            worker.setPriority(Thread.NORM_PRIORITY);
+        }
+    }
+
     /**
      * Shared executor for asynchronous operations and off-heap pressure eviction.
      * Up to eight workers per processor (minimum 64, maximum 256) can run concurrently.
@@ -119,7 +132,9 @@ public abstract class AbstractCache<K, V> implements Cache<K, V> {
      * Neither the workers nor the shutdown hook inherit the creating thread's
      * {@link InheritableThreadLocal} values. Workers run at normal priority in a dedicated
      * thread group so interrupting a submitter's application group does not interrupt shared work.
-     * Their context class loader is the system class loader, not the submitter's. A serializer,
+     * Workers start with the system class loader as their context class loader. The pool
+     * restores that loader and normal priority after each task, including failed tasks.
+     * Callbacks remain responsible for clearing any thread-local state they install. A serializer,
      * loader or client that finds classes through {@link Thread#getContextClassLoader()} must
      * be given the application's class loader explicitly to work in the asynchronous methods.
      * The pool grows with concurrent demand and reclaims idle workers after 180 seconds.
@@ -269,6 +284,7 @@ public abstract class AbstractCache<K, V> implements Cache<K, V> {
         @Override
         protected void afterExecute(final Runnable task, final Throwable failure) {
             outstanding.decrementAndGet();
+            resetWorkerContext();
         }
     }
 
@@ -927,9 +943,9 @@ public abstract class AbstractCache<K, V> implements Cache<K, V> {
      * props.isEmpty();                           // returns true (no properties set yet)
      *
      * // The same backing instance is returned on each call and reflects later writes.
-     * cache.setProperty("region", "us-east");    // returns null (no previous mapping)
+     * cache.setProperty("region", "us-east");          // returns null (no previous mapping)
      * boolean same = cache.getProperties() == props;   // true (same instance)
-     * cache.getProperties().get("region");       // returns "us-east"
+     * cache.getProperties().get("region");             // returns "us-east"
      * }</pre>
      *
      */
@@ -1017,7 +1033,7 @@ public abstract class AbstractCache<K, V> implements Cache<K, V> {
      * cache.setProperty("foo", "bar");           // returns null (no previous mapping)
      *
      * String removed = cache.removeProperty("foo");   // returns "bar", the previous value
-     * cache.getProperty("foo");                  // returns null (entry removed)
+     * cache.getProperty("foo");                       // returns null (entry removed)
      *
      * // Edge: removing a name that was never set returns null.
      * cache.removeProperty("never-set");         // returns null

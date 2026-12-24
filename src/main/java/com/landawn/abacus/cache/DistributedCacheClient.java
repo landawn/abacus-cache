@@ -105,14 +105,17 @@ public interface DistributedCacheClient<T> {
 
     /**
      * Retrieves multiple values from the cache. Implementations may batch requests by server or
-     * issue individual gets when backend topology requires it. Keys not found in the cache will
-     * not be present in the returned map. An implementation that represents a cached {@code null}
-     * as a miss may also omit keys explicitly stored with a null value; consult the implementation's
-     * null-value contract.
+     * issue individual gets when backend topology requires it. Separate requests can observe
+     * changes made during the call. The bundled clients validate all keys before dispatch,
+     * collapse duplicate keys and make no guarantee about result iteration order.
+     *
+     * <p>Missing keys are omitted. Both Redis clients also omit entries that decode to
+     * {@code null}. With {@link SpyMemcached} and {@link KryoTranscoder}, a stored null
+     * remains in the map, so {@link Map#containsKey(Object)} distinguishes it from a miss.
      *
      * <pre>{@code
      * Map<String, User> found = client.getBulk("user:123", "user:456");
-     * boolean missing = !found.containsKey("user:456");
+     * boolean returned = found.containsKey("user:456");
      * }</pre>
      *
      * @param keys the cache keys to retrieve; a supporting implementation requires a non-null array

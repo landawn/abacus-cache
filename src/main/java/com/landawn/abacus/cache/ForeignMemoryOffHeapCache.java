@@ -41,10 +41,13 @@ import lombok.experimental.Accessors;
 //--add-exports=java.base/sun.nio.ch=ALL-UNNAMED --add-opens=java.base/java.lang=ALL-UNNAMED --add-opens=java.base/java.lang.reflect=ALL-UNNAMED --add-opens=java.base/java.io=ALL-UNNAMED
 
 /**
- * A modern off-heap cache implementation using Java's Foreign Function &amp; Memory API.
- * This class leverages the Foreign Memory API introduced in recent Java versions as a safer
- * alternative to {@code sun.misc.Unsafe}. It provides the same functionality as {@link OffHeapCache}
- * but with better safety guarantees and future compatibility.
+ * Stores serialized values in a shared {@link Arena} using Java's Foreign Function &amp; Memory API.
+ * Keys, expiration metadata and slot bookkeeping remain on the Java heap.
+ * This cache supports the same expiration, disk spillover and eviction policies as {@link OffHeapCache}.
+ *
+ * <p>{@link CacheFactory#createForeignMemoryOffHeapCache(int)} checks for expired entries every three seconds
+ * and defaults to a three-hour TTL and a 30-minute idle timeout. With {@link #builder()}, all
+ * three settings default to zero, disabling periodic maintenance and both expiration limits.
  *
  * <p>Key features:
  * <ul>
@@ -78,7 +81,8 @@ import lombok.experimental.Accessors;
  *     {@link Arena#ofAuto()} arenas and direct {@link java.nio.ByteBuffer}s reserve against that
  *     limit), so size OS/container memory limits to include the cache capacity</li>
  * <li>Not designed for tiny objects (&lt; 128 bytes after serialization)</li>
- * <li>Objects are copied, so modifications don't affect cached values.</li>
+ * <li>A successful put copies the value's bytes. Keep keys immutable while cached and while
+ *     the cache may still need them to retry a failed {@link OffHeapStore#remove(Object)}.</li>
  * <li>With either default codec, the type registry can map a top-level date subclass to its
  *     JDK base type. The original subclass and its extra state may be lost. Kryo's default
  *     date serializer can also truncate a {@link java.sql.Timestamp} subclass to milliseconds,
@@ -106,8 +110,10 @@ import lombok.experimental.Accessors;
  *     to deserialize. For example, an {@code EnumSet<TimeUnit>} reads back as a {@code LinkedHashSet<String>}
  *     (a caller expecting an {@code EnumSet} gets a {@link ClassCastException}), an {@code EnumMap}
  *     as a {@code LinkedHashMap} with {@code String} keys, and an {@code EnumSet<?>[]} as a
- *     {@code LinkedHashSet<?>[]}. Other arrays keep their component type when the parser can
- *     reconstruct assignable elements. Bean properties keep their declared generic types.</li>
+ *     {@code LinkedHashSet<?>[]}. Arrays keep their declared component type when the parser can
+ *     reconstruct assignable elements. For example, an {@code AbstractSequentialList<?>[]} reads
+ *     back with the same array type and {@code LinkedList} elements. Bean properties keep their
+ *     declared generic types.</li>
  * <li>The JSON fallback requires a type the parser can reconstruct. For example, the stock
  *     parser rejects {@link java.time.Year} and {@link java.util.BitSet}. It stores only the
  *     text of a {@link java.util.regex.Pattern}, losing flags supplied separately to
@@ -162,8 +168,10 @@ import lombok.experimental.Accessors;
  * System.out.println("Memory utilization: " + stats.memoryUtilization());
  * }</pre>
  *
- * <p><b>Capacity and eviction.</b> Each 1 MiB segment holds slots of one size. A put can run
- * out of suitable slots even when the total free space exceeds the value's size. If allocation
+ * <p><b>Capacity and eviction.</b> Each 1 MiB segment holds slots of one size. For example,
+ * with the default 8 KiB maximum block size, an 8,193-byte value needs one 8 KiB slot and
+ * one 64-byte slot in separate segments. It cannot fit in a 1 MiB cache. A replacement also
+ * needs free slots while the prior value remains readable. If allocation
  * fails for a value that could fit in an empty cache and disk fallback is unavailable or
  * declines the write, the put normally returns {@code false}. It may also request asynchronous
  * eviction, even with periodic maintenance disabled. If the shared executor rejects that

@@ -45,6 +45,9 @@ import com.landawn.abacus.util.N;
  * {@link #replace(Object, Object)}, {@link #replace(Object, Object, Object)}, {@link #getAll(Set)},
  * {@link #putAll(Map)}, and {@link #removeAll(Set)}.
  * Keep bulk inputs and their contents stable until the call returns.
+ * With {@code weakKeys()}, use the original key instance for lookups and updates.
+ * With {@code weakValues()} or {@code softValues()}, conditional removal and replacement
+ * compare the expected value by reference identity.
  *
  * <p>On an {@code AsyncCache.synchronous()} view, a pending load looks absent to
  * a read. Conditional writes and removals through {@code asMap()} can wait for
@@ -311,6 +314,9 @@ public class CaffeineCache<K, V> extends AbstractCache<K, V> {
     /**
      * Atomically associates the specified key with the given value if it is not already mapped.
      * Delegates to Caffeine's {@code asMap().putIfAbsent(key, value)}.
+     * Finding an existing entry can extend its {@code expireAfterAccess} deadline or
+     * invoke its variable expiry policy. This access does not count as a hit in
+     * {@link #stats()}, and only an insertion increments the wrapper's write count.
      *
      * <p><b>Thread Safety:</b> This method is thread-safe and atomic on the underlying Caffeine map.
      *
@@ -318,7 +324,7 @@ public class CaffeineCache<K, V> extends AbstractCache<K, V> {
      * <pre>{@code
      * CaffeineCache<String, User> cache = new CaffeineCache<>(caffeineInstance);
      * User prev = cache.putIfAbsent("user:123", user1);     // returns null; user1 is stored
-     * User existing = cache.putIfAbsent("user:123", user2); // returns user1; cache unchanged
+     * User existing = cache.putIfAbsent("user:123", user2); // returns user1 and can refresh its idle timer
      * }</pre>
      *
      * @param key the cache key (must not be {@code null})
@@ -509,7 +515,7 @@ public class CaffeineCache<K, V> extends AbstractCache<K, V> {
      * <p><b>Usage Examples:</b>
      * <pre>{@code
      * CaffeineCache<String, User> cache = new CaffeineCache<>(caffeineInstance);
-     * cache.put("user:1", alice);   // the only entry in this example
+     * cache.put("user:1", alice);                                           // the only entry in this example
      * Map<String, User> found = cache.getAll(Set.of("user:1", "user:2"));   // contains only "user:1"
      * }</pre>
      *
@@ -530,8 +536,9 @@ public class CaffeineCache<K, V> extends AbstractCache<K, V> {
     /**
      * Stores all entries from the given map in the cache.
      * All keys and values are validated non-{@code null} before any write starts. Entries are then
-     * stored individually so {@link #stats()}'s {@code putCount} reflects entries actually written
-     * even if a weigher, ticker, or expiry callback fails mid-batch (earlier entries remain stored).
+     * stored individually. If a callback fails mid-batch, earlier successful writes count
+     * toward {@link #stats()}'s {@code putCount} and are subject to normal eviction and expiry.
+     * A write that throws can already be visible in the delegate but does not increment the count.
      *
      * <p><b>Usage Examples:</b>
      * <pre>{@code
@@ -573,7 +580,7 @@ public class CaffeineCache<K, V> extends AbstractCache<K, V> {
      * <pre>{@code
      * CaffeineCache<String, User> cache = new CaffeineCache<>(caffeineInstance);
      * cache.putAll(Map.of("user:1", alice, "user:2", bob));   // stores both entries
-     * cache.removeAll(Set.of("user:1", "user:2"));             // invalidates both keys
+     * cache.removeAll(Set.of("user:1", "user:2"));            // invalidates both keys
      * }</pre>
      *
      * @param keys the keys to invalidate (must not be {@code null} and must not contain {@code null})

@@ -106,7 +106,9 @@ import net.spy.memcached.FailureMode;
  * then check again before contacting the client in case {@link #toKey(Object)} overlapped with
  * shutdown. The quiet-release method deliberately validates its target and derived key first, then
  * maps a closed state to {@code false}; deterministic programming errors are not swallowed as
- * transient release failures. All derived keys must contain well-formed UTF-16. Unpaired
+ * transient release failures. Key derivation preserves a pending interrupt, including
+ * when a custom mapping fails, and restores the interrupt status if the mapping throws
+ * an undeclared {@link InterruptedException}. All derived keys must contain well-formed UTF-16. Unpaired
  * surrogates are rejected because replacing them during UTF-8 encoding could acquire or release
  * another target's lease.
  *
@@ -168,7 +170,7 @@ public class MemcachedLock<K, V> implements AutoCloseable {
      * <pre>{@code
      * try (MemcachedLock<String, String> lock = new MemcachedLock<>("localhost:11211", 3000L)) {
      *     if (lock.tryLock("report", 30_000L)) { // 3-second response wait, 30-second lease
-     *         lock.unlockQuietly("report"); // Release the probe only after a successful add.
+     *         lock.unlockQuietly("report");      // Release the probe only after a successful add.
      *     }
      * }
      * }</pre>
@@ -198,7 +200,7 @@ public class MemcachedLock<K, V> implements AutoCloseable {
      * <pre>{@code
      * try (MemcachedLock<String, String> lock = new MemcachedLock<>("localhost:11211", "lock:orders:")) {
      *     if (lock.tryLock("order-42", 30_000L)) { // stored under Memcached key "lock:orders:order-42"
-     *         lock.unlockQuietly("order-42"); // Pass the original target. The prefix is applied again.
+     *         lock.unlockQuietly("order-42");      // Pass the original target. The prefix is applied again.
      *     }
      * }
      * }</pre>
@@ -226,7 +228,7 @@ public class MemcachedLock<K, V> implements AutoCloseable {
      * <pre>{@code
      * try (MemcachedLock<String, String> lock = new MemcachedLock<>("localhost:11211", "lock:orders:", 3000L)) {
      *     if (lock.tryLock("order-42", 30_000L)) { // 30-second lease on "lock:orders:order-42"
-     *         lock.unlockQuietly("order-42"); // The 3-second response timeout also applies to release.
+     *         lock.unlockQuietly("order-42");      // The 3-second response timeout also applies to release.
      *     }
      * }
      * }</pre>
@@ -435,7 +437,7 @@ public class MemcachedLock<K, V> implements AutoCloseable {
      * <p><b>Usage Examples:</b>
      * <pre>{@code
      * try (MemcachedLock<String, String> lock = new MemcachedLock<>("localhost:11211", "lock:refresh:")) {
-     *     boolean present = lock.isLocked("inventory"); // Includes a lease without metadata.
+     *     boolean present = lock.isLocked("inventory");         // Includes a lease without metadata.
      *     System.out.println("Lease key observed: " + present); // A failed read throws before this line.
      * }
      * }</pre>
@@ -717,7 +719,9 @@ public class MemcachedLock<K, V> implements AutoCloseable {
      * the target to a string representation, prepending the configured {@code keyPrefix} when one was
      * supplied to {@link #MemcachedLock(String, String)} or {@link #MemcachedLock(String, String, long)}.
      * Targets with the same text share one lease. The text can be less precise than the target.
-     * For example, it keeps only the whole seconds of a {@link java.util.Date}.
+     * For example, it keeps only the whole seconds of a {@link java.util.Date}. Choose a stable
+     * identifier and keep it unchanged through release. A changed target can cause the delete
+     * to address a different lease.
      * Subclasses may override this to:
      * <ul>
      * <li>Add namespace prefixes to avoid key collisions</li>
@@ -818,9 +822,24 @@ public class MemcachedLock<K, V> implements AutoCloseable {
     private String validatedKey(final K target) throws IllegalArgumentException, RuntimeException {
         // Reject null even if a subclass would turn it into a valid key such as "lock:null".
         N.checkArgNotNull(target, cs.target);
-        final String key = N.checkArgNotNull(toKey(target), "The key returned by toKey must not be null");
-        SpyMemcached.checkKey(key);
-        return key;
+        // An override or the target's toString() may consume a pending interrupt before
+        // removeEvenIfInterrupted can save it or an acquisition can observe it.
+        final Thread caller = Thread.currentThread();
+        boolean interrupted = caller.isInterrupted();
+        try {
+            final String key = N.checkArgNotNull(toKey(target), "The key returned by toKey must not be null");
+            SpyMemcached.checkKey(key);
+            return key;
+        } catch (final Throwable failure) {
+            // An override written in another JVM language can throw an undeclared InterruptedException,
+            // which normally clears the flag. Restore it, as for a client that throws one.
+            interrupted |= failure instanceof InterruptedException;
+            throw failure;
+        } finally {
+            if (interrupted && !caller.isInterrupted()) {
+                caller.interrupt();
+            }
+        }
     }
 
     /**
@@ -864,9 +883,9 @@ public class MemcachedLock<K, V> implements AutoCloseable {
      * <pre>{@code
      * try (MemcachedLock<String, String> lock = new MemcachedLock<>("localhost:11211", "lock:refresh:")) {
      *     SpyMemcached<String> client = lock.client();
-     *     String servers = client.serverUrl(); // The configured addresses, even if a server is unavailable.
+     *     String servers = client.serverUrl();          // The configured addresses, even if a server is unavailable.
      *     String cached = client.get("data:inventory"); // Reads "data:inventory" without the lease prefix.
-     * } // The lock disconnects its client here.
+     * }                                                 // The lock disconnects its client here.
      * }</pre>
      *
      * @return the same non-null client on every call, including after shutdown

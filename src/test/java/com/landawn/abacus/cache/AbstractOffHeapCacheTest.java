@@ -1927,6 +1927,42 @@ class AbstractOffHeapCacheTest {
 
         @ParameterizedTest
         @ValueSource(booleans = { false, true })
+        void interruptedDiskOnlyCallbacksPreserveTheSignalAndPriorMapping(final boolean write) {
+            final OffHeapStore<String> store = mock();
+            final InterruptedException interrupted = new InterruptedException("store operation interrupted");
+            final byte[] prior = { 1 };
+            when(store.put(any(), any())).thenReturn(true);
+            when(store.get("key")).thenReturn(prior);
+            final OffHeapCache<String, byte[]> cache = OffHeapCache.<String, byte[]> builder()
+                    .capacityInMB(1)
+                    .offHeapStore(store)
+                    .storeSelector((key, value, size) -> 2)
+                    .build();
+            try {
+                assertTrue(cache.put("key", prior));
+                if (write) {
+                    when(store.put(any(), any())).thenAnswer(_ -> {
+                        throw interrupted;
+                    });
+                    assertSame(interrupted, assertThrows(InterruptedException.class, () -> cache.put("key", new byte[] { 2 })));
+                } else {
+                    when(store.get("key")).thenAnswer(_ -> {
+                        throw interrupted;
+                    }).thenReturn(prior);
+                    assertSame(interrupted, assertThrows(InterruptedException.class, () -> cache.getOrNull("key")));
+                }
+                assertTrue(Thread.interrupted());
+                assertEquals(1, cache.stats().putCount());
+                assertEquals(0, cache.stats().getCount());
+                assertArrayEquals(prior, cache.getOrNull("key"));
+            } finally {
+                Thread.interrupted();
+                cache.close();
+            }
+        }
+
+        @ParameterizedTest
+        @ValueSource(booleans = { false, true })
         void missingStoreBytesRetireTheMappingWithoutAnEvictionOrSecondRead(final boolean timed) throws Exception {
             final OffHeapStore<String> store = mock(OffHeapStore.class);
             when(store.put(any(), any())).thenReturn(true);

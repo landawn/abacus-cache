@@ -256,9 +256,11 @@ public interface Cache<K, V> {
      * An expired entry can remain in storage until a lookup or cleanup pass reclaims it.
      * See {@link #put(Object, Object)} for the effect of a rejected replacement.
      *
-     * <p>A positive {@code liveTime} limits the entry's age since insertion. A positive
-     * {@code maxIdleTime} limits the time since insertion or the last qualifying access.
-     * Where both limits are supported, the first one reached determines expiration.
+     * <p>A positive {@code liveTime} limits the entry's age. A positive
+     * {@code maxIdleTime} limits the time since creation or the last qualifying access.
+     * Either limit can cause expiration. The backend determines when timing starts.
+     * For example, {@link LocalCache} starts both timers before its pool admits the entry,
+     * so time waiting for the pool can consume part or all of a short lifetime.
      * A nonpositive duration disables the corresponding per-entry limit.
      *
      * <p><b>&#9888;&#65039; Implementation-dependent expiration:</b> adapters backed by cache-level expiry
@@ -269,10 +271,10 @@ public interface Cache<K, V> {
      * <pre>{@code
      * Cache<String, User> cache = CacheFactory.createLocalCache(1000, 60000);
      *
-     * // One hour from insertion, or 30 minutes without a read.
+     * // One hour from creation, or 30 minutes without a read.
      * cache.put("user:123", user, 3_600_000, 1_800_000);
      *
-     * // Five seconds from insertion, regardless of reads.
+     * // Five seconds from creation, regardless of reads.
      * cache.put("user:456", anotherUser, 5000, 0);
      *
      * // Only the idle timeout applies.
@@ -281,10 +283,10 @@ public interface Cache<K, V> {
      *
      * @param key the cache key to store the value under; null-handling is implementation-defined (most implementations reject null)
      * @param value the value to cache; null-handling is implementation-defined
-     * @param liveTime the requested time-to-live in milliseconds from insertion; where per-entry TTL
-     *                 is supported, a value {@code <= 0} means no per-entry TTL
-     * @param maxIdleTime the maximum idle time in milliseconds since last access; a value {@code <= 0} means
-     *                    no idle timeout where supported; this parameter may be ignored by the implementation
+     * @param liveTime the requested lifetime in milliseconds from entry creation. A nonpositive value
+     *                 disables per-entry TTL where supported.
+     * @param maxIdleTime the requested idle limit in milliseconds from creation or the last qualifying
+     *                    access. A nonpositive value disables per-entry idle expiration where supported.
      * @return {@code true} if the implementation reports success, {@code false} if storage was rejected.
      *         Success does not guarantee retention: eviction, expiration, concurrent changes, or a
      *         backend resilience policy may discard the entry. Backend failures may throw an exception
@@ -461,12 +463,14 @@ public interface Cache<K, V> {
      * Asynchronously stores a key-value pair with custom expiration settings.
      * Asynchronous counterpart of {@link #put(Object, Object, long, long)}; see that method for
      * the semantics of {@code liveTime} and {@code maxIdleTime}.
+     * In {@link AbstractCache}, time spent waiting in the executor queue precedes entry
+     * creation and does not count toward either timeout.
      *
      * <p><b>Usage Examples:</b>
      * <pre>{@code
      * Cache<String, User> cache = CacheFactory.createLocalCache(1000, 60000);
      *
-     * // One hour from insertion, or 30 minutes without a read.
+     * // One hour from creation, or 30 minutes without a read.
      * cache.asyncPut("user:123", user, 3_600_000, 1_800_000)
      *      .thenRunAsync(success -> log("User cached: " + success));
      *
@@ -477,10 +481,10 @@ public interface Cache<K, V> {
      *
      * @param key the cache key to store the value under; null-handling is implementation-defined (most implementations reject null)
      * @param value the value to cache; null-handling is implementation-defined
-     * @param liveTime the requested time-to-live in milliseconds from insertion; where per-entry TTL
-     *                 is supported, a value {@code <= 0} means no per-entry TTL
-     * @param maxIdleTime the maximum idle time in milliseconds since last access; a value {@code <= 0} means
-     *                    no idle timeout where supported; this parameter may be ignored by the implementation
+     * @param liveTime the requested lifetime in milliseconds from entry creation. A nonpositive value
+     *                 disables per-entry TTL where supported.
+     * @param maxIdleTime the requested idle limit in milliseconds from creation or the last qualifying
+     *                    access. A nonpositive value disables per-entry idle expiration where supported.
      * @return a ContinuableFuture that completes with {@code true} on success, {@code false} otherwise.
      *         The future completes exceptionally if the underlying {@code put} call throws.
      * @throws IllegalStateException if the implementation's asynchronous executor has been shut down before submission

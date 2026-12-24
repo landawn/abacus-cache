@@ -46,8 +46,11 @@
  * {@code MemcachedLock.toKey(Object)}) when other cache data uses the same servers.
  * Serialized metadata can coincidentally look like decimal digits, allowing a counter command
  * to overwrite it. Conversely, releasing a lease deletes any entry under the lease key. All
- * participants coordinating the same target must use the same mapping and server order. Checking
- * whether a lease exists does not require decoding its metadata. A lease without metadata
+ * participants coordinating the same target must use the same mapping and server order.
+ * {@link com.landawn.abacus.util.MemcachedLock#isLocked(Object) isLocked} transfers the stored
+ * bytes without decoding the metadata. Its result can change before the next operation.
+ * Use {@link com.landawn.abacus.util.MemcachedLock#tryLock(Object, long) tryLock} directly to
+ * attempt acquisition without a separate presence check. A lease without metadata
  * uses an empty byte array as its marker. {@link com.landawn.abacus.util.MemcachedLock#get(Object)}
  * returns {@code null} for both this marker and a missing lease when participants share the same
  * transcoder family (mixing Kryo and Java serialization can cause {@code get(Object)} to fail even

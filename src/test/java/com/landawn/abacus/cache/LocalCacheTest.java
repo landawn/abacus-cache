@@ -66,6 +66,27 @@ class LocalCacheTest {
     }
 
     @Test
+    void preexistingNullValuedPoolEntryCountsAsAHitAndClearKeepsPoolCounters() {
+        final KeyedObjectPool<String, PoolableAdapter<String>> pool = PoolFactory.createKeyedObjectPool(8, 0);
+        final PoolableAdapter<String> entry = PoolableAdapter.of(null);
+        pool.put("key", entry);
+        final LocalCache<String, String> cache = new LocalCache<>(pool);
+        try {
+            assertTrue(cache.containsKey("key"));
+            assertFalse(cache.get("key").isPresent());
+            assertThrows(IllegalArgumentException.class, () -> cache.put("key", null));
+            cache.clear();
+            assertEquals(0, cache.size());
+            final CacheStats stats = cache.stats();
+            assertEquals(1L, stats.putCount());
+            assertEquals(1L, stats.hitCount());
+            assertEquals(0L, stats.missCount());
+        } finally {
+            cache.close();
+        }
+    }
+
+    @Test
     void constructorSingleArgCapacityAndPoolConvenience() {
         final LocalCache<String, String> capCache = new LocalCache<>(16);
         try {

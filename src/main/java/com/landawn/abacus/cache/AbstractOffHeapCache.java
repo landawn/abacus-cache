@@ -595,11 +595,10 @@ abstract class AbstractOffHeapCache<K, V> extends AbstractCache<K, V> {
      * {@code EnumSet}, and classes without a public no-argument constructor such as {@code EnumMap})
      * to an instantiable JDK class implementing all of their collection/map interfaces, preferring
      * insertion-ordered ones ({@code ArrayList}, {@code LinkedHashSet}, {@code LinkedHashMap}, then
-     * sorted or concurrent ones), also as an array's component type. An array
-     * declared with a collection or map interface the parser cannot instantiate (one newer than the
-     * classic {@code java.util} interfaces, such as {@code SequencedSet}) is read as an array of a
-     * class implementing it ({@code LinkedHashSet[]}) and then copied into an array of the declared
-     * type, so it keeps its component type like any other array.
+     * sorted or concurrent ones). For arrays of abstract collection classes or interfaces,
+     * the reader restores the declared array type when it can find a concrete subtype.
+     * For example, it reads an {@code AbstractSequentialList[]} through {@code LinkedList[]}
+     * and a {@code SequencedSet[]} through {@code LinkedHashSet[]}.
      *
      * <p>Best effort beyond the runtime class: the cache records only a value's runtime class, whose
      * type arguments are erased, so the elements of a collection or map value (including collections
@@ -702,6 +701,14 @@ abstract class AbstractOffHeapCache<K, V> extends AbstractCache<K, V> {
                 return type;
             }
 
+            // Matching only interfaces would read AbstractSequentialList[] as ArrayList[]
+            // and AbstractQueue[] as LinkedList[]. Neither can be cast to the declared array.
+            for (final Class<?> candidate : STAND_INS) {
+                if (type.isAssignableFrom(candidate)) {
+                    return candidate;
+                }
+            }
+
             // A bare Collection or Map can lose a more specific contract. Find a concrete
             // type implementing every public JDK container interface, including inherited ones.
             final Set<Class<?>> required = new HashSet<>();
@@ -799,7 +806,12 @@ abstract class AbstractOffHeapCache<K, V> extends AbstractCache<K, V> {
 
     static ScheduledThreadPoolExecutor createMaintenancePool(final int workers) {
         final ThreadFactory factory = cacheThread().daemon().name("abacus-offheap-maintenance-", 0).factory();
-        final ScheduledThreadPoolExecutor executor = new ScheduledThreadPoolExecutor(workers, factory);
+        final ScheduledThreadPoolExecutor executor = new ScheduledThreadPoolExecutor(workers, factory) {
+            @Override
+            protected void afterExecute(final Runnable task, final Throwable failure) {
+                resetWorkerContext();
+            }
+        };
         // Without this, a cancelled maintenance task sits in the executor's queue until its next
         // scheduled run, holding a strong reference to the closed cache and preventing GC.
         executor.setRemoveOnCancelPolicy(true);
@@ -1267,7 +1279,8 @@ abstract class AbstractOffHeapCache<K, V> extends AbstractCache<K, V> {
      * disk-backed entry, the serialized bytes are fetched from the {@link OffHeapStore} and the
      * entry may be promoted back into memory when the configured promotion predicate accepts it,
      * unless the {@code storeSelector} routed it disk-only when it was put (such an entry always stays
-     * on disk). Promotion preserves the original TTL and idle deadlines. A read that found live bytes can
+     * on disk). Fetching live bytes refreshes the idle timer even if deserialization subsequently
+     * fails. Promotion preserves that access time and the original TTL deadline. A read that found live bytes can
      * still return its value if the entry expires while deserialization or promotion is running.
      * A read that races a same-key put or a promotion returns the value it finds before or after
      * the replacement when the key remains live and its backing bytes are available throughout.
@@ -1416,8 +1429,7 @@ abstract class AbstractOffHeapCache<K, V> extends AbstractCache<K, V> {
             failure = e;
             throw e;
         } finally {
-            lifecycleLock.readLock().unlock();
-            reportCleanupWarnings(failure, WarningContext.OPERATION);
+            finishOperation(failure);
         }
     }
 
@@ -1649,8 +1661,7 @@ abstract class AbstractOffHeapCache<K, V> extends AbstractCache<K, V> {
             failure = e;
             throw e;
         } finally {
-            lifecycleLock.readLock().unlock();
-            reportCleanupWarnings(failure, WarningContext.OPERATION);
+            finishOperation(failure);
         }
     }
 
@@ -2089,8 +2100,7 @@ abstract class AbstractOffHeapCache<K, V> extends AbstractCache<K, V> {
             failure = e;
             throw e;
         } finally {
-            lifecycleLock.readLock().unlock();
-            reportCleanupWarnings(failure, WarningContext.OPERATION);
+            finishOperation(failure);
         }
     }
 
@@ -2242,9 +2252,18 @@ abstract class AbstractOffHeapCache<K, V> extends AbstractCache<K, V> {
                 rethrowUnchecked(failure);
             }
         } finally {
-            lifecycleLock.readLock().unlock();
-            reportCleanupWarnings(failure, WarningContext.OPERATION);
+            finishOperation(failure);
         }
+    }
+
+    private void finishOperation(final Throwable failure) {
+        lifecycleLock.readLock().unlock();
+        // Callbacks can throw an undeclared InterruptedException even when no rollback
+        // or pressure eviction runs. Preserve the signal on every path back to the caller.
+        if (failure instanceof InterruptedException && !Thread.currentThread().isInterrupted()) {
+            Thread.currentThread().interrupt();
+        }
+        reportCleanupWarnings(failure, WarningContext.OPERATION);
     }
 
     /**
@@ -2470,9 +2489,9 @@ abstract class AbstractOffHeapCache<K, V> extends AbstractCache<K, V> {
     // ------------------------------------------------------------------------------------ stats
 
     /**
-     * Returns a sampled, point-in-time snapshot of cache statistics: entry counts, hit/miss and
-     * eviction counters, memory and disk usage, disk I/O timing aggregates, and per-segment slot
-     * occupancy.
+     * Samples entry counts, hit, miss and eviction counters, memory and disk usage, disk I/O
+     * timing aggregates and per-segment slot occupancy. Calling {@link #clear()} releases
+     * entries while preserving cumulative counters and timing aggregates.
      *
      * <p><b>&#9888;&#65039; Non-atomic snapshot:</b> counters are sampled independently, so
      * relationships between fields are conceptual invariants that may not hold exactly while the
@@ -3235,9 +3254,6 @@ abstract class AbstractOffHeapCache<K, V> extends AbstractCache<K, V> {
     /** A store can throw the same exception for every spill while the executor rejects each attempt anew. */
     private void vacateAfterStoreFailure(final Throwable storeFailure) {
         final Throwable schedulingFailure = CacheCleanup.collect(null, this::vacate);
-        if (storeFailure instanceof InterruptedException && !Thread.currentThread().isInterrupted()) {
-            Thread.currentThread().interrupt();
-        }
         if (schedulingFailure == null || schedulingFailure == storeFailure) {
             return;
         }

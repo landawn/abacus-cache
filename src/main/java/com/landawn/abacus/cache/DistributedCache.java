@@ -44,6 +44,10 @@ import com.landawn.abacus.util.Strings;
  * {@code "aaaaaa"} and prefix {@code "app:YWFh"} with key {@code "aaa"} would both address
  * {@code "app:YWFhYWFh"}. A prefix does not limit the scope of {@link #clear()}.
  *
+ * <p>With {@link JRedisCluster}, Base64 encoding hides Redis hash tags in the original
+ * key. A tag in the literal prefix, such as {@code "{users}:"}, puts every entry of
+ * this wrapper in the same slot. Omit the tag to distribute entries across slots.
+ *
  * <p>Reads can return a miss during an outage. See {@link #getOrNull(Object)} for the circuit
  * breaker policy. Writes, removals and flushes bypass the breaker and propagate client errors.
  * Only time-to-live affects expiration. {@link #put(Object, Object)} uses the configured default
@@ -240,12 +244,13 @@ public class DistributedCache<K, V> extends AbstractCache<K, V> {
      * Reads one entry using the generated key. A backend exception normally counts as a failure
      * and returns {@code null}. A cache miss and an outage are indistinguishable to callers.
      *
-     * <p>When the failure count reaches the configured threshold, reads skip the client until
+     * <p>With a positive retry delay, once failures reach the threshold, reads skip the client until
      * the retry delay has elapsed since the latest failure. Once that delay expires, a single
      * half-open probe read is admitted while concurrent reads continue failing fast until the
      * probe completes. A successful read, including a miss, clears only failures observed when
      * that read passed its circuit check. Failures recorded while it was in flight still count.
-     * Only the first crossing of the threshold in a run of failures is logged at WARN.
+     * A zero retry delay disables both skipping and probe admission control. Failures still
+     * count, and only the first crossing of the threshold in a run of failures is logged at WARN.
      *
      * <p>Local key validation runs even when the circuit is open. Client validation runs only
      * when the backend is called. {@link IllegalArgumentException} propagates without affecting
@@ -624,7 +629,7 @@ public class DistributedCache<K, V> extends AbstractCache<K, V> {
      * {@link UnsupportedOperationException}. An operation already in progress can race with
      * the client disconnect.
      *
-     * <p>Close shared clients during application shutdown. In particular, the bundled
+     * <p>Close the wrapper during application shutdown. In particular, the bundled
      * {@link SpyMemcached} uses a non-daemon I/O thread that can otherwise keep the JVM alive.
      *
      * <p><b>Usage Examples:</b>

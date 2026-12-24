@@ -359,8 +359,8 @@ abstract class AbstractJedisCacheClient<T> extends AbstractDistributedCacheClien
      * Standalone clients batch up to 1,000 keys per shard using {@code MGET}, which reports a
      * non-string value as a miss. Cluster clients batch multiple keys that map to the same hash slot
      * (such as hash-tagged keys) with {@code MGET} and issue {@code GET} for single-key slots.
-     * When a migrating slot rejects a batch with {@code TRYAGAIN}, the cluster client retries
-     * each key in that batch with a separate {@code MGET}, preserving the non-string miss rule.
+     * If the only reported errors are {@code TRYAGAIN} replies during slot migration, the
+     * cluster client retries each key with a separate {@code MGET}, preserving the non-string miss rule.
      * Subclasses of {@link JRedisCluster} use individual {@code GET} commands so custom key
      * encoding and routing apply. A {@code GET} fails with {@code WRONGTYPE} for a non-string
      * value. Separate requests can observe different points in time.
@@ -1251,7 +1251,8 @@ abstract class AbstractJedisCacheClient<T> extends AbstractDistributedCacheClien
 
     /**
      * Serializes an object to bytes using Kryo for storage in Redis.
-     * Null objects are encoded as empty byte arrays.
+     * The default encoder reserves the empty byte array for {@code null}. A serializer
+     * that discards the entire payload for a non-null value fails before dispatch.
      * An override may reuse a buffer on the same thread. Writes take a snapshot before
      * passing the result to Jedis, whose callbacks can re-enter the encoder.
      *
@@ -1265,7 +1266,7 @@ abstract class AbstractJedisCacheClient<T> extends AbstractDistributedCacheClien
      * @see #decode(byte[])
      */
     protected byte[] encode(final Object value) throws RuntimeException, StackOverflowError {
-        return value == null ? N.EMPTY_BYTE_ARRAY : CacheKryo.sharedParser().encode(value);
+        return value == null ? N.EMPTY_BYTE_ARRAY : CacheKryo.requireNonEmptyPayload(CacheKryo.sharedParser().encode(value));
     }
 
     /**

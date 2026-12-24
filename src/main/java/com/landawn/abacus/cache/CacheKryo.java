@@ -224,6 +224,16 @@ final class CacheKryo {
         }
     }
 
+    /** Checks a class-tagged payload before a distributed write. Typed off-heap values may have no body. */
+    static byte[] requireNonEmptyPayload(final byte[] payload) {
+        // Even null has a Kryo tag. A serializer can rewind Output and erase the tag,
+        // producing an empty value that both distributed readers interpret as null.
+        if (payload.length == 0) {
+            throw new KryoException("Kryo serialization produced an empty payload without a class or null tag");
+        }
+        return payload;
+    }
+
     static <T> T decode(final KryoParser parser, final byte[] bytes, final String encoding) {
         N.checkArgNotNull(bytes, cs.bytes);
         try {
@@ -343,7 +353,8 @@ final class CacheKryo {
      * twice, and Kryo reads the later occurrence as the earlier one, typically an hour off. Keep
      * its bytes for every value they restore. For a later occurrence, write a null zone ID, which
      * Kryo never emits here, then the offset and the real zone ID. A reader without this serializer
-     * fails on the null instead of returning the wrong instant.
+     * fails on the null instead of returning the wrong instant. Reading fails if the zone is
+     * unknown or the stored local time or offset is invalid under this JVM's zone rules.
      */
     private static final class CacheZonedDateTimeSerializer extends ImmutableSerializer<ZonedDateTime> {
         private final TimeSerializers.LocalDateTimeSerializer dateTimes = new TimeSerializers.LocalDateTimeSerializer();
@@ -363,11 +374,15 @@ final class CacheKryo {
         public ZonedDateTime read(final Kryo kryo, final Input input, final Class<? extends ZonedDateTime> type) {
             final LocalDateTime dateTime = dateTimes.read(kryo, input, LocalDateTime.class);
             final String zoneId = input.readString();
-            if (zoneId != null) {
-                return ZonedDateTime.of(dateTime, ZoneId.of(zoneId));
-            }
-            // An incompatible zone database or damaged offset must not silently select another instant.
             try {
+                if (zoneId != null) {
+                    // No offset was stored, so an overlap means the earlier one. A gap means the
+                    // reader's zone rules differ from the writer's. of() would move the local time
+                    // forward, and the instant is right only if the writer used the offset in force
+                    // before the gap. The entry cannot confirm that, so reject it.
+                    final ZoneId zone = ZoneId.of(zoneId);
+                    return ZonedDateTime.ofStrict(dateTime, zone.getRules().getOffset(dateTime), zone);
+                }
                 final ZoneOffset offset = offsets.read(kryo, input, ZoneOffset.class);
                 final String region = input.readString();
                 if (region == null) {

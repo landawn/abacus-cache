@@ -43,6 +43,7 @@ import org.mockito.Mockito;
 
 import com.landawn.abacus.LogCapture;
 
+import redis.clients.jedis.CommandFlagsRegistry;
 import redis.clients.jedis.Connection;
 import redis.clients.jedis.ConnectionPool;
 import redis.clients.jedis.HostAndPort;
@@ -53,6 +54,7 @@ import redis.clients.jedis.exceptions.JedisBroadcastException;
 import redis.clients.jedis.exceptions.JedisClusterOperationException;
 import redis.clients.jedis.exceptions.JedisDataException;
 import redis.clients.jedis.exceptions.JedisException;
+import redis.clients.jedis.executors.aggregators.MultiNodeResultAggregator;
 import redis.clients.jedis.providers.ClusterConnectionProvider;
 
 /**
@@ -824,6 +826,49 @@ class JRedisClusterTest {
 
         assertSame(rejected, assertThrows(JedisDataException.class, () -> cache.getBulk("{tag}:a", "{tag}:b")));
         verify(mockCluster, times(1)).mget(any(byte[][].class));
+    }
+
+    @Test
+    void getBulkDoesNotRetryWhenABroadcastAlsoReportsANodeFailure() {
+        // Jedis names the node only when a command runs out of cluster attempts.
+        final JedisDataException migrating = new JedisDataException("TRYAGAIN slot migrating");
+        final JedisBroadcastException failure = splitBatchFailure(migrating,
+                new JedisClusterOperationException("No more cluster attempts left.", new HostAndPort("127.0.0.1", 7001)));
+        assertEquals(2, failure.getReplies().size());
+        // The cause alone looks like a migration, so every reported error has to be checked.
+        assertSame(migrating, failure.getCause());
+        when(mockCluster.mget(any(byte[][].class))).thenThrow(failure).thenReturn(java.util.Collections.singletonList(null));
+
+        assertSame(failure, assertThrows(JedisBroadcastException.class, () -> cache.getBulk("{tag}:a", "{tag}:b")));
+        verify(mockCluster, times(1)).mget(any(byte[][].class));
+    }
+
+    /** Redis error replies carry no node, so Jedis keeps only the last one from a batch split across slots. */
+    @Test
+    void getBulkRetryReportsAPersistentFailureThatJedisDroppedFromTheBroadcast() {
+        final JedisDataException migrating = new JedisDataException("TRYAGAIN slot migrating");
+        final JedisDataException denied = new JedisDataException("NOPERM this user has no permissions to access one of the keys");
+
+        final JedisBroadcastException visible = splitBatchFailure(migrating, denied);
+        when(mockCluster.mget(any(byte[][].class))).thenThrow(visible);
+        assertSame(visible, assertThrows(JedisBroadcastException.class, () -> cache.getBulk("{tag}:a", "{tag}:b")));
+        verify(mockCluster, times(1)).mget(any(byte[][].class));
+
+        Mockito.reset(mockCluster);
+        final JedisBroadcastException hidden = splitBatchFailure(denied, migrating);
+        assertEquals(List.of(migrating), List.copyOf(hidden.getReplies().values()));
+        when(mockCluster.mget(any(byte[][].class))).thenThrow(hidden).thenReturn(List.of(cache.encode("first"))).thenThrow(denied);
+        assertSame(denied, assertThrows(JedisDataException.class, () -> cache.getBulk("{tag}:a", "{tag}:b")));
+        verify(mockCluster, times(3)).mget(any(byte[][].class));
+    }
+
+    /** Aggregates errors as Jedis does for an MGET that a key preprocessor splits across slots. */
+    private static JedisBroadcastException splitBatchFailure(final Exception... errors) {
+        final MultiNodeResultAggregator<List<byte[]>> replies = new MultiNodeResultAggregator<>(CommandFlagsRegistry.ResponsePolicy.DEFAULT);
+        for (final Exception error : errors) {
+            replies.addError(error);
+        }
+        return assertThrows(JedisBroadcastException.class, replies::getResult);
     }
 
     @Test

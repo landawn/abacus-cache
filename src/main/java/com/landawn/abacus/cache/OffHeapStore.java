@@ -47,6 +47,9 @@ import com.landawn.abacus.annotation.MayReturnNull;
  *     treated as a miss and a cleanup failure remains visible (the cache logs removal failures).
  *     {@link #put(Object, byte[]) put} may return {@code false} for an ordinary, failure-atomic
  *     write rejection.</li>
+ * <li>Interruption - if a store implemented in another JVM language throws an undeclared
+ *     {@link InterruptedException} from {@code get} or {@code put}, the owning cache
+ *     restores the caller's interrupt status and propagates the original exception.</li>
  * <li>Argument validation - the cache always passes non-null, already-validated keys and values, so
  *     implementations need not null-check arguments; behavior on a {@code null} key or value is left
  *     to the implementation.</li>
@@ -175,7 +178,8 @@ public interface OffHeapStore<K> extends AutoCloseable {
      * failure must be reported with an unchecked exception; the owning cache interprets
      * {@code null} as a definitive miss and retires its stale entry metadata without issuing
      * a redundant {@link #remove(Object)}. A store with its own index must drop any stale
-     * index entry before reporting a miss.
+     * index entry before reporting a miss. A zero-length array represents a stored value,
+     * including an empty {@code byte[]} or a {@link java.nio.ByteBuffer} at position zero.
      * Implementations may return either a defensive copy or an internally retained array. The
      * owning cache treats the returned array as store-owned and makes its own copy before exposing
      * bytes to a caller or custom deserializer. A retained array must remain stable until the
@@ -245,7 +249,7 @@ public interface OffHeapStore<K> extends AutoCloseable {
      * }</pre>
      *
      * @param key the key with which the specified value is to be associated; must not be {@code null}
-     * @param value the byte array value to store; must not be {@code null}
+     * @param value the complete serialized value, possibly empty and always non-null
      * @return {@code true} if the value was successfully stored, {@code false} if it was not stored
      *         and any previous mapping remains unchanged
      * @throws RuntimeException if the implementation reports a failed write by throwing rather than
@@ -260,8 +264,10 @@ public interface OffHeapStore<K> extends AutoCloseable {
      * not be collapsed into {@code false}. It is safe to call this method for a non-existent key.
      * When retiring an entry, the owning cache logs a removal exception and drops the mapping.
      * While open, it retains the key for a retry on {@code clear()} or {@code close()}. A
-     * {@code clear()} retry skips any key still owned by a newer disk mapping. On close the
-     * cache detaches its index first, so even a previously removed key can be retried.
+     * {@code clear()} retry skips any key still owned by a newer disk mapping. During
+     * {@code close()}, the cache attempts to remove current disk mappings, detaches its
+     * index, then retries previously failed removals. The same key can be passed to this
+     * method more than once during shutdown.
      * Keys must keep their equality, hash code and store representation throughout that period.
      *
      * <p><b>Thread Safety:</b>

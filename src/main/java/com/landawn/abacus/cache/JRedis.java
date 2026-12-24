@@ -38,11 +38,9 @@ import redis.clients.jedis.RedisClient;
 import redis.clients.jedis.UnifiedJedis;
 
 /**
- * A Redis-based distributed cache client implementation using Jedis with client-side sharding.
- * This class provides a distributed caching solution that connects to one or more <b>standalone</b>
- * Redis instances for horizontal scaling and data distribution. Objects are serialized using Kryo for
- * efficient storage and retrieval. For a <b>Redis Cluster</b> deployment (where the servers cooperate
- * and shard by hash slot), use {@link JRedisCluster} instead.
+ * Stores Kryo-encoded values on one or more standalone Redis servers using Jedis.
+ * This client selects a shard for each key. For servers that manage Redis Cluster hash
+ * slots themselves, use {@link JRedisCluster}.
  *
  * <p><b>Key Features:</b>
  * <ul>
@@ -225,7 +223,7 @@ public class JRedis<T> extends AbstractJedisCacheClient<T> {
      * <p><b>Usage Examples:</b>
      * <pre>{@code
      * GenericObjectPoolConfig<Connection> pools = new GenericObjectPoolConfig<>();
-     * pools.setMaxTotal(8);   // limits each pool to eight connections
+     * pools.setMaxTotal(8);                      // limits each pool to eight connections
      * pools.setMaxWait(Duration.ofSeconds(1));   // the default waits forever for a free connection
      * JRedis<String> cache = new JRedis<>(servers, clientConfig, pools);
      * try {
@@ -540,20 +538,15 @@ public class JRedis<T> extends AbstractJedisCacheClient<T> {
     }
 
     /**
-     * Removes all keys from all connected standalone Redis instances.
-     * This is a destructive operation that affects all data across all shards and all databases
-     * within each Redis instance. Use with extreme caution in production environments.
+     * Issues {@code FLUSHALL} once per distinct shard client. <b>This deletes all keys in every
+     * database on each server, including data belonging to other applications.</b> Repeated routing
+     * positions that share a client do not cause extra flushes. Two different clients pointing to
+     * the same server can still flush it twice, deleting entries written between attempts.
      *
-     * <p><b>Redis-specific behavior:</b> This operation issues the Redis FLUSHALL command on each
-     * shard. It removes all keys from all databases (not just the currently selected database). If a
-     * FLUSHALL on one shard fails, the remaining shards are still attempted while the client
+     * <p>If a shard reports a runtime failure, the remaining shards are still attempted while the client
      * is open. A concurrent disconnect stops further dispatch. Already issued commands can
      * still take effect. The first runtime exception is rethrown with each distinct later
      * exception suppressed once. An {@link Error} stops the remaining dispatches immediately.
-     *
-     * <p><b>&#9888;&#65039; Destructive operation:</b> This operation affects ALL databases on each Redis instance, not just the one
-     * being used by this client. If other applications share the same Redis instances, their data will
-     * also be deleted.
      *
      * <p><b>Usage Examples:</b>
      * <pre>{@code

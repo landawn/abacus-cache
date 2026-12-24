@@ -7,6 +7,7 @@ package com.landawn.abacus.cache;
 import static org.junit.jupiter.api.Assertions.assertArrayEquals;
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
+import static org.junit.jupiter.api.Assertions.assertNull;
 import static org.junit.jupiter.api.Assertions.assertSame;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
@@ -31,6 +32,8 @@ import java.time.OffsetDateTime;
 import java.time.ZoneId;
 import java.time.ZoneOffset;
 import java.time.ZonedDateTime;
+import java.util.AbstractQueue;
+import java.util.AbstractSequentialList;
 import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.Collections;
@@ -48,6 +51,7 @@ import java.util.TreeSet;
 import java.util.concurrent.ConcurrentNavigableMap;
 import java.util.concurrent.ConcurrentSkipListMap;
 import java.util.concurrent.ExecutorService;
+import java.util.concurrent.LinkedBlockingQueue;
 import java.util.concurrent.RejectedExecutionException;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
@@ -118,6 +122,24 @@ class OffHeapCacheInitializationTest {
                 N.typeOf(List[].class));
         assertEquals(List[].class, restoredArray.getClass());
         assertArrayEquals(lists, (List<?>[]) restoredArray);
+    }
+
+    @Test
+    void jsonFallbackPreservesArraysOfAbstractCollectionTypes() {
+        final var parser = ParserFactory.createJsonParser();
+        final AbstractSequentialList<?>[][] lists = { { new LinkedList<>(Arrays.asList("first", null, "last")), null }, null, {} };
+        final Object restoredLists = AbstractOffHeapCache.deserializeJsonFallback(parser, parser.serialize(lists).getBytes(StandardCharsets.UTF_8),
+                N.typeOf(lists.getClass()));
+        assertEquals(lists.getClass(), restoredLists.getClass());
+        assertArrayEquals(lists, (AbstractSequentialList<?>[][]) restoredLists);
+
+        final AbstractQueue<?>[] queues = { new LinkedBlockingQueue<>(List.of("second", "first")), null };
+        final Object restoredQueues = AbstractOffHeapCache.deserializeJsonFallback(parser, parser.serialize(queues).getBytes(StandardCharsets.UTF_8),
+                N.typeOf(queues.getClass()));
+        assertEquals(queues.getClass(), restoredQueues.getClass());
+        final AbstractQueue<?>[] copy = (AbstractQueue<?>[]) restoredQueues;
+        assertEquals(List.of("second", "first"), new ArrayList<>(copy[0]));
+        assertNull(copy[1]);
     }
 
     @Test

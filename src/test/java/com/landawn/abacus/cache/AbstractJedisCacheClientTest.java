@@ -555,6 +555,24 @@ class AbstractJedisCacheClientTest {
     }
 
     @Test
+    void serializerCannotOverwriteAnEntryWithTheRedisNullMarker() {
+        final KryoSerializable broken = new KryoSerializable() {
+            @Override
+            public void write(final Kryo kryo, final Output output) {
+                output.setPosition(0);
+            }
+
+            @Override
+            public void read(final Kryo kryo, final Input input) {
+                throw new AssertionError("No entry should have been written");
+            }
+        };
+        final KryoException error = assertThrows(KryoException.class, () -> cache.put("key", broken, 30_000));
+        assertTrue(error.getMessage().contains("empty payload"));
+        Mockito.verifyNoInteractions(mockJedis);
+    }
+
+    @Test
     void putNullValueEncodesAsEmptyByteArray() {
         when(mockJedis.set(any(byte[].class), any(byte[].class), any(SetParams.class))).thenReturn("OK");
 

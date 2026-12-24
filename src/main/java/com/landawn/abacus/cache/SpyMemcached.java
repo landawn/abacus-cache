@@ -629,12 +629,9 @@ public class SpyMemcached<T> extends AbstractDistributedCacheClient<T> implement
     }
 
     /**
-     * Retrieves an object from the cache by its key.
-     * This is a synchronous operation that blocks until complete or timeout is reached.
-     * The operation timeout is configured during client construction.
-     *
-     * <p><b>Thread Safety:</b> This method is thread-safe and can be called concurrently from multiple threads.
-     * The implementation handles concurrent access safely across distributed cache clients.
+     * Reads and decodes one entry. The configured timeout limits the wait for the server
+     * response. Enqueueing the command and decoding the value can take additional time.
+     * Use {@link #containsKey(String)} to check presence without decoding the value.
      *
      * <p><b>Usage Examples:</b>
      * <pre>{@code
@@ -650,7 +647,9 @@ public class SpyMemcached<T> extends AbstractDistributedCacheClient<T> implement
      * User loaded = cache.get("user:123"); // returns null if not cached
      * if (loaded == null) {
      *     loaded = database.findUser(123); // load from the source of truth
-     *     cache.put("user:123", loaded, 3600000); // re-populate the cache; returns true on success
+     *     if (loaded != null) {
+     *         cache.put("user:123", loaded, 3600000); // also works with transcoders that reject null
+     *     }
      * }
      *
      * cache.get((String) null); // throws IllegalArgumentException (key must not be null)
@@ -774,12 +773,12 @@ public class SpyMemcached<T> extends AbstractDistributedCacheClient<T> implement
      * <p><b>Usage Examples:</b>
      * <pre>{@code
      * // Basic bulk get
-     * Map<String, User> users = cache.getBulk("user:1", "user:2", "user:3");         // never null; missing keys are simply absent
+     * Map<String, User> users = cache.getBulk("user:1", "user:2", "user:3");                                   // never null; missing keys are simply absent
      * users.forEach((key, user) -> System.out.println(key + ": " + (user == null ? "null" : user.getName()))); // iterates found entries
      *
      * // Bulk get with missing key handling
      * Map<String, User> admins = cache.getBulk("admin:1", "admin:2", "admin:3"); // returns only the keys present in cache
-     * System.out.println("Found " + admins.size() + " out of 3 admins");          // size() <= number of requested keys
+     * System.out.println("Found " + admins.size() + " out of 3 admins");         // size() <= number of requested keys
      *
      * // Identify missing keys
      * String[] requestedKeys = {"user:1", "user:2", "user:3"};
@@ -961,7 +960,7 @@ public class SpyMemcached<T> extends AbstractDistributedCacheClient<T> implement
      * // Async bulk get with an explicit caller timeout
      * List<String> userKeys = List.of("user:3", "user:4");
      * ContinuableFuture<Map<String, User>> generatedFuture = cache.asyncGetBulk(userKeys); // dispatches the bulk get
-     * Map<String, User> generatedUsers = generatedFuture.get(3000, TimeUnit.MILLISECONDS);  // waits up to 3s
+     * Map<String, User> generatedUsers = generatedFuture.get(3000, TimeUnit.MILLISECONDS); // waits up to 3s
      *
      * cache.asyncGetBulk((Collection<String>) null);     // throws IllegalArgumentException (keys must not be null)
      * cache.asyncGetBulk(Arrays.asList("user:1", null)); // throws IllegalArgumentException (no null elements allowed)
@@ -2966,7 +2965,7 @@ public class SpyMemcached<T> extends AbstractDistributedCacheClient<T> implement
      * ContinuableFuture<Boolean> timedSchedule = cache.asyncFlushAll(30000); // 30000ms -> relative delay of 30s
      * try {
      *     boolean scheduledInTime = timedSchedule.get(1000, TimeUnit.MILLISECONDS); // waits up to 1s
-     *     System.out.println("Flush scheduled: " + scheduledInTime); // true if every server accepted it
+     *     System.out.println("Flush scheduled: " + scheduledInTime);                // true if every server accepted it
      * } catch (TimeoutException e) {
      *     timedSchedule.cancel(true);              // stops the request only on servers it was not sent to yet
      *     logger.warn("Failed to schedule flush"); // emitted if confirmation was not received within 1s

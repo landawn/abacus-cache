@@ -55,14 +55,10 @@ import net.spy.memcached.transcoders.Transcoder;
  * its built-in ID, the cache assigns it a free ID. In that case, upgrade readers before writing
  * any {@code ZonedDateTime}. A caller-supplied parser retains its own registrations and serializers.
  *
- * <p><b>&#9888;&#65039; Circular references are not supported:</b> {@link KryoParser}
- * creates its Kryo instances with reference tracking disabled (Kryo's default), so encoding an
- * object graph with a cycle (e.g., a bidirectional parent/child link) recurses until the stack
- * overflows (the {@link StackOverflowError} may surface wrapped inside a Kryo serialization
- * error), and even acyclic shared references are duplicated in the payload
- * (object identity is not preserved on decode). {@code KryoParser} does not expose Kryo's
- * reference-tracking option, so there is no configuration workaround: cache only value types
- * whose object graphs are trees.
+ * <p><b>Object graphs.</b> {@link KryoParser} disables reference tracking. With the default
+ * serializers, shared references can become separate objects after a round trip. Cycles such
+ * as a parent and child that reference each other can overflow the stack. Prefer acyclic
+ * values or a custom serializer that handles the links explicitly.
  *
  * <p><b>Thread Safety:</b> This class is thread-safe. Concurrency safety is delegated to the
  * underlying {@link KryoParser} (either the shared default parser or a caller-supplied parser), which internally pools Kryo/Output/Input instances.
@@ -196,11 +192,10 @@ public class KryoTranscoder<T> implements Transcoder<T> {
      * and a caller-supplied {@link KryoParser}.
      * Use this constructor to control Kryo configuration - most importantly pre-registering classes,
      * which can make the serialized form more compact. For wire-format stability, use explicit,
-     * stable registration IDs. An ID assigned without an explicit one depends on the whole registration
-     * sequence: this parser's registration calls and their order, the global registrations made through
-     * {@link ParserFactory#registerKryo}, and the abacus-common version. Every process that reads or
-     * writes the same entries must agree on all three, so only explicit IDs stay stable across
-     * deployments that register classes differently or upgrade the library.
+     * stable registration IDs. Automatically assigned IDs depend on this parser's registration
+     * order, global registrations made through {@link ParserFactory#registerKryo} and the
+     * abacus-common version. Reserve unused IDs across all readers and writers. Reusing a
+     * built-in ID can change how older entries are decoded, even for unrelated value types.
      *
      * <p><b>Thread Safety:</b> The supplied {@link KryoParser} must be safe for concurrent use; the
      * bundled parsers pool Kryo/Output/Input instances internally. Complete all registrations and
@@ -209,7 +204,7 @@ public class KryoTranscoder<T> implements Transcoder<T> {
      * <p><b>Usage Examples:</b>
      * <pre>{@code
      * KryoParser parser = ParserFactory.createKryoParser();
-     * parser.register(User.class, 100);   // reserve this ID for User on every reader and writer
+     * parser.register(User.class, 50_001);   // assumes this ID is reserved for User on every node
      * KryoTranscoder<User> transcoder = new KryoTranscoder<>(parser);
      * }</pre>
      *
@@ -329,7 +324,8 @@ public class KryoTranscoder<T> implements Transcoder<T> {
      * @return a {@link CachedData} containing the serialized bytes and metadata; never {@code null}
      * @throws IllegalArgumentException if the serialized size exceeds the configured {@code maxSize},
      *         or if the parser's Kryo registrations assign one registration ID to two different classes
-     * @throws RuntimeException if a Kryo serializer cannot encode {@code o}; normally a
+     * @throws RuntimeException if a Kryo serializer cannot encode {@code o} or discards the
+     *         entire payload, including its class header. The failure is normally a
      *         {@link KryoException}, including for cycles through object fields and for a serializer that
      *         fails with an I/O cause (for example, Kryo's {@code JavaSerializer} meeting a non-serializable field)
      * @throws StackOverflowError if the object graph contains a cycle made only of collections, maps,
@@ -356,7 +352,7 @@ public class KryoTranscoder<T> implements Transcoder<T> {
             // writeClass=true preserves KryoParser.encode's wire format, while the streaming path
             // stops oversized values before they can grow an unrestricted buffer and a full copy.
             parser.serialize(o, ENCODING_CONFIG, output);
-            return output.toByteArray();
+            return CacheKryo.requireNonEmptyPayload(output.toByteArray());
         } catch (final RuntimeException e) {
             final IllegalArgumentException sizeFailure = output.sizeFailure;
 
@@ -566,11 +562,8 @@ public class KryoTranscoder<T> implements Transcoder<T> {
 
     /**
      * Decodes cached data back into an object using Kryo deserialization.
-     * Reconstructs the original object from its serialized byte-array representation. Supports
-     * any object type that Kryo can handle, including complex object graphs with nested
-     * structures — but not circular references (see the class-level note:
-     * reference tracking is disabled, so cyclic graphs fail at encode time and shared
-     * references are duplicated rather than preserved).
+     * Reconstructs the value using the configured parser. Default serializers can produce
+     * separate copies of objects that shared a reference before encoding.
      *
      * <p>This method is thread-safe. The underlying {@link KryoParser} maintains internal pools of
      * Kryo/Output/Input instances guarded by internal locks rather than {@code ThreadLocal}; it is
@@ -615,7 +608,8 @@ public class KryoTranscoder<T> implements Transcoder<T> {
      *
      * @param d the cached data to decode and deserialize; if {@code null}, {@code null} is returned
      * @return the deserialized object of type {@code T}, or {@code null} if {@code d} is
-     *         {@code null}, its data is empty (with {@code flags == 0}), or {@code null} was originally encoded
+     *         {@code null}, its data is empty (with {@code flags == 0}), or {@code null} was originally encoded.
+     *         Empty data is accepted for compatibility. {@link #encode(Object)} always emits at least a class or null tag.
      * @throws IllegalArgumentException if the payload exceeds {@link #getMaxSize()} or the parser's
      *         Kryo registrations assign one registration ID to two different classes
      * @throws RuntimeException if the payload carries non-zero Memcached flags (e.g. an entry written
@@ -679,18 +673,18 @@ public class KryoTranscoder<T> implements Transcoder<T> {
 
     /**
      * Returns the maximum allowed size, in bytes, for cached objects.
-     * Both {@link #encode(Object)} and {@link #decode(CachedData)} reject payloads larger
-     * than this limit with an {@link IllegalArgumentException}.
+     * {@link #encode(Object)} rejects larger values with an {@link IllegalArgumentException}.
+     * {@link #decode(CachedData)} applies the same check after validating the flags.
      * This limit applies to encoded bytes. It does not bound the size of the decoded object graph.
      *
      * <p>The returned value is fixed at construction time. It lets callers query the size limit
      * and decide whether to attempt caching particular objects.
      *
-     * <p>SpyMemcached also applies this limit to entries it reads: it wraps each received payload
-     * in a {@link CachedData} bounded by this value before {@link #decode(CachedData)} is called.
-     * A stored entry larger than this limit (for example, one written by a client configured with
-     * a larger limit) is therefore rejected on SpyMemcached's I/O thread, which treats the
-     * rejection as a connection error, and the read does not return the value.
+     * <p>The spymemcached driver applies this limit when wrapping a received payload in
+     * {@link CachedData}, before calling {@link #decode(CachedData)}. A raw
+     * {@link net.spy.memcached.MemcachedClient} can treat an oversized payload as a connection
+     * error. {@link SpyMemcached} isolates the failure to the affected single or bulk read.
+     * Its {@link SpyMemcached#containsKey(String)} checks presence without using this transcoder.
      *
      * <p><b>Usage Examples:</b>
      * <pre>{@code

@@ -63,9 +63,13 @@ import redis.clients.jedis.exceptions.JedisException;
  * <p><b>Bulk reads.</b> Keys in the same hash slot, such as {@code "{tenant}:name"} and
  * {@code "{tenant}:region"}, share an {@code MGET} of up to 1,000 keys. A single key in
  * a slot uses {@code GET}. Redis treats non-string values as misses in {@code MGET} and
- * rejects them in {@code GET}. If Redis refuses a batch with {@code TRYAGAIN} because the slot
- * is migrating, each key is retried with its own {@code MGET}. Subclasses use individual {@code GET}
- * commands so that custom key encoding and routing also apply to bulk reads.
+ * rejects them in {@code GET}. If Redis refuses a batch with {@code TRYAGAIN} during slot
+ * migration, each key is retried with its own {@code MGET}. If the exception from Jedis also
+ * reports another failure, it propagates without this retry. Jedis can drop earlier failures
+ * when a key preprocessor splits a batch across slots. The batch is then retried, and a
+ * failure that persists is reported by the retry of its key.
+ * Subclasses use individual {@code GET} commands so that custom key encoding and routing
+ * also apply to bulk reads.
  *
  * <p><b>When to use this vs {@link JRedis}:</b>
  * <ul>
@@ -234,7 +238,7 @@ public class JRedisCluster<T> extends AbstractJedisCacheClient<T> {
      * <p><b>Usage Examples:</b>
      * <pre>{@code
      * GenericObjectPoolConfig<Connection> pools = new GenericObjectPoolConfig<>();
-     * pools.setMaxTotal(8);   // limits each node's pool to eight connections
+     * pools.setMaxTotal(8);                      // limits each node's pool to eight connections
      * pools.setMaxWait(Duration.ofSeconds(1));   // the default waits forever for a free connection
      * JRedisCluster<String> cache = new JRedisCluster<>(seeds, clientConfig, pools);
      * try {
@@ -438,9 +442,28 @@ public class JRedisCluster<T> extends AbstractJedisCacheClient<T> {
         decodeBatch(values, encoded.length, names.iterator(), result);
     }
 
-    /** Jedis does not retry {@code TRYAGAIN}. It reports the reply as the cause of a broadcast failure. */
+    /**
+     * Returns whether every error that Jedis still reports is a Redis {@code TRYAGAIN} reply. This is
+     * best effort, because Jedis can discard errors when it aggregates a batch split across slots.
+     */
     private static boolean isSlotMigrating(final JedisDataException failure) {
-        final Throwable reply = failure instanceof JedisBroadcastException ? failure.getCause() : failure;
+        if (failure instanceof final JedisBroadcastException broadcast) {
+            // A Jedis key preprocessor can split one batch across slots. The cause is just the first
+            // error in the reply map, so check them all. The map is keyed by node, and Jedis files every
+            // error without a node, including all Redis error replies, under one placeholder where the
+            // last one wins. An overwritten error is invisible here. Retrying is still safe: these are
+            // reads, and an error that persists fails the retry of its own key.
+            for (final Object reply : broadcast.getReplies().values()) {
+                if (reply instanceof final Throwable error && !isTryAgain(error)) {
+                    return false;
+                }
+            }
+            return isTryAgain(broadcast.getCause());
+        }
+        return isTryAgain(failure);
+    }
+
+    private static boolean isTryAgain(final Throwable reply) {
         if (!(reply instanceof JedisDataException)) {
             return false;
         }

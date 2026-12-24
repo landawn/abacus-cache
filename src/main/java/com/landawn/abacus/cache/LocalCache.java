@@ -28,7 +28,7 @@ import com.landawn.abacus.pool.PoolableAdapter;
 import com.landawn.abacus.util.N;
 
 /**
- * A thread-safe, in-memory cache backed by a {@link KeyedObjectPool}. The default pool
+ * An in-memory cache backed by a {@link KeyedObjectPool}. The default pool is thread-safe and
  * retains the original keys and values. Keep keys' equality and hash codes stable while
  * cached, and coordinate access to mutable values separately.
  *
@@ -42,11 +42,13 @@ import com.landawn.abacus.util.N;
  * choosing those with the oldest last-access time (as updated by {@link #get(Object)} and
  * {@link #getOrNull(Object)}, not by {@link #containsKey(Object)}). A single insert into a full cache of 1000 entries therefore leaves
  * 801 entries (200 evicted plus the new one), and the evicted ones are counted in {@link #stats()}.
- * Replacing an existing key never evicts other entries. A custom pool supplied via
- * {@link #LocalCache(KeyedObjectPool, long, long)} applies its own eviction policy.
+ * Replacing an existing key never evicts other entries in the default pool. A custom pool
+ * supplied via {@link #LocalCache(KeyedObjectPool, long, long)} determines the cache's
+ * concurrency guarantees and eviction policy.
  *
  * <p>The default pool measures TTL and idle time using {@link System#currentTimeMillis()}.
- * An entry expires when elapsed time exceeds either configured limit. Moving the clock
+ * The timers start when {@link #put(Object, Object, long, long)} wraps the value, before
+ * the pool accepts it. An entry expires when elapsed time exceeds either limit. Moving the clock
  * forward can expire entries early, and moving it back can delay expiration.
  *
  * <p><b>Concurrency:</b> the default pool guards its entries with a single lock, so every entry
@@ -243,9 +245,10 @@ public class LocalCache<K, V> extends AbstractCache<K, V> {
      * monitoring hooks, or specialized memory management. The provided pool
      * must be properly configured and ready for use.
      *
-     * <p>This constructor gives you full control over the underlying storage
-     * mechanism while still benefiting from the cache abstraction and default
-     * expiration time management.
+     * <p>Existing pool entries retain their own expiration settings. The defaults
+     * apply to subsequent calls to {@link #put(Object, Object)}. A pre-existing
+     * adapter wrapping {@code null} counts as present for {@link #containsKey(Object)}
+     * even though {@link #get(Object)} returns an empty optional.
      *
      * <p><b>Thread Safety:</b> This cache is fully thread-safe if the provided pool is thread-safe.
      *
@@ -285,8 +288,8 @@ public class LocalCache<K, V> extends AbstractCache<K, V> {
     /**
      * Retrieves a value from the cache by its key.
      * This operation updates the last access time for idle timeout calculation,
-     * resetting the idle timer for the entry. If the entry has expired (TTL exceeded
-     * or idle timeout reached) or been evicted, {@code null} will be returned; an expired
+     * resetting the idle timer for the entry. If the entry has exceeded its TTL
+     * or idle timeout, or has been evicted, {@code null} will be returned. An expired
      * entry is reclaimed immediately when accessed by this method, or otherwise during
      * the next background eviction cycle (if {@code evictDelay > 0}).
      *
@@ -310,7 +313,8 @@ public class LocalCache<K, V> extends AbstractCache<K, V> {
      * }</pre>
      *
      * @param key the cache key whose associated value is to be returned (must not be null)
-     * @return the value associated with the specified key, or {@code null} if the key is not found, has expired, or has been evicted
+     * @return the value wrapped by the pool entry, or {@code null} if the entry is absent, expired,
+     *         or already held a {@code null} value in a caller-supplied pool
      * @throws IllegalStateException if the cache has been closed
      * @throws IllegalArgumentException if {@code key} is {@code null}
      */
@@ -330,10 +334,9 @@ public class LocalCache<K, V> extends AbstractCache<K, V> {
      * The entry will be evicted when either the TTL expires (time since creation)
      * or the idle time is exceeded (time since last access via {@link #get(Object)} or {@link #getOrNull(Object)}).
      *
-     * <p>A liveTime of 0 or negative means the entry never expires based on age.
-     * A maxIdleTime of 0 or negative means the entry never expires due to inactivity.
-     * If both are 0 or negative, the entry will only be evicted when the cache
-     * reaches capacity and needs to make room for new entries.
+     * <p>A nonpositive {@code liveTime} disables age-based expiration. A nonpositive
+     * {@code maxIdleTime} disables idle expiration. Even with both disabled, capacity
+     * pressure or a custom pool's memory limit can evict the entry.
      *
      * <p><b>Thread Safety:</b> This method is thread-safe and can be called concurrently.
      *
@@ -612,10 +615,9 @@ public class LocalCache<K, V> extends AbstractCache<K, V> {
      * relatively inexpensive operation that provides a snapshot of cache metrics
      * at the time of the call.
      *
-     * <p>Use this method to monitor cache effectiveness and tune configuration
-     * parameters for optimal performance. Key metrics like hit rate can help
-     * determine if the cache capacity and TTL settings are appropriate for
-     * your workload.
+     * <p>These are the pool's counters. A supplied pool can report activity from
+     * before this cache was constructed. {@link #clear()} removes entries without
+     * resetting the default pool's cumulative counters.
      *
      * <p><b>Statistics provided:</b>
      * <ul>

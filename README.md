@@ -411,7 +411,7 @@ If you supply only a serializer or only a deserializer, the other side uses the 
 
 An existing global UUID registration, or a custom timestamp or `ZonedDateTime` serializer, takes precedence. Complete the same `ParserFactory.registerKryo` calls on every node before creating caches and keep those registrations stable. The default UUID serializer uses the first free ID starting at 16,381. If a global registration displaces `ZonedDateTime` from its built-in ID, the cache assigns it the first available ID starting at 16,382. In that case, upgrade readers before writing **any** `ZonedDateTime` or use a fresh key prefix. If registrations or serializers change, use a fresh key prefix or evict incompatible entries before reading them. Caller-supplied parsers and paired serialization callbacks keep their own configuration.
 
-When a payload includes an explicit offset for a repeated local time, the default reader rejects it if the offset is invalid under the reader's time-zone rules. Keep time-zone data consistent across nodes.
+Keep time-zone data consistent across nodes. The default reader rejects a `ZonedDateTime` if its zone is unknown, if its local time falls in a gap under the reader's time-zone rules (when clocks go forward), or if an explicit offset stored for a repeated local time is invalid under those rules. Through `DistributedCache`, a rejected entry reads as a miss and counts toward the circuit breaker. Evict such entries or use a fresh key prefix.
 
 `byte[]` and `ByteBuffer` values in off-heap caches use raw bytes and bypass custom serializers and deserializers. For other values you can supply matching, thread-safe callbacks, as in this example.
 

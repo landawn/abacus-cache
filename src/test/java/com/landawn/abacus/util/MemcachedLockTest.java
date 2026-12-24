@@ -24,6 +24,7 @@ import java.util.List;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicReference;
+import java.util.function.Predicate;
 
 import org.apache.logging.log4j.Level;
 import org.apache.logging.log4j.LogManager;
@@ -223,6 +224,99 @@ class MemcachedLockTest {
         } finally {
             Thread.interrupted();
         }
+    }
+
+    @ParameterizedTest
+    @ValueSource(booleans = { false, true })
+    void keyDerivationCannotConsumeAnInterruptDuringRelease(final boolean quiet) {
+        try (MemcachedLock<String, String> lock = new MemcachedLock<>(SERVER_URL) {
+            @Override
+            protected String toKey(final String target) {
+                Thread.interrupted(); // Simulate an interruptible callback that clears the flag.
+                return target;
+            }
+        }) {
+            when(lock.client().remove("key")).thenAnswer(invocation -> {
+                assertFalse(Thread.currentThread().isInterrupted());
+                return true;
+            });
+            final Predicate<String> unlock = quiet ? lock::unlockQuietly : lock::tryUnlock;
+            Thread.currentThread().interrupt();
+            try {
+                assertTrue(unlock.test("key"));
+                assertTrue(Thread.currentThread().isInterrupted());
+                assertThrows(IllegalArgumentException.class, () -> unlock.test("bad key"));
+                assertTrue(Thread.currentThread().isInterrupted());
+            } finally {
+                Thread.interrupted();
+            }
+        }
+    }
+
+    @ParameterizedTest
+    @ValueSource(strings = { "tryLock", "isLocked", "get" })
+    void keyDerivationCannotHideAnInterruptFromAcquisitionOrReads(final String operation) {
+        try (MemcachedLock<String, String> lock = new MemcachedLock<>(SERVER_URL) {
+            @Override
+            protected String toKey(final String target) {
+                Thread.interrupted(); // Simulate an interruptible callback that clears the flag.
+                return target;
+            }
+        }) {
+            final List<Boolean> interruptedDuringCall = new ArrayList<>();
+            when(lock.client().add(eq("key"), any(), eq(1_000L))).thenAnswer(_ -> interruptedDuringCall.add(Thread.currentThread().isInterrupted()));
+            when(lock.client().containsKey("key")).thenAnswer(_ -> interruptedDuringCall.add(Thread.currentThread().isInterrupted()));
+            when(lock.client().get("key")).thenAnswer(_ -> {
+                interruptedDuringCall.add(Thread.currentThread().isInterrupted());
+                return "holder";
+            });
+
+            Thread.currentThread().interrupt();
+            try {
+                invoke(lock, operation);
+                assertEquals(List.of(true), interruptedDuringCall);
+                assertTrue(Thread.currentThread().isInterrupted());
+            } finally {
+                Thread.interrupted();
+            }
+        }
+    }
+
+    @ParameterizedTest
+    @ValueSource(strings = { "tryLock", "isLocked", "get", "tryUnlock", "unlockQuietly" })
+    void interruptedExceptionFromKeyDerivationRestoresTheInterruptStatus(final String operation) {
+        final InterruptedException interrupted = new InterruptedException("key lookup interrupted");
+        try (MemcachedLock<String, String> lock = new MemcachedLock<>(SERVER_URL) {
+            @Override
+            protected String toKey(final String target) {
+                throw MemcachedLockTest.<RuntimeException> undeclared(interrupted);
+            }
+        }) {
+            try {
+                assertSame(interrupted, assertThrows(InterruptedException.class, () -> invoke(lock, operation)));
+                assertTrue(Thread.currentThread().isInterrupted());
+                verifyNoInteractions(lock.client());
+            } finally {
+                Thread.interrupted();
+            }
+        }
+    }
+
+    private static void invoke(final MemcachedLock<String, String> lock, final String operation) {
+        switch (operation) {
+            case "tryLock" -> lock.tryLock("key", 1_000L);
+            case "isLocked" -> lock.isLocked("key");
+            case "get" -> lock.get("key");
+            case "tryUnlock" -> lock.tryUnlock("key");
+            case "unlockQuietly" -> lock.unlockQuietly("key");
+            default -> throw new AssertionError(operation);
+        }
+    }
+
+    /** Throws a checked exception that the overridden method does not declare, as Kotlin code can. */
+    @SuppressWarnings("unchecked")
+    private static <E extends Throwable> E undeclared(final Throwable failure) throws E {
+        throw (E) failure;
     }
 
     /**

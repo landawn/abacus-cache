@@ -36,6 +36,9 @@ import com.landawn.abacus.util.N;
  * wrapper releases its reference to the cache and leaves the entries and manager intact; use
  * {@link #Ehcache(UserManagedCache, boolean)} with {@code closeOnClose = true} to also close a
  * standalone {@link UserManagedCache} when this wrapper closes.
+ * Keep the delegate available until wrapper operations finish. Removing the delegate from
+ * its manager can make entry operations fail while {@link #isClosed()} still returns
+ * {@code false}, because that method reports the wrapper's lifecycle.
  *
  * <p>Configure an {@link org.ehcache.expiry.ExpiryPolicy} on the Ehcache builder to control
  * each entry's lifetime. The wrapper ignores the {@code liveTime} and {@code maxIdleTime}
@@ -389,7 +392,7 @@ public class Ehcache<K, V> extends AbstractCache<K, V> {
      * <p><b>Usage Examples:</b>
      * <pre>{@code
      * Ehcache<String, User> cache = new Ehcache<>(ehcache);
-     * cache.put("user:1", alice);       // installs the value to compare
+     * cache.put("user:1", alice);      // installs the value to compare
      * cache.remove("user:1", bob);     // returns false (value mismatch)
      * cache.remove("user:1", alice);   // returns true (entry removed)
      * }</pre>
@@ -791,10 +794,9 @@ public class Ehcache<K, V> extends AbstractCache<K, V> {
     }
 
     /**
-     * Checks if the cache has been closed.
-     * Returns {@code true} if {@link #close()} has been called on this cache, {@code false} otherwise.
-     * This method can be used to verify cache state before performing operations,
-     * though most operations will throw {@link IllegalStateException} if the cache is closed.
+     * Checks whether this wrapper has detached its delegate. A {@code true} result
+     * can precede completion of an owned delegate's cleanup. A {@code false} result
+     * does not guarantee that the delegate's manager is still running.
      *
      * <p><b>Thread Safety:</b> This method is thread-safe and can be called concurrently.
      * The backing reference is declared {@code volatile} to ensure visibility across threads.

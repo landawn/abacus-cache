@@ -26,11 +26,9 @@ import java.util.Set;
 import com.landawn.abacus.util.N;
 
 /**
- * An immutable snapshot of off-heap cache statistics at a specific point in time.
- * This record provides comprehensive metrics about off-heap cache performance, including
- * memory usage, disk operations, and segment allocation details. In addition to the basic
- * cache counters (size, put/get/hit/miss/eviction counts) it exposes off-heap-specific
- * metrics such as disk I/O timings and memory segment utilization.
+ * An immutable sample of cache activity, native memory use, disk I/O and segment allocation.
+ * Entry and byte counts describe current mappings. Put, hit, miss and eviction counters
+ * accumulate over the cache's lifetime, including across calls to {@link Cache#clear()}.
  *
  * <p><b>&#9888;&#65039; Independently sampled fields:</b> The cache gathers these components from
  * several concurrent counters and data structures. Relationships described below are
@@ -137,11 +135,10 @@ import com.landawn.abacus.util.N;
  *                       bytes read from the configured {@link OffHeapStore}. A later promotion failure
  *                       does not reverse the hit. This normally forms a subset of {@code hitCount},
  *                       but independently sampled counters can be transiently inconsistent.
- * @param missCount the number of failed get operations where the entry was not found in either memory or
- *                  disk. This can occur when the key never existed, was explicitly removed, has expired, or
- *                  still had a cache mapping whose backing-store bytes were missing. A lookup that copied
- *                  live bytes before a concurrent removal counts as a hit. If the removal won the race,
- *                  the lookup checks for a successor and records a miss only if it finds no live value.
+ * @param missCount the number of lookups that found no live mapping or confirmed that the store
+ *                  lacked the mapped bytes. A lookup that successfully decodes bytes copied before
+ *                  a concurrent removal counts as a hit. A confirmed store miss counts as a miss
+ *                  even if a concurrent put installs a replacement before stale metadata is retired.
  * @param evictionCount the total number of entries removed because they expired (lazily on access or by
  *                      the periodic maintenance sweep) or were reclaimed by the memory-pressure vacate
  *                      pass. Explicit {@code remove()} / {@code clear()} calls and {@code put()}
@@ -463,7 +460,8 @@ public record OffHeapCacheStats(int capacity, int size, long sizeOnDisk, long pu
      * Statistics for the minimum, maximum, and average values of a metric.
      * Within {@link OffHeapCacheStats} this is used to track disk I/O timings (values are in
      * milliseconds). When no observations have been recorded - including when timing collection is
-     * disabled on the cache - all three values are reported as {@code 0.0}.
+     * disabled on the cache - all three values are reported as {@code 0.0}. The same result
+     * occurs when every observed operation took less than one millisecond.
      *
      * <p><b>Usage Examples:</b>
      * <pre>{@code

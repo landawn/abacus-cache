@@ -302,6 +302,21 @@ class CacheKryoTest {
         assertThrows(RuntimeException.class, () -> ParserFactory.createKryoParser().decode(encoded));
     }
 
+    @ParameterizedTest
+    @ValueSource(strings = { "America/New_York", "Missing/Zone" })
+    void legacyZonedDateTimeRejectsUnresolvableLocalTimes(final String zone) {
+        // New York skipped 02:00 through 02:59 on this date. Construct the old wire
+        // format directly because ZonedDateTime.of would already move 02:30 to 03:30.
+        try (Output out = new Output(64)) {
+            new TimeSerializers.LocalDateTimeSerializer().write(new Kryo(), out, LocalDateTime.of(2020, 3, 8, 2, 30));
+            out.writeString(zone);
+
+            final KryoException failure = assertThrows(KryoException.class,
+                    () -> cache.deserialize(new ByteArrayInputStream(out.toBytes()), ZonedDateTime.class));
+            assertTrue(failure.getCause() instanceof DateTimeException);
+        }
+    }
+
     @Test
     void explicitOffsetMustBeValidForTheStoredLocalTimeAndZone() {
         // Build the typed off-heap format with a valid offset that New York cannot use at this time.

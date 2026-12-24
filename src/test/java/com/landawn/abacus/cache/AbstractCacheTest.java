@@ -1019,6 +1019,31 @@ class AbstractCacheTest {
 
     @ParameterizedTest
     @ValueSource(booleans = { false, true })
+    void aFailedCallbackCannotLeaveItsClassLoaderOrPriorityOnASharedWorker(final boolean maintenance) throws Exception {
+        try (ThreadPoolExecutor pool = maintenance ? AbstractOffHeapCache.createMaintenancePool(1) : AbstractCache.createAsyncPool(1)) {
+            final AtomicReference<Thread> worker = new AtomicReference<>();
+            final Future<?> failed = pool.submit(() -> {
+                final Thread thread = Thread.currentThread();
+                worker.set(thread);
+                thread.setContextClassLoader(new ClassLoader(null) {
+                });
+                thread.setPriority(Thread.MIN_PRIORITY);
+                throw new IllegalStateException("callback failed");
+            });
+            assertThrows(ExecutionException.class, () -> failed.get(5, TimeUnit.SECONDS));
+
+            // Observe the next task from inside the worker, before that task's own cleanup runs.
+            pool.submit(() -> {
+                final Thread thread = Thread.currentThread();
+                assertSame(worker.get(), thread);
+                assertSame(ClassLoader.getSystemClassLoader(), thread.getContextClassLoader());
+                assertEquals(Thread.NORM_PRIORITY, thread.getPriority());
+            }).get(5, TimeUnit.SECONDS);
+        }
+    }
+
+    @ParameterizedTest
+    @ValueSource(booleans = { false, true })
     void reusedWorkersAreIndependentOfTheirFirstSubmittersGroupAndPriority(final boolean maintenance) throws Exception {
         final ThreadGroup temporary = new ThreadGroup("temporary-submitter");
         final AtomicReference<Future<Thread>> first = new AtomicReference<>();

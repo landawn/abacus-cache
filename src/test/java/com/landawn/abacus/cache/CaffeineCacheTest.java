@@ -418,6 +418,26 @@ class CaffeineCacheTest {
     }
 
     @Test
+    void putIfAbsentOnAnExistingEntryExtendsIdleTimeWithoutCountingAHitOrWrite() {
+        final AtomicLong nanos = new AtomicLong(TimeUnit.HOURS.toNanos(1));
+        final CaffeineCache<String, String> cache = new CaffeineCache<>(
+                Caffeine.newBuilder().ticker(nanos::get).executor(Runnable::run).expireAfterAccess(10, TimeUnit.SECONDS).recordStats().build());
+        try {
+            assertNull(cache.putIfAbsent("key", "original"));
+            nanos.addAndGet(TimeUnit.SECONDS.toNanos(6));
+            assertEquals("original", cache.putIfAbsent("key", "candidate"));
+            nanos.addAndGet(TimeUnit.SECONDS.toNanos(6));
+            assertTrue(cache.containsKey("key"));
+            assertEquals(0, cache.stats().getCount());
+            assertEquals(1, cache.stats().putCount());
+            nanos.addAndGet(TimeUnit.SECONDS.toNanos(5));
+            assertFalse(cache.containsKey("key"));
+        } finally {
+            cache.close();
+        }
+    }
+
+    @Test
     void bulkAndConditionalOperationsWorkAndUpdatePutCount() {
         final CaffeineCache<String, String> cache = newCache();
 

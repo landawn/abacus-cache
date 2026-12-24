@@ -32,34 +32,30 @@ final class KryoFallback {
     private KryoFallback() {
     }
 
-    /** Allows callers holding a cache lock to avoid queuing a diagnostic after the first check. */
+    /** Returns whether a caller has claimed the check, which can still be in progress. */
     static boolean isChecked() {
         return checked.get();
     }
 
     /**
-     * Logs one warning per class loader if Kryo is installed but unavailable. Call outside cache
+     * Attempts one warning per class loader if Kryo is installed but unavailable. Call outside cache
      * locks when the fallback encoding is selected, or after the operation that first used it.
+     * A diagnostic failure leaves the fallback usable and preserves a pending interrupt.
      */
     static void warnIfInstalled() {
         if (!checked.compareAndSet(false, true)) {
             return;
         }
 
-        try {
+        // Both the class loader and the appender can block or consume an interrupt.
+        // Run the entire diagnostic as best-effort cleanup, including the lookup for absent Kryo.
+        CacheCleanup.collect(null, () -> {
             Class.forName("com.esotericsoftware.kryo.Kryo", false, KryoFallback.class.getClassLoader());
-        } catch (final ClassNotFoundException | RuntimeException | LinkageError e) {
-            return; // Cannot confirm that Kryo is installed.
-        }
-
-        try {
             LoggerFactory.getLogger(KryoFallback.class)
-                    .warn("Kryo is on the classpath but cannot be initialized, so a fallback encoding is used instead. It restores fewer value types,"
-                            + " and processes that use Kryo cannot read it. Kryo usually needs the JVM option --add-opens=java.base/java.io=ALL-UNNAMED",
-                            initializationFailure());
-        } catch (final RuntimeException | Error e) {
-            // A diagnostic must not fail the cache operation that triggered it.
-        }
+                    .warn("Kryo is on the classpath but cannot be initialized. The fallback encoding supports fewer value types."
+                            + " Kryo readers may misread these values or fail to decode them."
+                            + " Kryo usually needs the JVM option --add-opens=java.base/java.io=ALL-UNNAMED", initializationFailure());
+        });
     }
 
     /** Repeats the initialization to recover the cause that the availability check discards. */

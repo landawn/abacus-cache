@@ -79,9 +79,12 @@ public abstract class AbstractDistributedCacheClient<T> implements DistributedCa
     /**
      * Bulk retrieval is optional. This implementation rejects the operation before key validation.
      *
+     * <p>Subclasses supporting this operation can snapshot the array and call
+     * {@link #checkBulkKeys(String...)} on the copy before routing any keys.
+     *
      * <p><b>Usage Examples:</b>
      * <pre>{@code
-     * // A client that inherits the default implementation
+     * // On a client that inherits the default implementation
      * client.getBulk("one", "two");   // throws UnsupportedOperationException before dispatch
      * }</pre>
      *
@@ -98,9 +101,13 @@ public abstract class AbstractDistributedCacheClient<T> implements DistributedCa
     /**
      * Bulk retrieval is optional. This implementation rejects the operation before key validation.
      *
+     * <p>Overriding the array overload alone leaves this overload unsupported,
+     * even for an empty collection. A subclass can implement both by taking one
+     * snapshot and sharing its validation and dispatch logic.
+     *
      * <p><b>Usage Examples:</b>
      * <pre>{@code
-     * // A client that inherits the default implementation
+     * // On a client that inherits the default implementation
      * client.getBulk(List.of());   // throws UnsupportedOperationException even for an empty request
      * }</pre>
      *
