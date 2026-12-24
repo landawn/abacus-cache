@@ -143,8 +143,9 @@ import lombok.experimental.Accessors;
  * <p>Additional flags for serialization libraries such as Kryo (not for this class
  * itself &mdash; {@code jdk.unsupported} exports and opens {@code sun.misc} unconditionally, so no
  * {@code --add-exports} flag is needed to reach {@code Unsafe}). The default Kryo codec cannot
- * initialize at all without the {@code java.io} flag: the cache then uses the JSON fallback and
- * logs one warning, even though Kryo is on the classpath. The other flags matter only for some value types:
+ * initialize without the {@code java.io} flag. The first use of the JSON fallback then triggers
+ * a warning after the cache releases its lifecycle lock. The warning is shared across caches
+ * in the same class loader. The other flags matter only for some value types.
  * <pre>
  * --add-exports=java.base/sun.nio.ch=ALL-UNNAMED
  * --add-opens=java.base/java.lang=ALL-UNNAMED
@@ -174,8 +175,11 @@ import lombok.experimental.Accessors;
  * fails for a value that could fit in an empty cache and disk fallback is unavailable or
  * declines the write, the put normally returns {@code false}. It may also request asynchronous
  * eviction, even with periodic maintenance disabled. If the shared executor rejects that
- * request, the put throws {@link RejectedExecutionException}. A pass removes expired memory
- * entries first, then selects the least recently accessed memory entries to reach the target.
+ * request, the put throws {@link RejectedExecutionException}. A disk fallback write that throws
+ * also requests eviction. Its exception stays primary and retains the first scheduling failure
+ * of each type as a suppressed exception. Failures after a successful disk write do not request
+ * eviction. A pass removes expired memory entries first, then selects the least recently accessed
+ * memory entries to reach the target.
  * A pending pass or one completed in the last three seconds suppresses another request.
  * Oversized values that could never fit and disk-only writes skip pressure eviction.
  *

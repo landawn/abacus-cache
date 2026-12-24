@@ -143,9 +143,11 @@ import com.landawn.abacus.util.u;
  * because the store write was rejected — the put normally returns {@code false}. It schedules
  * an asynchronous vacate pass unless one is pending or one finished within the last 3 seconds.
  * If the shared executor rejects the task, the put throws {@link RejectedExecutionException}
- * and a later put can retry scheduling. A store write that throws also schedules the pass; the put
- * then rethrows the store's failure, with any scheduling failure suppressed. The pass first
- * removes the expired memory-resident entries, then evicts least-recently-accessed ones until about
+ * and a later put can retry scheduling. A store write that throws also schedules the pass. The put
+ * rethrows the store's failure with the first scheduling failure of each type suppressed, even if
+ * the store reuses its exception across calls. Failures after a successful write do not trigger
+ * eviction. The pass first removes expired memory-resident entries, then evicts
+ * least-recently-accessed ones until about
  * {@code vacatingFactor} of the memory-resident entries present when it started are gone (expired
  * ones included), and reclaims the now-empty segments.
  *
@@ -172,8 +174,10 @@ import com.landawn.abacus.util.u;
  * buffer uses {@link java.nio.ByteOrder#BIG_ENDIAN} regardless of the input's order. Use {@code ByteBuffer} as the
  * cache's buffer value type; {@code V = MappedByteBuffer} is unsupported because the
  * {@link java.nio.MappedByteBuffer} subtype is not preserved. All other types go through the configured
- * serializer/deserializer, defaulting to Kryo when available, otherwise JSON. Both paired
- * defaults preserve nanoseconds in top-level timestamps and timestamp arrays. With only one custom callback the other
+ * serializer/deserializer, defaulting to Kryo when available, otherwise JSON. If Kryo is installed
+ * but cannot initialize, the first use of the JSON fallback triggers a warning after the cache
+ * releases its lifecycle lock. Both paired defaults preserve nanoseconds in top-level timestamps
+ * and timestamp arrays. With only one custom callback the other
  * uses the ordinary Kryo or JSON parser format for compatibility. In JSON, erased type arguments
  * are unavailable, so collection and map elements come back in their JSON-native forms.
  * JDK collection and map classes the parser cannot instantiate come back as an instantiable class
@@ -220,7 +224,6 @@ abstract class AbstractOffHeapCache<K, V> extends AbstractCache<K, V> {
 
         private static Parser<?, ?> parser() {
             if (!KRYO_AVAILABLE) {
-                KryoFallback.warnIfInstalled();
                 return JSON_PARSER;
             }
 
@@ -257,7 +260,6 @@ abstract class AbstractOffHeapCache<K, V> extends AbstractCache<K, V> {
 
     /** The JSON fallback preserves date precision and escapes text values that the parser otherwise writes as raw UTF-8. */
     private static void serializeJsonFallback(final Object value, final ByteArrayOutputStream output) {
-        KryoFallback.warnIfInstalled();
         // The type factory can record a Date or Timestamp subclass as its JDK base type.
         // Match that recorded type or the reader will expect numbers where the writer emitted ISO text.
         final Class<?> type = value instanceof Date ? N.typeOf(value.getClass()).javaType() : value.getClass();
@@ -865,7 +867,9 @@ abstract class AbstractOffHeapCache<K, V> extends AbstractCache<K, V> {
      */
     private final ReentrantReadWriteLock lifecycleLock = new ReentrantReadWriteLock();
 
-    // Only failing operations create a batch. A serializer or store callback can reenter
+    private static final String KRYO_FALLBACK_WARNING = "Kryo could not initialize";
+
+    // Only operations with diagnostics create a batch. A serializer or store callback can reenter
     // this cache, so the outermost call on this thread owns delivery after unlocking.
     private final ThreadLocal<Map<String, CleanupWarning>> cleanupWarnings = new ThreadLocal<>();
     // Skip even ThreadLocal.get() on the normal path. It creates a map on a fresh thread.
@@ -883,6 +887,8 @@ abstract class AbstractOffHeapCache<K, V> extends AbstractCache<K, V> {
      * {@link OutOfMemoryError}, while allocator state is being updated).
      */
     private final BitSet dedicatedSegments;
+    /** Maintained with the bitmap so multi-slot allocation never scans it just to count free segments. */
+    private int dedicatedSegmentCount;
     private static final Segment[] NO_SEGMENTS = new Segment[0];
     private Segment[] segments;
     /**
@@ -956,6 +962,8 @@ abstract class AbstractOffHeapCache<K, V> extends AbstractCache<K, V> {
 
     // These objects can retain application data. All uses after construction hold the
     // lifecycle lock, so close can detach them under its exclusive hold after the last store call.
+    private final boolean usesJsonWriter;
+    private final boolean usesJsonReader;
     /** Serializer for non-raw values; defaults to Kryo (if available) or JSON when none is configured. */
     BiConsumer<? super V, ByteArrayOutputStream> serializer;
     /** Deserializer for non-raw values; defaults to Kryo (if available) or JSON when none is configured. */
@@ -1050,6 +1058,8 @@ abstract class AbstractOffHeapCache<K, V> extends AbstractCache<K, V> {
         this.vacatingFactor = vacatingFactor == 0f ? DEFAULT_VACATING_FACTOR : vacatingFactor;
         // Only paired defaults can use cache-specific encodings. Static method references
         // defer PlainCodec initialization until an operation actually invokes that callback.
+        usesJsonWriter = !KRYO_AVAILABLE && serializer == null;
+        usesJsonReader = !KRYO_AVAILABLE && deserializer == null;
         if ((serializer == null) != (deserializer == null)) {
             this.serializer = serializer == null ? PlainCodec::serialize : serializer;
             this.deserializer = deserializer == null ? PlainCodec::deserialize : deserializer;
@@ -1574,6 +1584,8 @@ abstract class AbstractOffHeapCache<K, V> extends AbstractCache<K, V> {
      * <p>An unchecked exception thrown by a custom serializer, by the {@code storeSelector}, or by
      * the {@link OffHeapStore} write is propagated, leaving any prior mapping unchanged. A failed store
      * write of a value that found no free memory also schedules a vacate pass, as a rejected one does.
+     * If submission fails, the store exception remains primary. Failures installing a successfully
+     * written value or retiring its predecessor do not schedule a pass.
      *
      * <p><b>Key requirements:</b> keys must implement {@code hashCode}, {@code equals}, and, for a
      * {@link Comparable} key, {@code compareTo} consistently and without throwing. The internal
@@ -1688,6 +1700,9 @@ abstract class AbstractOffHeapCache<K, V> extends AbstractCache<K, V> {
                 }
 
                 os = Objectory.createByteArrayOutputStream();
+                if (usesJsonWriter && !KryoFallback.isChecked()) {
+                    deferWarning(KRYO_FALLBACK_WARNING, null);
+                }
                 serializer.accept(value, os);
                 source = os.array();
                 bytesOffset = 0;
@@ -1776,17 +1791,8 @@ abstract class AbstractOffHeapCache<K, V> extends AbstractCache<K, V> {
                     Objectory.recycle(toRecycle);
                 }
 
-                try {
-                    if (putToDisk(key, type, bytes, effectiveLiveTime, effectiveMaxIdleTime, selectedStore == STORE_DISK_ONLY)) {
-                        return true;
-                    }
-                } catch (final Throwable e) {
-                    if (canBeStoredInMemory) {
-                        // Memory is as short as when the store rejects the value. Without a vacate pass,
-                        // a store that keeps throwing would leave a full region full and fail every put.
-                        CacheCleanup.collect(e, this::vacate);
-                    }
-                    throw e;
+                if (putToDisk(key, type, bytes, effectiveLiveTime, effectiveMaxIdleTime, selectedStore == STORE_DISK_ONLY)) {
+                    return true;
                 }
             }
 
@@ -1814,6 +1820,7 @@ abstract class AbstractOffHeapCache<K, V> extends AbstractCache<K, V> {
     private static final class PutState<T> extends CleanupState {
         Entry<T> installed;
         boolean storeWritten;
+        boolean storeWriteFailed;
         long writeMillis = -1L;
     }
 
@@ -1955,6 +1962,10 @@ abstract class AbstractOffHeapCache<K, V> extends AbstractCache<K, V> {
                 // Store bytes were written before an OOM/Error aborted Entry creation or install;
                 // remove them unless a disk mapping still owns the key.
                 CacheCleanup.collect(e, () -> removeStoreBytesAfterFailedPut(key));
+            } else if (state.storeWriteFailed && !diskOnly && canEverFitInMemory(size)) {
+                // Only a failed spill leaves memory pressure unresolved. Schedule outside compute,
+                // after releasing the bin lock and any prior disk entry's write lock.
+                vacateAfterStoreFailure(e);
             }
 
             throw e;
@@ -2026,7 +2037,12 @@ abstract class AbstractOffHeapCache<K, V> extends AbstractCache<K, V> {
      */
     private boolean timedStorePut(final K key, final byte[] bytes, final PutState<V> state) throws RuntimeException {
         final long startedAt = statsTimeOnDisk ? System.nanoTime() : 0L;
-        state.storeWritten = offHeapStore.put(key, bytes);
+        try {
+            state.storeWritten = offHeapStore.put(key, bytes);
+        } catch (final Throwable failure) {
+            state.storeWriteFailed = true;
+            throw failure;
+        }
 
         if (statsTimeOnDisk && state.storeWritten) {
             state.writeMillis = elapsedMillisSince(startedAt);
@@ -2401,6 +2417,7 @@ abstract class AbstractOffHeapCache<K, V> extends AbstractCache<K, V> {
         // A stats() call admitted before close may still be reading the segment table.
         synchronized (allocatorLock) {
             dedicatedSegments.clear();
+            dedicatedSegmentCount = 0;
             segments = NO_SEGMENTS;
             vacancyHeads = NO_SEGMENTS;
             vacancyTails = NO_SEGMENTS;
@@ -2894,6 +2911,11 @@ abstract class AbstractOffHeapCache<K, V> extends AbstractCache<K, V> {
     private void logCleanupWarning(final String message, final CleanupWarning warning) {
         boolean interrupted = warning.interrupted || Thread.currentThread().isInterrupted();
         try {
+            if (KRYO_FALLBACK_WARNING.equals(message)) {
+                // Class loading and the log appender can both call back into the cache.
+                KryoFallback.warnIfInstalled();
+                return;
+            }
             final String text = warning.count == 1 ? message : message + " (" + warning.count + " occurrences)";
             if (warning.cause == null) {
                 logger.warn(text);
@@ -3193,6 +3215,28 @@ abstract class AbstractOffHeapCache<K, V> extends AbstractCache<K, V> {
     }
 
     // ---------------------------------------------------------------------------------- vacate
+
+    /** A store can throw the same exception for every spill while the executor rejects each attempt anew. */
+    private void vacateAfterStoreFailure(final Throwable storeFailure) {
+        final Throwable schedulingFailure = CacheCleanup.collect(null, this::vacate);
+        if (storeFailure instanceof InterruptedException && !Thread.currentThread().isInterrupted()) {
+            Thread.currentThread().interrupt();
+        }
+        if (schedulingFailure == null || schedulingFailure == storeFailure) {
+            return;
+        }
+
+        // Keep one diagnostic per failure type on the shared exception. Always try submission
+        // first so a recovered executor can reclaim memory on the very next spill.
+        synchronized (storeFailure) {
+            for (final Throwable recorded : storeFailure.getSuppressed()) {
+                if (recorded.getClass() == schedulingFailure.getClass()) {
+                    return;
+                }
+            }
+            storeFailure.addSuppressed(schedulingFailure);
+        }
+    }
 
     /**
      * Schedules an asynchronous vacate pass that first removes the expired memory-resident entries,
@@ -3537,7 +3581,7 @@ abstract class AbstractOffHeapCache<K, V> extends AbstractCache<K, V> {
      */
     private boolean canAllocateSlotsLocked(final int chunkCount, final int lastSlotSize) {
         final int slotsPerSegment = SEGMENT_SIZE / maxBlockSize;
-        long wholeSegments = segments.length - dedicatedSegments.cardinality() + emptyDedicatedSegmentCount;
+        long wholeSegments = segments.length - dedicatedSegmentCount + emptyDedicatedSegmentCount;
         long needed = chunkCount;
 
         // Empty segments stay behind all partially used ones in a vacancy list, so an empty head
@@ -3677,6 +3721,7 @@ abstract class AbstractOffHeapCache<K, V> extends AbstractCache<K, V> {
         // keeps at least one word, and dedicatedSegments is pre-sized.
         segment.slotBits.set(0);
         dedicatedSegments.set(segmentIndex);
+        dedicatedSegmentCount++;
         nextFreeSegmentHint = segmentIndex + 1;
         segment.slotSize = slotSize;
         segment.slotCount = slotCount;
@@ -3869,6 +3914,7 @@ abstract class AbstractOffHeapCache<K, V> extends AbstractCache<K, V> {
             while ((segment = vacancyTails[classIndex]) != null && segment.used == 0) {
                 unlinkVacancy(classIndex, segment);
                 dedicatedSegments.clear(segment.index);
+                dedicatedSegmentCount--;
                 segment.slotSize = 0;
                 segment.slotCount = 0;
                 segment.nextFreeSlotHint = 0;
@@ -3888,7 +3934,7 @@ abstract class AbstractOffHeapCache<K, V> extends AbstractCache<K, V> {
         int count = 0;
 
         synchronized (allocatorLock) {
-            final int cardinality = dedicatedSegments.cardinality();
+            final int cardinality = dedicatedSegmentCount;
             if (cardinality == 0) {
                 return Map.of();
             }
@@ -4120,6 +4166,9 @@ abstract class AbstractOffHeapCache<K, V> extends AbstractCache<K, V> {
             // memory on every read based on that shared implementation superclass.
             value = (V) ByteBufferType.valueOf(bytes);
         } else {
+            if (usesJsonReader && !KryoFallback.isChecked()) {
+                deferWarning(KRYO_FALLBACK_WARNING, null);
+            }
             value = deserializer.apply(bytes, type);
         }
 

@@ -332,12 +332,13 @@ interface LegacySpyMemcachedAsyncApi<T> {
  * retrieving the result, depending on the transcoder. In particular, this class wraps
  * spymemcached's otherwise effectively-unbounded bulk-get {@code Future#get()} so a written
  * request to an unresponsive server cannot pin the caller indefinitely.
- * For a single-key future, spymemcached treats any expired wait, including a caller-timed
- * {@code get(timeout, unit)}, as the operation's own timeout: the future completes, a request not
- * yet written is never sent (one already sent may still take effect), every later {@code get}
- * throws {@link ExecutionException} with a timeout cause, and {@code cancel} returns {@code false}.
- * If a reply that arrived at the same moment was already returned to another caller, later
- * {@code get} calls return that reply instead. A caller-timed wait leaves bulk-get and flush futures pending.
+ * For a single-key future, spymemcached treats an expired wait, including a caller-timed
+ * {@code get(timeout, unit)}, as the operation's own timeout. The future completes and
+ * {@code cancel} returns {@code false}. An unsent request is skipped, but one already sent may
+ * still take effect. The caller whose wait expired sees its timeout. If a concurrent caller
+ * already reported a reply or a failure, later calls see that outcome. Otherwise later calls
+ * and any still decoding the reply throw {@link ExecutionException} with a timeout cause.
+ * A caller-timed wait leaves bulk-get and flush futures pending.
  *
  * <p><b>Cancellation:</b> cancelling a returned future stops its request only where it has not
  * been written to a server yet; {@code cancel} nevertheless returns {@code true} whenever it leaves
@@ -503,10 +504,9 @@ public class SpyMemcached<T> extends AbstractDistributedCacheClient<T> implement
 
     /**
      * Creates a new {@code SpyMemcached} instance with the specified operation timeout.
-     * The timeout applies to all cache operations (get, put, remove, etc.). If Kryo is available
-     * on the classpath (checked via {@link ParserFactory#isKryoParserAvailable()}), it is used
-     * for object serialization via {@link KryoTranscoder}; otherwise the default SpyMemcached
-     * serialization mechanism is used.
+     * The timeout applies to all cache operations (get, put, remove, etc.). If Kryo can initialize
+     * ({@link ParserFactory#isKryoParserAvailable()}), this client uses {@link KryoTranscoder}.
+     * If Kryo is absent or initialization fails, it uses spymemcached's {@link SerializingTranscoder}.
      *
      * <p><b>Usage Examples:</b>
      * <pre>{@code
@@ -569,8 +569,9 @@ public class SpyMemcached<T> extends AbstractDistributedCacheClient<T> implement
 
     /**
      * Creates a client with explicit routing policy and optional custom {@link Transcoder}.
-     * When {@code transcoder} is {@code null}, a {@link KryoTranscoder} is installed if Kryo is
-     * available on the classpath; otherwise spymemcached's default {@link SerializingTranscoder} is used.
+     * When {@code transcoder} is {@code null}, a {@link KryoTranscoder} is installed only if
+     * {@link ParserFactory#isKryoParserAvailable()} returns {@code true}. If Kryo is missing or
+     * cannot initialize, spymemcached's default {@link SerializingTranscoder} is used.
      * A custom transcoder can be called concurrently. Keep {@link Transcoder#getMaxSize()} and
      * {@link Transcoder#asyncDecode(CachedData)} fast because the driver's I/O thread calls them.
      * A payload above that limit or an exception preparing the decoder fails the
@@ -1148,8 +1149,8 @@ public class SpyMemcached<T> extends AbstractDistributedCacheClient<T> implement
         private ExecutionException failure;
         /** The timeout wait failure of a {@link #TIMED_OUT} decision; written before the decision is published. */
         private Exception timeoutCause;
-        /** The first outcome a {@code get} reported for a single-key operation; guarded by this object's monitor. */
-        private Outcome<R> reported;
+        /** First single-key outcome, published under this object's monitor and read without blocking. */
+        private volatile Outcome<R> reported;
 
         CancellationContractFuture(final Future<R> delegate) {
             this(delegate, null);
@@ -1175,22 +1176,38 @@ public class SpyMemcached<T> extends AbstractDistributedCacheClient<T> implement
          * @throws ExecutionException if a failure was reported first
          */
         private R firstOutcome(final R value, final ExecutionException failure) throws ExecutionException {
-            Outcome<R> first = new Outcome<>(value, failure);
-            if (!isBulkRead(delegate)) {
-                synchronized (this) {
-                    if (reported == null) {
-                        reported = first;
-                    }
-                    first = reported;
+            if (isBulkRead(delegate)) {
+                if (failure != null) {
+                    throw failure;
                 }
+                return value;
             }
-            if (first.failure != null) {
-                throw first.failure;
+
+            return recordOutcome(value, failure).result();
+        }
+
+        private synchronized Outcome<R> recordOutcome(final R value, final ExecutionException failure) {
+            if (reported == null) {
+                reported = new Outcome<>(value, failure);
             }
-            return first.value;
+            return reported;
+        }
+
+        private void recordTimeout(final TimeoutException timeout) {
+            // The expiring caller keeps its own timeout. A decoder that already passed the
+            // driver's timeout check must still observe it if no reply was reported first.
+            if (!isBulkRead(delegate)) {
+                recordOutcome(null, new ExecutionException(timeout));
+            }
         }
 
         private record Outcome<V>(V value, ExecutionException failure) {
+            V result() throws ExecutionException {
+                if (failure != null) {
+                    throw failure;
+                }
+                return value;
+            }
         }
 
         /**
@@ -1355,6 +1372,10 @@ public class SpyMemcached<T> extends AbstractDistributedCacheClient<T> implement
         @Override
         public R get() throws InterruptedException, ExecutionException, CancellationException {
             throwIfDecided(decisionNow());
+            final Outcome<R> previous = reported;
+            if (previous != null) {
+                return previous.result();
+            }
 
             final R result;
 
@@ -1367,6 +1388,9 @@ public class SpyMemcached<T> extends AbstractDistributedCacheClient<T> implement
                 // OperationFuture.get() wraps a timeout in RuntimeException. Wait for any concurrent
                 // decision in progress so cancel() winning the race is observed consistently.
                 throwIfDecided(awaitDecision());
+                if (e.getCause() instanceof final TimeoutException timeout) {
+                    recordTimeout(timeout);
+                }
                 throw e;
             }
 
@@ -1375,11 +1399,10 @@ public class SpyMemcached<T> extends AbstractDistributedCacheClient<T> implement
         }
 
         /**
-         * Waits using the caller-supplied timeout. For a single-key operation spymemcached treats an
-         * expired wait as the operation's own timeout: the future completes, a request not yet written
-         * is never sent, and every later {@code get} throws an {@link ExecutionException} with a
-         * timeout cause. A bulk read stays pending. An outcome another call decided meanwhile (a
-         * cancellation or a failure) is reported instead of this wait's own expiry.
+         * Waits using the caller-supplied timeout. For single-key operations an expired wait
+         * completes the future. Later calls report the timeout as an {@link ExecutionException}
+         * unless another caller reported a reply or failure first. A bulk read stays pending.
+         * An explicit cancellation or bulk failure decided meanwhile overrides the wait's expiry.
          *
          * @param timeout the maximum wait in {@code unit}
          * @param unit the timeout unit
@@ -1399,6 +1422,10 @@ public class SpyMemcached<T> extends AbstractDistributedCacheClient<T> implement
             final long startNanos = System.nanoTime();
 
             throwIfDecided(decisionNow());
+            final Outcome<R> previous = reported;
+            if (previous != null) {
+                return previous.result();
+            }
 
             final R result;
 
@@ -1418,6 +1445,7 @@ public class SpyMemcached<T> extends AbstractDistributedCacheClient<T> implement
                     throwIfDecided(current); // an explicit cancellation or a failure is the outcome
                 }
 
+                recordTimeout(e);
                 throw e;
             }
 
@@ -1609,9 +1637,8 @@ public class SpyMemcached<T> extends AbstractDistributedCacheClient<T> implement
      * User admin = loadAdminUser();
      * cache.put("user:admin", admin, 0);   // liveTime 0 -> 0s ("no expiration"); returns true on success
      *
-     * // A null value is accepted when the Kryo transcoder is active (Kryo on the classpath, the
-     * // default for this wrapper); when the stock SerializingTranscoder is active, the wrapper
-     * // rejects a null value with IllegalArgumentException. A null key is always rejected.
+     * // KryoTranscoder accepts null. If Kryo is missing or cannot initialize, the stock
+     * // SerializingTranscoder fallback rejects null values. A null key is always rejected.
      * cache.put("maybe-null", null, 60000); // returns true on success; stores a null value
      *
      * // Updating existing value
@@ -1625,10 +1652,9 @@ public class SpyMemcached<T> extends AbstractDistributedCacheClient<T> implement
      * }</pre>
      *
      * @param key the cache key with which the specified value is to be associated; must not be {@code null}
-     * @param value the value to cache; may be {@code null} when the Kryo transcoder is active
-     *              (the default with Kryo on the classpath). With the stock spymemcached
-     *              {@code SerializingTranscoder} (Kryo absent), a {@code null} value throws
-     *              {@code IllegalArgumentException}
+     * @param value the value to cache. {@link KryoTranscoder} accepts {@code null}. If Kryo is absent
+     *              or cannot initialize, the stock {@link SerializingTranscoder} fallback rejects
+     *              {@code null} with {@code IllegalArgumentException}. A custom transcoder defines its own policy
      * @param liveTime the time-to-live in milliseconds ({@code 0} or negative means no expiration); a
      *                 positive value is converted to seconds, rounded up if not exact; values over 30
      *                 days are stored as an absolute expiration timestamp. A TTL whose absolute
@@ -1686,10 +1712,9 @@ public class SpyMemcached<T> extends AbstractDistributedCacheClient<T> implement
      * }</pre>
      *
      * @param key the cache key with which the specified value is to be associated; must not be {@code null}
-     * @param value the value to cache; may be {@code null} when the Kryo transcoder is active
-     *              (the default with Kryo on the classpath). With the stock spymemcached
-     *              {@code SerializingTranscoder} (Kryo absent), a {@code null} value throws
-     *              {@code IllegalArgumentException}
+     * @param value the value to cache. {@link KryoTranscoder} accepts {@code null}. If Kryo is absent
+     *              or cannot initialize, the stock {@link SerializingTranscoder} fallback rejects
+     *              {@code null} with {@code IllegalArgumentException}. A custom transcoder defines its own policy
      * @param liveTime the time-to-live in milliseconds ({@code 0} or negative means no expiration); a
      *                 positive value is converted to seconds, rounded up if not exact; values over 30
      *                 days are stored as an absolute expiration timestamp. A TTL whose absolute
@@ -1774,10 +1799,9 @@ public class SpyMemcached<T> extends AbstractDistributedCacheClient<T> implement
      * }</pre>
      *
      * @param key the cache key with which the specified value is to be associated; must not be {@code null}
-     * @param value the value to cache; may be {@code null} when the Kryo transcoder is active
-     *              (the default with Kryo on the classpath). With the stock spymemcached
-     *              {@code SerializingTranscoder} (Kryo absent), a {@code null} value throws
-     *              {@code IllegalArgumentException}
+     * @param value the value to cache. {@link KryoTranscoder} accepts {@code null}. If Kryo is absent
+     *              or cannot initialize, the stock {@link SerializingTranscoder} fallback rejects
+     *              {@code null} with {@code IllegalArgumentException}. A custom transcoder defines its own policy
      * @param liveTime the time-to-live in milliseconds ({@code 0} or negative means no expiration); a
      *                 positive value is converted to seconds, rounded up if not exact; values over 30
      *                 days are stored as an absolute expiration timestamp. A TTL whose absolute
@@ -1836,10 +1860,9 @@ public class SpyMemcached<T> extends AbstractDistributedCacheClient<T> implement
      * }</pre>
      *
      * @param key the cache key with which the specified value is to be associated; must not be {@code null}
-     * @param value the value to cache; may be {@code null} when the Kryo transcoder is active
-     *              (the default with Kryo on the classpath). With the stock spymemcached
-     *              {@code SerializingTranscoder} (Kryo absent), a {@code null} value throws
-     *              {@code IllegalArgumentException}
+     * @param value the value to cache. {@link KryoTranscoder} accepts {@code null}. If Kryo is absent
+     *              or cannot initialize, the stock {@link SerializingTranscoder} fallback rejects
+     *              {@code null} with {@code IllegalArgumentException}. A custom transcoder defines its own policy
      * @param liveTime the time-to-live in milliseconds ({@code 0} or negative means no expiration); a
      *                 positive value is converted to seconds, rounded up if not exact; values over 30
      *                 days are stored as an absolute expiration timestamp. A TTL whose absolute
@@ -1896,10 +1919,9 @@ public class SpyMemcached<T> extends AbstractDistributedCacheClient<T> implement
      * }</pre>
      *
      * @param key the cache key with which the specified value is to be associated; must not be {@code null}
-     * @param value the value to cache; may be {@code null} when the Kryo transcoder is active
-     *              (the default with Kryo on the classpath). With the stock spymemcached
-     *              {@code SerializingTranscoder} (Kryo absent), a {@code null} value throws
-     *              {@code IllegalArgumentException}
+     * @param value the value to cache. {@link KryoTranscoder} accepts {@code null}. If Kryo is absent
+     *              or cannot initialize, the stock {@link SerializingTranscoder} fallback rejects
+     *              {@code null} with {@code IllegalArgumentException}. A custom transcoder defines its own policy
      * @param liveTime the time-to-live in milliseconds ({@code 0} or negative means no expiration); a
      *                 positive value is converted to seconds, rounded up if not exact; values over 30
      *                 days are stored as an absolute expiration timestamp. A TTL whose absolute
@@ -1954,10 +1976,9 @@ public class SpyMemcached<T> extends AbstractDistributedCacheClient<T> implement
      * }</pre>
      *
      * @param key the cache key with which the specified value is to be associated; must not be {@code null}
-     * @param value the value to cache; may be {@code null} when the Kryo transcoder is active
-     *              (the default with Kryo on the classpath). With the stock spymemcached
-     *              {@code SerializingTranscoder} (Kryo absent), a {@code null} value throws
-     *              {@code IllegalArgumentException}
+     * @param value the value to cache. {@link KryoTranscoder} accepts {@code null}. If Kryo is absent
+     *              or cannot initialize, the stock {@link SerializingTranscoder} fallback rejects
+     *              {@code null} with {@code IllegalArgumentException}. A custom transcoder defines its own policy
      * @param liveTime the time-to-live in milliseconds ({@code 0} or negative means no expiration); a
      *                 positive value is converted to seconds, rounded up if not exact; values over 30
      *                 days are stored as an absolute expiration timestamp. A TTL whose absolute
@@ -4311,9 +4332,9 @@ public class SpyMemcached<T> extends AbstractDistributedCacheClient<T> implement
      * driver's WRITE_QUEUED branch, so restore its response slot before resending it.
      * Otherwise the next operation can consume the retry's reply and a failed ADD can appear to succeed.
      *
-     * <p>The driver also moves every request to an unbounded write queue, but discards abandoned ones
-     * only when it next writes. Drop them during an outage too, or their payloads accumulate until
-     * the server returns.
+     * <p>The driver's unbounded write queue can grow during an outage or while a connected socket
+     * stops accepting bytes. Reclaim abandoned requests in either case. On a live connection the
+     * current frame must finish, even after cancellation, to preserve framing and reply order.
      */
     private static final class ResendingNode implements MemcachedNode {
         private interface LocalMethods {
@@ -4327,20 +4348,31 @@ public class SpyMemcached<T> extends AbstractDistributedCacheClient<T> implement
         @Delegate(excludes = LocalMethods.class)
         private final MemcachedNode delegate;
         private final BlockingQueue<Operation> replies;
+        private final BlockingQueue<Operation> writes;
         private final long timeoutMillis;
-        private boolean resuming; // The selector thread owns both the write queue and this flag.
+        // Only the selector thread drains the write queue and updates this state.
+        private boolean resuming;
+        private int nextSweepSize;
+        private long lastSweepNanos;
 
-        ResendingNode(final MemcachedNode delegate, final BlockingQueue<Operation> replies, final long timeoutMillis) {
+        ResendingNode(final MemcachedNode delegate, final BlockingQueue<Operation> replies, final BlockingQueue<Operation> writes, final long timeoutMillis) {
             this.delegate = delegate;
             this.replies = replies;
+            this.writes = writes;
             this.timeoutMillis = timeoutMillis;
         }
 
         @Override
         public void copyInputQueue() {
+            final boolean backedUp = !writes.isEmpty() || delegate.getBytesRemainingToWrite() > 0;
             delegate.copyInputQueue();
             if (delegate.isActive()) {
-                return; // The write path discards abandoned requests, and the head can be partly sent.
+                if (backedUp && !writes.isEmpty()) {
+                    pruneStalledWrites();
+                } else {
+                    nextSweepSize = 0;
+                }
+                return;
             }
 
             // Requests arrive in age order, so checking the head is enough to bound the queue. The
@@ -4348,9 +4380,30 @@ public class SpyMemcached<T> extends AbstractDistributedCacheClient<T> implement
             // caller waiting for the full timeout still reports its own expiry. The clamped operation
             // timeout leaves room for the doubling in the driver's conversion to nanoseconds.
             Operation head = delegate.getCurrentWriteOp();
-            while (head != null && (head.isCancelled() || head.isTimedOut(2 * timeoutMillis))) {
+            while (head != null && abandoned(head)) {
                 discardCurrentWrite(head);
                 head = delegate.getCurrentWriteOp();
+            }
+        }
+
+        private void pruneStalledWrites() {
+            final long now = System.nanoTime();
+            // A live head can hide abandoned requests. For a large live backlog, sweep only
+            // on doubling or periodically so individual arrivals do not cause quadratic work.
+            if (writes.size() < nextSweepSize && now - lastSweepNanos < TimeUnit.MILLISECONDS.toNanos(Math.min(timeoutMillis, 100))) {
+                return;
+            }
+
+            writes.removeIf(op -> op.getState() == OperationState.WRITE_QUEUED && abandoned(op));
+            lastSweepNanos = now;
+            final int remaining = writes.size();
+            nextSweepSize = remaining <= 16 ? 0 : (int) Math.min(Integer.MAX_VALUE, 2L * remaining);
+        }
+
+        private boolean abandoned(final Operation op) {
+            synchronized (op) {
+                // The driver's age check can rerun timeout callbacks even for an expired operation.
+                return op.isCancelled() || op.isTimedOut() || op.isTimedOut(2 * timeoutMillis);
             }
         }
 
@@ -4450,9 +4503,10 @@ public class SpyMemcached<T> extends AbstractDistributedCacheClient<T> implement
         public MemcachedNode createMemcachedNode(final SocketAddress address, final SocketChannel channel, final int bufferSize) {
             // Use the same queues and limits as DefaultConnectionFactory's ASCII node.
             final BlockingQueue<Operation> replies = createReadOperationQueue();
-            final MemcachedNode node = new AsciiMemcachedNodeImpl(address, channel, bufferSize, replies, createWriteOperationQueue(), createOperationQueue(),
+            final BlockingQueue<Operation> writes = createWriteOperationQueue();
+            final MemcachedNode node = new AsciiMemcachedNodeImpl(address, channel, bufferSize, replies, writes, createOperationQueue(),
                     getOpQueueMaxBlockTime(), getOperationTimeout(), getAuthWaitTime(), this);
-            return new ResendingNode(node, replies, effectiveTimeout);
+            return new ResendingNode(node, replies, writes, effectiveTimeout);
         }
 
         @Override

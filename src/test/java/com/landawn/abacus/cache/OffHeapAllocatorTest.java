@@ -63,6 +63,30 @@ class OffHeapAllocatorTest {
     // Allocation and reuse
 
     @Test
+    void multiSlotPreflightDoesNotScanTheDedicatedSegmentBitmap() throws Exception {
+        for (final boolean foreignMemory : new boolean[] { false, true }) {
+            final Map<String, byte[]> disk = new ConcurrentHashMap<>();
+            final AbstractOffHeapCache<String, byte[]> cache = newCache(foreignMemory, 2, 1024, store(disk));
+            try {
+                final FailingBitSet dedicated = installFailingBitSet(cache, "dedicatedSegments");
+                assertTrue(cache.put("first", new byte[2048]));
+                assertTrue(cache.put("tail", new byte[1024 + 64]));
+                assertTrue(cache.put("spill", new byte[1024 + 128]));
+                assertTrue(disk.containsKey("spill"));
+                cache.remove("tail");
+                assertTrue(cache.put("spill", new byte[1024 + 128]));
+                assertTrue(disk.isEmpty());
+                cache.clear();
+                assertTrue(cache.put("full", new byte[2 * SEGMENT_SIZE]));
+                assertTrue(disk.isEmpty());
+                assertEquals(0, dedicated.cardinalityCalls, "allocation must not count every word in the bitmap");
+            } finally {
+                cache.close();
+            }
+        }
+    }
+
+    @Test
     void insufficientPartialSegmentsSkipDoomedReservationsButExactFitsStillSucceed() throws Exception {
         for (final boolean foreignMemory : new boolean[] { false, true }) {
             final Map<String, byte[]> disk = new ConcurrentHashMap<>();
@@ -895,6 +919,13 @@ class OffHeapAllocatorTest {
         int failOnClearCall;
         int nextClearBitCalls;
         int clearCalls;
+        int cardinalityCalls;
+
+        @Override
+        public int cardinality() {
+            cardinalityCalls++;
+            return super.cardinality();
+        }
 
         FailingBitSet(final BitSet source) {
             super(Math.max(1, source.size()));

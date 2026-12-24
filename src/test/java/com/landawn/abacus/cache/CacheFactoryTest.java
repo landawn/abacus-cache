@@ -1370,6 +1370,38 @@ class CacheFactoryTest {
             }
         }
 
+        @ParameterizedTest
+        @ValueSource(booleans = { true, false })
+        void repeatedLinkageErrorsDoNotAccumulateOnACachedLoaderMiss(final boolean reuseError) {
+            final ClassNotFoundException miss = new ClassNotFoundException("shared miss");
+            final UnsupportedClassVersionError shared = new UnsupportedClassVersionError("unsupported version");
+            final ClassLoader previous = Thread.currentThread().getContextClassLoader();
+            try {
+                Thread.currentThread().setContextClassLoader(new ClassLoader(null) {
+                    @Override
+                    protected Class<?> findClass(final String name) throws ClassNotFoundException {
+                        if (name.equals("missing.application.Outer$Inner")) {
+                            throw reuseError ? shared : new UnsupportedClassVersionError("unsupported version");
+                        }
+                        throw miss;
+                    }
+                });
+                for (int i = 0; i < 10; i++) {
+                    final IllegalArgumentException failure = assertThrows(IllegalArgumentException.class,
+                            () -> CacheFactory.createCache("missing.application.Outer.Inner()"));
+                    final Throwable lookup = failure.getCause().getSuppressed()[0];
+                    assertEquals(1, lookup.getSuppressed().length);
+                    assertTrue(lookup.getSuppressed()[0].getCause() instanceof UnsupportedClassVersionError);
+                    if (reuseError) {
+                        assertSame(shared, lookup.getSuppressed()[0].getCause());
+                    }
+                }
+                assertEquals(0, miss.getSuppressed().length, "the loader may retain this exception for its entire lifetime");
+            } finally {
+                Thread.currentThread().setContextClassLoader(previous);
+            }
+        }
+
         @Test
         void repeatedNestedLookupRetainsEachSharedLoaderFailureOnce() {
             final ClassNotFoundException primary = new ClassNotFoundException("missing provider");
@@ -1385,8 +1417,10 @@ class CacheFactoryTest {
                 for (int i = 0; i < 2; i++) {
                     final IllegalArgumentException failure = assertThrows(IllegalArgumentException.class,
                             () -> CacheFactory.createCache("missing.app.Outer.Inner()"));
-                    assertSame(primary, failure.getCause().getSuppressed()[0]);
-                    assertEquals(List.of(alternate), List.of(primary.getSuppressed()));
+                    final Throwable lookup = failure.getCause().getSuppressed()[0];
+                    assertSame(primary, lookup.getCause());
+                    assertEquals(List.of(alternate), List.of(lookup.getSuppressed()));
+                    assertEquals(0, primary.getSuppressed().length);
                 }
             } finally {
                 Thread.currentThread().setContextClassLoader(previous);

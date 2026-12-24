@@ -678,10 +678,14 @@ class JRedisClusterTest {
         return s.getBytes(StandardCharsets.UTF_8);
     }
 
-    @Test
-    void customClientAndPoolConfigConstructorForwardsConfigsAndValidatesNulls() {
+    @ParameterizedTest
+    @ValueSource(booleans = { false, true })
+    void customClientAndPoolConfigConstructorForwardsConfigsAndValidatesNulls(final boolean blockWhenExhausted) {
         final redis.clients.jedis.JedisClientConfig clientConfig = redis.clients.jedis.DefaultJedisClientConfig.builder().timeoutMillis(300).build();
         final org.apache.commons.pool2.impl.GenericObjectPoolConfig<redis.clients.jedis.Connection> poolConfig = AbstractJedisCacheClient.buildPoolConfig(300L);
+        // A negative wait only means unlimited waiting when blocking is enabled.
+        poolConfig.setMaxWait(Duration.ofMillis(-1));
+        poolConfig.setBlockWhenExhausted(blockWhenExhausted);
 
         assertThrows(IllegalArgumentException.class, () -> new JRedisCluster<>("127.0.0.1:7000", null, poolConfig));
         assertThrows(IllegalArgumentException.class, () -> new JRedisCluster<>("127.0.0.1:7000", clientConfig, null));
@@ -696,6 +700,8 @@ class JRedisClusterTest {
             try {
                 verify(builder).clientConfig(clientConfig);
                 verify(builder).poolConfig(poolConfig);
+                assertEquals(blockWhenExhausted, poolConfig.getBlockWhenExhausted());
+                assertEquals(Duration.ofMillis(-1), poolConfig.getMaxWaitDuration());
             } finally {
                 local.disconnect();
             }

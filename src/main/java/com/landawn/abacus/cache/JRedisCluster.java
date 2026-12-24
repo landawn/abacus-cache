@@ -242,7 +242,8 @@ public class JRedisCluster<T> extends AbstractJedisCacheClient<T> {
      *                  (ports in {@code [1, 65535]}); must not be {@code null}, empty, or blank
      * @param clientConfig the Jedis client configuration (timeouts, credentials, TLS, etc.); must not be {@code null}
      * @param poolConfig the commons-pool2 configuration applied to each node's connection pool; must not be {@code null}.
-     *                   Unless {@code maxWait} is set, commands wait without limit when a pool is exhausted
+     *                   When exhausted, the pool fails immediately if {@code blockWhenExhausted} is {@code false}.
+     *                   Otherwise it waits up to {@code maxWait}, indefinitely for a negative duration (the pool default)
      * @throws IllegalArgumentException if {@code serverUrl} is blank or malformed, or if {@code clientConfig} or {@code poolConfig} is {@code null}
      * @throws IllegalStateException if the optional Kryo dependency is not on the classpath or cannot be initialized
      * @throws RuntimeException if seed resolution, initial topology discovery, or client construction fails

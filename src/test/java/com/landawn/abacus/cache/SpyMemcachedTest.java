@@ -147,6 +147,11 @@ class SpyMemcachedTest {
                 assertEquals(1234, factory.get().getOperationTimeout());
                 assertTrue(kryoAvailable ? factory.get().getDefaultTranscoder() instanceof KryoTranscoder
                         : factory.get().getDefaultTranscoder() instanceof SerializingTranscoder);
+                if (!kryoAvailable) {
+                    // Kryo is installed in this test JVM, but the availability check also requires initialization.
+                    when(construction.constructed().getFirst().getTranscoder()).thenReturn(factory.get().getDefaultTranscoder());
+                    assertThrows(IllegalArgumentException.class, () -> local.asyncPut("null", null, 0));
+                }
             } finally {
                 local.disconnect();
             }

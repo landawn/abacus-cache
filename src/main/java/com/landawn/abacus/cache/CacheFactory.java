@@ -774,14 +774,18 @@ public final class CacheFactory {
      * @param className the binary or canonical class name
      * @param classLoader the class loader to use
      * @return the resolved, uninitialized class
-     * @throws ClassNotFoundException if no spelling of {@code className} can be loaded; this is the
-     *         failure for the name exactly as given, with the {@code LinkageError}-backed failures
-     *         of the alternate spellings attached as suppressed exceptions
+     * @throws ClassNotFoundException if no spelling can be loaded. The cause is the exact-name
+     *         failure. Alternate spellings that found an unloadable class are reported as suppressed
+     *         exceptions on this lookup's exception.
      */
     private static Class<?> forNameWithoutInitializing(final String className, final ClassLoader classLoader) throws ClassNotFoundException {
         try {
-            return loadWithoutInitializing(className, classLoader);
-        } catch (final ClassNotFoundException e) {
+            return Class.forName(className, false, classLoader);
+        } catch (final ClassNotFoundException | LinkageError e) {
+            // A loader may cache its exception. Keep all diagnostics on a per-lookup wrapper so
+            // retries and the context loader never append failures to a long-lived throwable.
+            final ClassNotFoundException failure = new ClassNotFoundException(className, e);
+
             // Class.forName accepts only binary names, but the DSL accepted the canonical spelling of a
             // nested class while resolution went through ClassUtil.forName, and TypeAttrParser itself
             // normalizes "Owner<...>.Member" to the dotted "Owner.Member". Retry with the rightmost
@@ -791,44 +795,20 @@ public final class CacheFactory {
                 binaryName.setCharAt(dot, '$');
 
                 try {
-                    return loadWithoutInitializing(binaryName.toString(), classLoader);
+                    return Class.forName(binaryName.toString(), false, classLoader);
+                } catch (final LinkageError linkage) {
+                    // A wrong-case file name, missing superclass or unsupported class version
+                    // can affect just this spelling. Still try the other names and loader.
+                    failure.addSuppressed(new ClassNotFoundException(binaryName.toString(), linkage));
                 } catch (final ClassNotFoundException retryFailure) {
-                    // Try the next enclosing level. A plain miss is expected for every wrong spelling,
-                    // but a converted LinkageError (which carries a cause) means this spelling
-                    // found a class file that could not be loaded. A custom loader can reuse a
-                    // failure for several spellings and across subsequent calls.
-                    if (retryFailure.getCause() != null) {
-                        CacheCleanup.suppressOnce(e, retryFailure);
+                    // A custom loader may attach details or reuse one miss for multiple spellings.
+                    if (retryFailure != e && retryFailure.getCause() != null) {
+                        CacheCleanup.suppressOnce(failure, retryFailure);
                     }
                 }
             }
 
-            throw e;
-        }
-    }
-
-    /**
-     * {@code Class.forName(className, false, classLoader)} that also reports a
-     * {@link LinkageError} as a {@link ClassNotFoundException}.
-     *
-     * @param className the binary class name
-     * @param classLoader the class loader to use
-     * @return the resolved, uninitialized class
-     * @throws ClassNotFoundException if the class cannot be found, or its class file cannot be defined
-     *         under {@code className} (the {@code LinkageError} is the cause)
-     */
-    private static Class<?> loadWithoutInitializing(final String className, final ClassLoader classLoader) throws ClassNotFoundException {
-        try {
-            return Class.forName(className, false, classLoader);
-        } catch (final LinkageError e) {
-            // On a case-insensitive file system a name that differs only in case (e.g. "mycache")
-            // finds MyCache.class, which the loader then rejects with "NoClassDefFoundError (wrong
-            // name: ...)"; a class whose superclass is not visible to this loader fails the same way,
-            // and one compiled for a newer Java release fails with UnsupportedClassVersionError.
-            // In every case the class cannot be loaded under this name here. Letting the Error escape
-            // would skip the remaining spellings and the context-classloader fallback, and would
-            // bypass the documented IllegalArgumentException.
-            throw new ClassNotFoundException(className, e);
+            throw failure;
         }
     }
 

@@ -2155,6 +2155,75 @@ class SpyMemcachedBatchTest {
         assertFalse(node.hasReadOp());
     }
 
+    @ParameterizedTest
+    @CsvSource({ "true,false", "true,true", "false,false", "false,true" })
+    void stalledSocketDropsAbandonedWritesWithoutTruncatingTheCurrentFrame(final boolean partialFrame, final boolean cancelFirst) throws Exception {
+        client.disconnect();
+        createTwoNodeClient(60_000, new SerializingTranscoder());
+        final SocketChannel channel = mock(SocketChannel.class);
+        when(channel.isConnected()).thenReturn(true);
+        final MemcachedNode node = connectionFactory.createMemcachedNode(new InetSocketAddress("127.0.0.1", 11211), channel, 128);
+        node.connected();
+        final List<Operation> requests = new ArrayList<>();
+        doAnswer(call -> {
+            final Operation request = call.getArgument(1);
+            request.setHandlingNode(node);
+            request.initialize();
+            node.addOp(request);
+            requests.add(request);
+            return null;
+        }).when(connection).enqueueOperation(any(), any());
+
+        final Future<Boolean> first = client.asyncPut("first", new byte[partialFrame ? 512 : 16], 0);
+        final Operation firstOp = requests.getFirst();
+        final ByteBuffer expected = ByteBuffer.allocate(1024).put(firstOp.getBuffer().duplicate());
+        node.copyInputQueue();
+        node.fillWriteBuffer(false);
+        assertEquals(0, node.writeSome()); // Connected, but the socket cannot accept even one more byte.
+        assertTrue(node.isActive());
+        assertEquals(partialFrame ? OperationState.WRITING : OperationState.READING, firstOp.getState());
+        if (cancelFirst) {
+            assertTrue(first.cancel(false));
+        }
+
+        final Future<Boolean> second = client.asyncAdd("live", "owner", 0);
+        final Operation live = requests.getLast();
+        expected.put(live.getBuffer().duplicate()).flip();
+        for (int i = 0; i < 100; i++) {
+            assertTrue(client.asyncPut("cancelled" + i, new byte[1024], 0).cancel(false));
+            node.copyInputQueue();
+        }
+        final Future<Boolean> expired = client.asyncPut("forgotten", "v", 0);
+        age(requests.getLast(), 150);
+        final Future<Boolean> timedOut = client.asyncRemove("timeout");
+        assertThrows(TimeoutException.class, () -> timedOut.get(0, TimeUnit.NANOSECONDS));
+        node.copyInputQueue();
+        assertTrue(expired.isDone(), "the stalled queue must expire unsent requests without waiting for a write");
+        assertInstanceOf(TimeoutException.class, assertThrows(ExecutionException.class, expired::get).getCause());
+        assertSame(partialFrame ? firstOp : live, node.getCurrentWriteOp());
+        final var writes = node.getClass().getDeclaredField("writes");
+        writes.setAccessible(true);
+        assertEquals(partialFrame ? List.of(firstOp, live) : List.of(live), List.copyOf((java.util.Collection<?>) writes.get(node)));
+
+        final ByteBuffer sent = ByteBuffer.allocate(1024);
+        when(channel.write(any(ByteBuffer.class))).thenAnswer(call -> {
+            final ByteBuffer source = call.getArgument(0);
+            final int size = source.remaining();
+            sent.put(source);
+            return size;
+        });
+        while (node.getBytesRemainingToWrite() > 0 || node.hasWriteOp()) {
+            node.fillWriteBuffer(false);
+            assertTrue(node.writeSome() > 0);
+        }
+        assertEquals(expected, sent.flip(), "even a cancelled frame already in progress must be finished");
+        assertSame(firstOp, node.removeCurrentReadOp());
+        assertSame(live, node.removeCurrentReadOp());
+        assertFalse(node.hasReadOp());
+        live.readFromBuffer(ByteBuffer.wrap("STORED\r\n".getBytes(StandardCharsets.US_ASCII)));
+        assertTrue(second.get(1, TimeUnit.SECONDS));
+    }
+
     @Test
     void anOutageDoesNotAccumulateAbandonedRequestsInTheWriteQueue() throws Exception {
         client.disconnect();
@@ -2424,6 +2493,61 @@ class SpyMemcachedBatchTest {
         assertEquals(expected, request.get(0L, TimeUnit.MILLISECONDS));
         assertEquals(Future.State.SUCCESS, request.state());
         assertFalse(request.cancel(true));
+    }
+
+    @ParameterizedTest
+    @CsvSource({ "true,true,false", "true,false,false", "false,true,false", "false,false,false", "true,false,true", "false,false,true" })
+    void timeoutReportedDuringDecodingWinsWithOrWithoutPolling(final boolean timed, final boolean poll, final boolean failDecode) throws Exception {
+        client.disconnect();
+        final CountDownLatch waitExpired = new CountDownLatch(1);
+        final CountDownLatch decoding = new CountDownLatch(1);
+        final CountDownLatch finishDecode = new CountDownLatch(1);
+        final SerializingTranscoder transcoder = mock(SerializingTranscoder.class);
+        when(transcoder.getMaxSize()).thenReturn(CachedData.MAX_SIZE);
+        when(transcoder.decode(any())).thenAnswer(call -> {
+            decoding.countDown();
+            assertTrue(finishDecode.await(10, TimeUnit.SECONDS));
+            if (failDecode) {
+                throw new IllegalStateException("decoder failed after the timeout was reported");
+            }
+            return "decoded";
+        });
+        createTwoNodeClient(100, transcoder);
+        final AtomicReference<Operation> sent = new AtomicReference<>();
+        doAnswer(call -> {
+            final Operation op = call.getArgument(1);
+            op.setHandlingNode(a);
+            sent.set(op);
+            return null;
+        }).when(connection).enqueueOperation(any(), any());
+        // OperationFuture updates the node's timeout count just before flagging the operation.
+        doAnswer(call -> {
+            waitExpired.countDown();
+            assertTrue(decoding.await(10, TimeUnit.SECONDS));
+            return null;
+        }).when(a).setContinuousTimeout(true);
+        final Future<Object> read = client.asyncGet("a");
+        final FutureTask<Object> expiring = new FutureTask<>(() -> timed ? read.get(0, TimeUnit.NANOSECONDS) : read.get());
+        final FutureTask<Object> decodingRead = new FutureTask<>(read::get);
+        try {
+            Thread.startVirtualThread(expiring);
+            assertTrue(waitExpired.await(5, TimeUnit.SECONDS));
+            reply(sent.get(), "VALUE a 0 1\r\nx\r\nEND");
+            Thread.startVirtualThread(decodingRead);
+            assertTrue(decoding.await(5, TimeUnit.SECONDS));
+            final Throwable failure = assertThrows(ExecutionException.class, () -> expiring.get(5, TimeUnit.SECONDS)).getCause();
+            assertInstanceOf(TimeoutException.class, timed ? failure : failure.getCause());
+            if (poll) {
+                assertEquals(Future.State.FAILED, read.state());
+            }
+        } finally {
+            finishDecode.countDown();
+        }
+        final Throwable failure = assertThrows(ExecutionException.class, () -> decodingRead.get(5, TimeUnit.SECONDS)).getCause();
+        assertInstanceOf(TimeoutException.class, assertInstanceOf(ExecutionException.class, failure).getCause());
+        assertInstanceOf(TimeoutException.class, assertThrows(ExecutionException.class, read::get).getCause());
+        assertEquals(Future.State.FAILED, read.state());
+        assertFalse(read.cancel(false));
     }
 
     @Test

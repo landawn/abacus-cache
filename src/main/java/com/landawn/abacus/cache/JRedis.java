@@ -235,7 +235,8 @@ public class JRedis<T> extends AbstractJedisCacheClient<T> {
      *                  must not be {@code null}, empty, or blank
      * @param clientConfig the Jedis client configuration (timeouts, credentials, TLS, database, etc.); must not be {@code null}
      * @param poolConfig the commons-pool2 configuration applied to each shard's connection pool; must not be {@code null}.
-     *                   Unless {@code maxWait} is set, commands wait without limit when a pool is exhausted
+     *                   When exhausted, the pool fails immediately if {@code blockWhenExhausted} is {@code false}.
+     *                   Otherwise it waits up to {@code maxWait}, indefinitely for a negative duration (the pool default)
      * @throws IllegalArgumentException if {@code serverUrl} is {@code null}, empty, blank, or invalid,
      *         or if {@code clientConfig} or {@code poolConfig} is {@code null}
      * @throws IllegalStateException if the optional Kryo dependency is not on the classpath or cannot be initialized

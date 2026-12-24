@@ -52,11 +52,15 @@ import java.util.concurrent.RejectedExecutionException;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicInteger;
+import java.util.concurrent.locks.ReentrantReadWriteLock;
 import java.util.function.BiConsumer;
 import java.util.function.BiFunction;
 
 import org.apache.logging.log4j.Level;
+import org.apache.logging.log4j.core.LogEvent;
+import org.apache.logging.log4j.core.filter.AbstractFilter;
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.api.parallel.ResourceLock;
 import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.EnumSource;
 import org.junit.jupiter.params.provider.ValueSource;
@@ -595,6 +599,7 @@ class OffHeapCacheInitializationTest {
      */
     @ParameterizedTest
     @ValueSource(booleans = { false, true })
+    @ResourceLock(LogCapture.RESOURCE)
     void fallbackWarnsOnceOnlyWhenKryoIsInstalled(final boolean installed) throws Exception {
         final Class<?> fallback = Class.forName(KryoFallback.class.getName(), true, new IsolatedCacheClassLoader(installed));
         final Method warn = fallback.getDeclaredMethod("warnIfInstalled");
@@ -607,19 +612,36 @@ class OffHeapCacheInitializationTest {
         }
     }
 
-    @Test
-    void jsonFallbackWarnsOnTheFirstTypedValueButNotForRawBytes() throws Exception {
+    @ParameterizedTest
+    @ValueSource(strings = { "defaults", "customReader", "customWriter" })
+    @ResourceLock(LogCapture.RESOURCE)
+    void jsonFallbackWarnsOnceAfterUnlockingAndOnlyWhenUsed(final String callbacks) throws Exception {
         try (MockedStatic<ParserFactory> parsers = mockStatic(ParserFactory.class, Mockito.CALLS_REAL_METHODS);
              LogCapture log = new LogCapture(KryoFallback.class, Level.WARN);
              IsolatedOffHeapClasses classes = new IsolatedOffHeapClasses()) {
             parsers.when(ParserFactory::isKryoParserAvailable).thenReturn(false);
-            final Cache<String, Object> cache = classes.newCache();
+            final boolean customWriter = "customWriter".equals(callbacks);
+            final Cache<String, Object> cache = "defaults".equals(callbacks) ? classes.newCache()
+                    : classes.newCacheWithSingleCallback(customWriter, ParserFactory.createJsonParser(), new AtomicInteger());
             try {
-                assertTrue(cache.put("raw", new byte[] { 1 }));
+                final ReentrantReadWriteLock lock = (ReentrantReadWriteLock) classes.field("lifecycleLock").get(cache);
+                final AtomicBoolean unlocked = new AtomicBoolean();
+                log.addFilter(new AbstractFilter() {
+                    @Override
+                    public Result filter(final LogEvent event) {
+                        // An appender can wait for a concurrent close, which needs the write lock.
+                        unlocked.set(lock.getReadHoldCount() == 0 && !lock.isWriteLockedByCurrentThread());
+                        return Result.NEUTRAL;
+                    }
+                });
+                assertRawValuesRoundTrip(cache);
                 assertTrue(log.messages().isEmpty());
                 assertTrue(cache.put("typed", "a"));
+                assertEquals(customWriter ? 0 : 1, log.messages().size());
+                assertEquals("a", cache.getOrNull("typed"));
                 assertTrue(cache.put("typed", "b"));
                 assertEquals(1, log.messages().size());
+                assertTrue(unlocked.get(), "the first fallback diagnostic must run outside the cache lifecycle lock");
             } finally {
                 cache.close();
             }
@@ -860,6 +882,45 @@ class OffHeapCacheInitializationTest {
                 assertTrue(tasks.isEmpty());
                 assertFalse(classes.vacating(cache).get());
                 assertEquals(1, cache.size());
+            } finally {
+                cache.close();
+            }
+        }
+    }
+
+    @Test
+    @SuppressWarnings("unchecked")
+    void repeatedStoreAndSchedulingFailuresRetainOneRejectionAndAllowRetry() throws Exception {
+        final IllegalStateException unavailable = new IllegalStateException("store unavailable");
+        final OffHeapStore<String> store = Mockito.mock();
+        Mockito.when(store.put(any(), any())).thenThrow(unavailable);
+        try (MockedConstruction<AsyncExecutor> executors = mockConstruction(AsyncExecutor.class);
+             IsolatedOffHeapClasses classes = new IsolatedOffHeapClasses()) {
+            final Object builder = classes.type("OffHeapCache").getMethod("builder").invoke(null);
+            builder.getClass().getMethod("capacityInMB", int.class).invoke(builder, 1);
+            builder.getClass().getMethod("evictDelay", long.class).invoke(builder, 0L);
+            builder.getClass().getMethod("offHeapStore", OffHeapStore.class).invoke(builder, store);
+            final Cache<String, Object> cache = (Cache<String, Object>) builder.getClass().getMethod("build").invoke(builder);
+            try {
+                final AsyncExecutor executor = executors.constructed().getFirst();
+                final AtomicInteger attempts = new AtomicInteger();
+                doAnswer(call -> {
+                    throw new RejectedExecutionException("rejected attempt " + attempts.incrementAndGet());
+                }).when(executor).execute(any(Throwables.Runnable.class));
+                assertTrue(cache.put("occupant", new byte[1024 * 1024]));
+                for (int i = 0; i < 10; i++) {
+                    assertSame(unavailable, assertThrows(IllegalStateException.class, () -> cache.put("spill", new byte[1])));
+                    assertFalse(classes.vacating(cache).get());
+                }
+                assertEquals(10, attempts.get());
+                assertEquals(1, unavailable.getSuppressed().length);
+                assertEquals("rejected attempt 1", unavailable.getSuppressed()[0].getMessage());
+                doAnswer(call -> {
+                    call.<Throwables.Runnable<?>> getArgument(0).run();
+                    return null;
+                }).when(executor).execute(any(Throwables.Runnable.class));
+                assertSame(unavailable, assertThrows(IllegalStateException.class, () -> cache.put("spill", new byte[1])));
+                assertTrue(cache.put("spill", new byte[1]));
             } finally {
                 cache.close();
             }

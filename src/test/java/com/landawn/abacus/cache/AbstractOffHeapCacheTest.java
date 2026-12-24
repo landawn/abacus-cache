@@ -7232,36 +7232,57 @@ class AbstractOffHeapCacheTest {
         }
     }
 
+    /** A store that accepted the bytes has already absorbed the spill when installation fails. */
+    @Test
+    void failedInstallAfterSuccessfulSpillDoesNotEvictOtherEntries() throws Exception {
+        final Map<String, byte[]> backing = new ConcurrentHashMap<>();
+        final InstallFailingOffHeapCache<String, byte[]> cache = new InstallFailingOffHeapCache<>(newInMemoryStore(backing), null, null);
+        try {
+            assertTrue(cache.put("occupant", new byte[64]));
+            cache.armNextInstallFailure();
+            // The only segment is dedicated to 64-byte slots, so this goes through the default disk fallback.
+            assertDoesNotScheduleVacation(cache, () -> assertThrows(OutOfMemoryError.class, () -> cache.put("new", new byte[128])));
+            assertTrue(backing.isEmpty());
+            assertTrue(cache.containsKey("occupant"));
+        } finally {
+            cache.close();
+        }
+    }
+
     /**
      * A disk put replacing a memory entry whose slot release fails completes the replacement and
      * rethrows the release failure afterwards, like the memory path
      * ({@link #replacementPreservesNewEntryWhenOldSlotReleaseThrows()}).
      */
-    @Test
-    void diskReplacementPreservesNewEntryWhenOldSlotReleaseThrows() throws Exception {
+    @ParameterizedTest
+    @ValueSource(booleans = { false, true })
+    void diskReplacementPreservesNewEntryWhenOldSlotReleaseThrows(final boolean diskOnly) throws Exception {
         final Map<String, byte[]> backing = new ConcurrentHashMap<>();
         final OffHeapCache<String, byte[]> cache = OffHeapCache.<String, byte[]> builder()
                 .capacityInMB(1)
                 .evictDelay(0)
                 .offHeapStore(newInMemoryStore(backing))
-                .storeSelector((key, value, size) -> size > 2 ? 2 : 0)
+                .storeSelector((key, value, size) -> diskOnly && size > 64 ? 2 : 0)
                 .build();
         try {
             assertTrue(cache.put("k", new byte[] { 1, 2 })); // memory, segment 0 slot 0
+            assertTrue(cache.put("other", new byte[64])); // Keeps the segment dedicated so the replacement spills.
             // Clear the old entry's slot bit so its release fails (AssertionError under -ea) after
             // free() has marked it freed and reversed its counters.
             final Field segmentsField = AbstractOffHeapCache.class.getDeclaredField("segments");
             segmentsField.setAccessible(true);
             final AbstractOffHeapCache.Segment[] segments = (AbstractOffHeapCache.Segment[]) segmentsField.get(cache);
             segments[0].slotBits.clear(0);
-            segments[0].used = 0;
+            segments[0].used--;
 
-            assertThrows(AssertionError.class, () -> cache.put("k", new byte[] { 9, 9, 9 }));
-            assertArrayEquals(new byte[] { 9, 9, 9 }, cache.getOrNull("k"), "the replacement must be installed");
-            assertArrayEquals(new byte[] { 9, 9, 9 }, backing.get("k"));
-            assertEquals(1, cache.size());
+            final byte[] replacement = new byte[128];
+            assertDoesNotScheduleVacation(cache, () -> assertThrows(AssertionError.class, () -> cache.put("k", replacement)));
+            assertArrayEquals(replacement, cache.getOrNull("k"), "the replacement must be installed");
+            assertArrayEquals(replacement, backing.get("k"));
+            assertTrue(cache.containsKey("other"));
+            assertEquals(2, cache.size());
             assertEquals(1L, cache.stats().sizeOnDisk());
-            assertEquals(2L, cache.stats().putCount());
+            assertEquals(3L, cache.stats().putCount());
         } finally {
             cache.close();
         }
