@@ -1317,6 +1317,54 @@ class CacheFactoryTest {
         }
 
         /**
+         * A class file that loads can still name types that are missing at run time. Reflection reports
+         * those as a {@link LinkageError} while resolving the enclosing class or the constructor
+         * signatures, even for a constructor the specification does not select.
+         */
+        @Test
+        void providerReferringToMissingClassesIsReportedAsConfigurationError(@TempDir final Path directory) throws Exception {
+            final Path signature = directory.resolve("SignatureCache.java");
+            Files.writeString(signature, """
+                    package isolated;
+                    public class SignatureCache extends com.landawn.abacus.cache.LocalCache<String, Object> {
+                        public SignatureCache() { super(4, 0); }
+                        public SignatureCache(String capacity) { super(Integer.parseInt(capacity), 0); }
+                        public SignatureCache(MissingLibrary library) { super(4, 0); }
+                    }
+                    class MissingLibrary { }
+                    """);
+            final Path enclosing = directory.resolve("MissingOwner.java");
+            Files.writeString(enclosing, """
+                    package isolated;
+                    public class MissingOwner {
+                        public static class MemberCache extends com.landawn.abacus.cache.LocalCache<String, Object> {
+                            public MemberCache() { super(4, 0); }
+                        }
+                    }
+                    """);
+            final String classPath = System.getProperty("surefire.test.class.path", System.getProperty("java.class.path"));
+            assertEquals(0, ToolProvider.getSystemJavaCompiler()
+                    .run(null, null, null, "-proc:none", "-classpath", classPath, "-d", directory.toString(), signature.toString(), enclosing.toString()));
+            Files.delete(directory.resolve("isolated/MissingLibrary.class"));
+            Files.delete(directory.resolve("isolated/MissingOwner.class"));
+
+            final ClassLoader previous = Thread.currentThread().getContextClassLoader();
+            try (URLClassLoader applicationLoader = new URLClassLoader(new URL[] { directory.toUri().toURL() }, CacheFactory.class.getClassLoader())) {
+                Thread.currentThread().setContextClassLoader(applicationLoader);
+                for (final String className : new String[] { "isolated.SignatureCache", "isolated.MissingOwner$MemberCache" }) {
+                    for (final String arguments : new String[] { "()", "(8)" }) {
+                        final IllegalArgumentException failure = assertThrows(IllegalArgumentException.class,
+                                () -> CacheFactory.createCache(className + arguments), className + arguments);
+                        assertTrue(failure.getMessage().contains(className), failure.getMessage());
+                        assertTrue(failure.getCause() instanceof NoClassDefFoundError, String.valueOf(failure.getCause()));
+                    }
+                }
+            } finally {
+                Thread.currentThread().setContextClassLoader(previous);
+            }
+        }
+
+        /**
          * Regression: class loaders may reuse one ClassNotFoundException instance for every miss. When
          * that instance carries a cause, keeping a failed '$' spelling as suppressed attempted
          * self-suppression, whose IllegalArgumentException aborted the remaining spellings, so a valid

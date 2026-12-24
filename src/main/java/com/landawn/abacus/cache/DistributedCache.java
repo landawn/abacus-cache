@@ -683,7 +683,10 @@ public class DistributedCache<K, V> extends AbstractCache<K, V> {
      * Converts the key to a stable string with {@link N#stringOf(Object)}, or uses the key
      * directly if already a string. Keys with the same text address the same entry, even
      * when their Java types differ. For example, integer {@code 123} and string {@code "123"}
-     * both produce {@code "MTIz"} before prefixing.
+     * both produce {@code "MTIz"} before prefixing. The text can also be less precise than the
+     * key. A {@link java.util.Date} keeps only whole seconds and a {@link java.sql.Timestamp} only
+     * milliseconds, so unequal keys can read and overwrite the same entry. Use a string or
+     * number that identifies such a key completely.
      *
      * <p>The UTF-8 bytes of each non-empty key become standard padded Base64. Each started
      * group of three bytes needs four characters. Memcached's 250-byte limit therefore allows

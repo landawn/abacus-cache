@@ -16,7 +16,12 @@ import java.io.ByteArrayInputStream;
 import java.io.ByteArrayOutputStream;
 import java.io.OutputStream;
 import java.sql.Timestamp;
+import java.time.DateTimeException;
 import java.time.Instant;
+import java.time.LocalDateTime;
+import java.time.ZoneId;
+import java.time.ZoneOffset;
+import java.time.ZonedDateTime;
 import java.util.Arrays;
 import java.util.HexFormat;
 import java.util.UUID;
@@ -34,10 +39,15 @@ import com.esotericsoftware.kryo.Serializer;
 import com.esotericsoftware.kryo.io.Input;
 import com.esotericsoftware.kryo.io.Output;
 import com.esotericsoftware.kryo.serializers.DefaultSerializers;
+import com.esotericsoftware.kryo.serializers.TimeSerializers;
 import com.landawn.abacus.parser.KryoParser;
 import com.landawn.abacus.parser.ParserFactory;
 
 class CacheKryoTest {
+    /** 01:30 occurs twice on this day, an hour apart. Only the offset tells this later one from the earlier one. */
+    private static final ZonedDateTime LATER_IN_NEW_YORK = ZonedDateTime.ofStrict(LocalDateTime.of(2020, 11, 1, 1, 30), ZoneOffset.ofHours(-5),
+            ZoneId.of("America/New_York"));
+
     private final KryoParser cache = CacheKryo.createParser();
 
     @Test
@@ -184,10 +194,21 @@ class CacheKryoTest {
                     return result;
                 }
             });
+            ParserFactory.registerKryo(ZonedDateTime.class, new Serializer<ZonedDateTime>() {
+                @Override
+                public void write(final Kryo kryo, final Output output, final ZonedDateTime value) {
+                    output.writeString(value.toString());
+                }
+
+                @Override
+                public ZonedDateTime read(final Kryo kryo, final Input input, final Class<? extends ZonedDateTime> type) {
+                    return ZonedDateTime.parse(input.readString());
+                }
+            });
             final KryoParser application = ParserFactory.createKryoParser();
             final Timestamp precise = Timestamp.from(Instant.ofEpochSecond(-2, 999_999_999));
             final KryoParser reader = CacheKryo.sharedParser();
-            for (final Object value : new Object[] { id, precise }) {
+            for (final Object value : new Object[] { id, precise, LATER_IN_NEW_YORK }) {
                 final byte[] legacy = application.encode(value);
                 assertEquals(value, reader.decode(legacy));
                 assertArrayEquals(legacy, reader.encode(value));
@@ -198,6 +219,35 @@ class CacheKryoTest {
 
     public static final class AdditionalValue {
         public int value;
+    }
+
+    @Test
+    void displacedZonedDateTimeStillPreservesOffsetsAndReadsNameBasedPayloads() throws ReflectiveOperationException {
+        // Isolate the global ID reassignment from every other cache codec.
+        final Class<?> checks = Class.forName(DisplacedZoneChecks.class.getName(), true, new IsolatedCacheClassLoader(true));
+        ((Runnable) checks.getConstructor().newInstance()).run();
+    }
+
+    public static final class DisplacedZoneChecks implements Runnable {
+        @Override
+        public void run() {
+            final ZonedDateTime earlier = LATER_IN_NEW_YORK.withEarlierOffsetAtOverlap();
+            // Kryo adds two to a numeric ID in its class header. Discover the actual built-in ID.
+            final int id = new Input(ParserFactory.createKryoParser().encode(earlier)).readVarInt(true) - 2;
+            ParserFactory.registerKryo(AdditionalValue.class, id);
+            final KryoParser legacy = ParserFactory.createKryoParser();
+            final byte[] oldValue = legacy.encode(earlier);
+            assertEquals(1, oldValue[0], "the displaced type was previously written by name");
+
+            final KryoParser writer = CacheKryo.createParser();
+            final KryoParser reader = CacheKryo.createParser();
+            assertEquals(earlier, reader.decode(oldValue));
+            assertEquals(LATER_IN_NEW_YORK, reader.decode(writer.encode(LATER_IN_NEW_YORK)));
+            final AdditionalValue applicationValue = new AdditionalValue();
+            applicationValue.value = 42;
+            assertEquals(42, reader.<AdditionalValue> decode(legacy.encode(applicationValue)).value);
+            assertArrayEquals(legacy.encode(applicationValue), writer.encode(applicationValue));
+        }
     }
 
     @Test
@@ -221,6 +271,69 @@ class CacheKryoTest {
         final Object[] payload = { values, id, new UUID[] { id, null }, "end" };
 
         assertArrayEquals(payload, CacheKryo.createParser().<Object[]> decode(cache.encode(payload)));
+    }
+
+    @Test
+    void laterOffsetOfARepeatedLocalTimeSurvives() {
+        final ZonedDateTime earlier = LATER_IN_NEW_YORK.withEarlierOffsetAtOverlap();
+        assertEquals(LATER_IN_NEW_YORK.toInstant(), earlier.toInstant().plusSeconds(3600));
+        // Lord Howe Island has a 30-minute overlap. Algiers moved back from +00:12:12 to +00:09:21.
+        final ZonedDateTime halfHour = ZonedDateTime.of(LocalDateTime.of(2020, 4, 5, 1, 45, 6, 123_456_789), ZoneId.of("Australia/Lord_Howe"))
+                .withLaterOffsetAtOverlap();
+        assertEquals(halfHour.toInstant(), halfHour.withEarlierOffsetAtOverlap().toInstant().plusSeconds(1800));
+        final ZonedDateTime offsetWithSeconds = ZonedDateTime.ofStrict(LocalDateTime.of(1891, 3, 15, 23, 58), ZoneOffset.ofHoursMinutesSeconds(0, 9, 21),
+                ZoneId.of("Africa/Algiers"));
+        assertEquals(ZoneOffset.ofHoursMinutesSeconds(0, 12, 12), offsetWithSeconds.withEarlierOffsetAtOverlap().getOffset());
+        final ZonedDateTime[] values = { LATER_IN_NEW_YORK, earlier, null, halfHour, offsetWithSeconds, LATER_IN_NEW_YORK };
+        final Object[] payload = { values, LATER_IN_NEW_YORK, "end" };
+
+        assertArrayEquals(payload, CacheKryo.createParser().<Object[]> decode(cache.encode(payload)));
+        assertEquals(LATER_IN_NEW_YORK, cache.deepCopy(LATER_IN_NEW_YORK));
+
+        // The off-heap codec supplies the type and omits the class header.
+        final ByteArrayOutputStream typed = new ByteArrayOutputStream();
+        cache.serialize(values, typed);
+        assertArrayEquals(values, cache.deserialize(new ByteArrayInputStream(typed.toByteArray()), ZonedDateTime[].class));
+    }
+
+    @Test
+    void olderReadersRejectTheLaterOffsetInsteadOfShiftingIt() {
+        final byte[] encoded = cache.encode(LATER_IN_NEW_YORK);
+        assertThrows(RuntimeException.class, () -> ParserFactory.createKryoParser().decode(encoded));
+    }
+
+    @Test
+    void explicitOffsetMustBeValidForTheStoredLocalTimeAndZone() {
+        // Build the typed off-heap format with a valid offset that New York cannot use at this time.
+        try (Output out = new Output(64)) {
+            final Kryo kryo = new Kryo();
+            new TimeSerializers.LocalDateTimeSerializer().write(kryo, out, LATER_IN_NEW_YORK.toLocalDateTime());
+            out.writeString(null);
+            new TimeSerializers.ZoneOffsetSerializer().write(kryo, out, ZoneOffset.ofHours(-6));
+            final int zoneStart = out.position();
+            out.writeString(LATER_IN_NEW_YORK.getZone().getId());
+            final KryoException failure = assertThrows(KryoException.class,
+                    () -> cache.deserialize(new ByteArrayInputStream(out.toBytes()), ZonedDateTime.class));
+            assertTrue(failure.getCause() instanceof DateTimeException);
+
+            out.setPosition(zoneStart);
+            out.writeString(null);
+            assertThrows(KryoException.class, () -> cache.deserialize(new ByteArrayInputStream(out.toBytes()), ZonedDateTime.class));
+        }
+    }
+
+    @Test
+    void zonedDateTimesThatKryoRestoresKeepTheExistingWireFormat() {
+        final KryoParser legacy = ParserFactory.createKryoParser();
+        final LocalDateTime noon = LocalDateTime.of(2020, 7, 1, 12, 0);
+        final ZonedDateTime[] values = { LATER_IN_NEW_YORK.withEarlierOffsetAtOverlap(), ZonedDateTime.of(noon, ZoneId.of("America/New_York")),
+                ZonedDateTime.of(noon, ZoneId.of("Z")), ZonedDateTime.of(noon, ZoneId.of("UTC+01:00")), null,
+                ZonedDateTime.of(LocalDateTime.MIN, ZoneOffset.MAX), ZonedDateTime.of(LocalDateTime.MAX, ZoneOffset.MIN) };
+        final byte[] legacyBytes = legacy.encode(values);
+
+        assertArrayEquals(legacyBytes, cache.encode(values));
+        assertArrayEquals(values, cache.<ZonedDateTime[]> decode(legacyBytes));
+        assertArrayEquals(values, legacy.<ZonedDateTime[]> decode(cache.encode(values)));
     }
 
     @Test
@@ -291,7 +404,7 @@ class CacheKryoTest {
 
     @Test
     @SuppressWarnings("unchecked")
-    void displacedTimestampAndUuidUseDistinctFreeIdsAndProbesCannotBeReadAsValues() {
+    void displacedTypesUseDistinctFreeIdsAndProbesCannotBeReadAsValues() {
         // Use a fresh resolver without abacus-common's Timestamp registration. The
         // first fallback ID already belongs to an application class.
         final Kryo kryo = new Kryo();
@@ -310,6 +423,7 @@ class CacheKryoTest {
         }
         Mockito.verify(parser).register(Mockito.eq(Timestamp.class), Mockito.any(Serializer.class), Mockito.eq(16_381));
         Mockito.verify(parser).register(Mockito.eq(UUID.class), Mockito.any(Serializer.class), Mockito.eq(16_382));
+        Mockito.verify(parser).register(Mockito.eq(ZonedDateTime.class), Mockito.any(Serializer.class), Mockito.eq(16_383));
 
         // Neither an absent nor an implicit registration gives a fixed byte-array header.
         assertEquals(0, CacheKryo.fixedArrayPayloadSize(parser, new byte[128], 128));

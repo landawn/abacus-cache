@@ -45,7 +45,8 @@ import com.landawn.abacus.util.u.Optional;
  * block, queued operations cannot start.
  *
  * <p>Keep the original future when adding a callback. By default, a call such as
- * {@code future.thenRunAsync(...)} submits another task to the same executor. Rejection of
+ * {@code future.thenRunAsync(...)} immediately submits another task to the same executor, which
+ * occupies a worker while it waits for the original operation. Rejection of
  * that callback leaves the original operation in progress or already completed. Check the
  * original future before deciding whether to retry a write or removal.
  *

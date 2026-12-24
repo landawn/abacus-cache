@@ -8,6 +8,7 @@ import static com.landawn.abacus.cache.DistributedCacheBreakerAccess.breakerStat
 import static com.landawn.abacus.cache.DistributedCacheBreakerAccess.setBreakerState;
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
+import static org.junit.jupiter.api.Assertions.assertNotEquals;
 import static org.junit.jupiter.api.Assertions.assertNull;
 import static org.junit.jupiter.api.Assertions.assertSame;
 import static org.junit.jupiter.api.Assertions.assertThrows;
@@ -22,8 +23,11 @@ import static org.mockito.Mockito.verifyNoMoreInteractions;
 import static org.mockito.Mockito.when;
 
 import java.nio.charset.StandardCharsets;
+import java.sql.Timestamp;
 import java.time.Duration;
+import java.time.Instant;
 import java.util.Base64;
+import java.util.Date;
 import java.util.List;
 import java.util.Optional;
 import java.util.concurrent.ExecutionException;
@@ -107,6 +111,23 @@ class DistributedCacheTest {
         final DistributedCache<Integer, String> cache = new DistributedCache<>(newClient());
         try {
             assertEquals("MTIzNDU=", cache.generateKey(12345));
+        } finally {
+            cache.close();
+        }
+    }
+
+    /** The key text comes from abacus-common, so a change in its precision also changes the keys of stored entries. */
+    @Test
+    void generateKeyUsesTheReducedPrecisionOfDateText() {
+        final DistributedCache<Date, String> cache = new DistributedCache<>(newClient());
+        try {
+            assertEquals(cache.generateKey(new Date(1_000L)), cache.generateKey(new Date(1_999L)));
+            assertNotEquals(cache.generateKey(new Date(1_999L)), cache.generateKey(new Date(2_000L)));
+
+            final Timestamp first = Timestamp.from(Instant.ofEpochSecond(1, 1));
+            final Timestamp second = Timestamp.from(Instant.ofEpochSecond(1, 2));
+            assertEquals(cache.generateKey(first), cache.generateKey(second));
+            assertNotEquals(cache.generateKey(first), cache.generateKey(new Timestamp(1_001L)));
         } finally {
             cache.close();
         }

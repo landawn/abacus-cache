@@ -42,14 +42,18 @@ import net.spy.memcached.transcoders.Transcoder;
  * <p>Every reader and writer of a cache key must use compatible Kryo versions, registrations,
  * serializers, and class definitions. These payloads are not interchangeable with the stock
  * SpyMemcached transcoder's format, even though this transcoder stores a flag value of zero.
- * By default, the cache preserves {@link java.sql.Timestamp} nanoseconds, accesses
- * {@link java.util.UUID} without reflection and reads both types in their previous default
- * formats. An existing global UUID registration or custom timestamp serializer takes precedence.
+ * By default, the cache preserves {@link java.sql.Timestamp} nanoseconds, keeps the offset of a
+ * {@link java.time.ZonedDateTime} whose local time occurs twice when clocks go back, accesses
+ * {@link java.util.UUID} without reflection and reads all three types in their previous default
+ * formats. An existing global UUID registration, or a custom timestamp or {@code ZonedDateTime}
+ * serializer, takes precedence.
  * The default-parser constructors check Kryo availability. The first operation needing the shared parser
  * inspects the registrations. Complete all {@link ParserFactory#registerKryo} calls before using
  * the default codecs and keep the configuration identical on every node. Upgrade readers before
- * writing the new formats, or use a fresh key namespace. A caller-supplied parser retains its
- * own registrations and serializers.
+ * writing UUIDs, sub-millisecond timestamps or the later occurrence of a repeated local time,
+ * or use a fresh key namespace. If a global registration displaces {@code ZonedDateTime} from
+ * its built-in ID, the cache assigns it a free ID. In that case, upgrade readers before writing
+ * any {@code ZonedDateTime}. A caller-supplied parser retains its own registrations and serializers.
  *
  * <p><b>&#9888;&#65039; Circular references are not supported:</b> {@link KryoParser}
  * creates its Kryo instances with reference tracking disabled (Kryo's default), so encoding an

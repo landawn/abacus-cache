@@ -58,11 +58,15 @@ import redis.clients.jedis.UnifiedJedis;
  *
  * <p><b>Serialization and counters.</b> Values use Kryo without reference tracking. Cache acyclic
  * graphs only. The default parser preserves nanosecond timestamps and supports {@link java.util.UUID}
- * without opening {@code java.util} to reflection. The parser reads the previous default formats.
- * It honors existing global UUID registrations and custom timestamp serializers. Complete the
+ * without opening {@code java.util} to reflection. It preserves the offset of a
+ * {@link java.time.ZonedDateTime} during a clock overlap and reads the previous default formats.
+ * It honors global UUID registrations and custom timestamp and {@code ZonedDateTime} serializers. Complete the
  * same global registrations on each node before using any default cache codec and keep them
  * stable for as long as cached data can be read.
- * Upgrade all readers before writing UUIDs or sub-millisecond timestamps, or use a fresh prefix.
+ * Upgrade all readers before writing UUIDs, sub-millisecond timestamps or the later occurrence
+ * of a repeated local time, or use a fresh prefix. If a global registration takes the built-in
+ * {@code ZonedDateTime} ID, older readers can reject any new {@code ZonedDateTime} value.
+ * The cache assigns a free ID in that case, leaving the application's registration intact.
  * Counters use decimal strings and need separate keys from serialized objects.
  * {@code incr(key, 0)} reads a counter and creates it without expiration if missing.
  *
@@ -154,7 +158,7 @@ public class JRedis<T> extends AbstractJedisCacheClient<T> {
      * }</pre>
      *
      * @param serverUrl the Redis server URL(s) as comma- or whitespace-separated {@code host:port} pairs. Must not be {@code null}, empty, or blank.
-     * @throws IllegalArgumentException if {@code serverUrl} is {@code null}, empty, blank, or contains no valid server addresses
+     * @throws IllegalArgumentException if {@code serverUrl} is {@code null}, empty, blank, or contains an invalid server address
      * @throws IllegalStateException if the optional Kryo dependency is not on the classpath or cannot be initialized (checked
      *         before any shard client is built)
      * @throws RuntimeException if a shard's client pool cannot be constructed (the shard clients
@@ -198,7 +202,7 @@ public class JRedis<T> extends AbstractJedisCacheClient<T> {
      *
      * @param serverUrl the Redis server URL(s) as comma- or whitespace-separated {@code host:port} pairs. Must not be {@code null}, empty, or blank.
      * @param timeout the pool wait, connection and socket read timeout in milliseconds, from 1 to {@link Integer#MAX_VALUE}
-     * @throws IllegalArgumentException if {@code serverUrl} is {@code null}, empty, blank, or contains no valid server addresses,
+     * @throws IllegalArgumentException if {@code serverUrl} is {@code null}, empty, blank, or contains an invalid server address,
      *         or if {@code timeout} is not positive or exceeds {@link Integer#MAX_VALUE}
      * @throws IllegalStateException if the optional Kryo dependency is not on the classpath or cannot be initialized (checked
      *         after {@code timeout} and non-blank {@code serverUrl} validation, before server addresses are parsed or any shard client is built)

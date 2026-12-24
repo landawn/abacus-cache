@@ -7247,6 +7247,122 @@ class AbstractOffHeapCacheTest {
         }
     }
 
+    /** With no heap left to record a second failure, close must still release the native region: no later close retries it. */
+    @Test
+    void closeReleasesEveryResourceWhenRecordingAFailureRunsOutOfMemory() {
+        final OffHeapStore<Object> store = mock(OffHeapStore.class);
+        when(store.put(any(), any())).thenReturn(true);
+        final Error first = new StoreError("first removal");
+        when(store.remove(any())).thenThrow(first, new StoreError("second removal"), new StoreError("third removal"));
+        final AtomicInteger deallocations = new AtomicInteger();
+        final HeapOffHeapCache cache = new HeapOffHeapCache(mock(Logger.class), store) {
+            @Override
+            protected void deallocate() {
+                deallocations.incrementAndGet();
+            }
+        };
+        try {
+            for (final String key : List.of("a", "b", "c")) {
+                assertTrue(cache.put(key, new byte[] { 1 }));
+            }
+            final Throwable thrown;
+            // Simulate the allocation failure in the failure accumulator without exhausting the test JVM.
+            try (var _ = Mockito.mockConstruction(IdentityHashMap.class,
+                    (map, _) -> when(map.put(any(), any())).thenThrow(new OutOfMemoryError("cannot record failure")))) {
+                thrown = assertThrows(Error.class, cache::close);
+            }
+            assertEquals(1, deallocations.get());
+            verify(store, times(3)).remove(any());
+            verify(store).close();
+            assertReleasedConfiguration(cache);
+            assertSame(first, thrown);
+        } finally {
+            cache.close();
+        }
+    }
+
+    @Test
+    void closeKeepsTheFirstFailureWhenAttachingADeferredWarningRunsOutOfMemory() {
+        final Logger logger = mock(Logger.class);
+        final OffHeapStore<Object> store = mock(OffHeapStore.class);
+        when(store.put(any(), any())).thenReturn(true);
+        final Error first = new StoreError("first removal");
+        when(store.remove(any())).thenThrow(first, new IllegalStateException("offline"));
+        final IllegalStateException diagnostic = new IllegalStateException("appender failed");
+        doThrow(diagnostic).when(logger).warn(startsWith("Failed to remove"), any(Throwable.class));
+        final HeapOffHeapCache cache = new HeapOffHeapCache(logger, store);
+        try {
+            assertTrue(cache.put("a", new byte[] { 1 }));
+            assertTrue(cache.put("b", new byte[] { 2 }));
+            // Deferred warnings run outside the lifecycle lock and the close step accumulator.
+            try (MockedStatic<CacheCleanup> cleanup = Mockito.mockStatic(CacheCleanup.class, Mockito.CALLS_REAL_METHODS)) {
+                cleanup.when(() -> CacheCleanup.suppressOnce(eq(first), eq(diagnostic))).thenThrow(new OutOfMemoryError("cannot attach diagnostic"));
+                assertSame(first, assertThrows(Error.class, cache::close));
+                cleanup.verify(() -> CacheCleanup.suppressOnce(first, diagnostic));
+                assertEquals(0, first.getSuppressed().length);
+            }
+            verify(store).close();
+            assertReleasedConfiguration(cache);
+        } finally {
+            cache.close();
+        }
+    }
+
+    /**
+     * Close takes the exclusive lifecycle lock before cancelling maintenance, so the only pass it can
+     * still reach is one that has released the lock to deliver its warnings. Interrupting that pass
+     * would make a blocking appender drop the warning.
+     */
+    @Test
+    void closeDoesNotInterruptAMaintenancePassDeliveringItsWarning() throws Exception {
+        final Logger logger = mock(Logger.class);
+        final OffHeapStore<Object> store = mock(OffHeapStore.class);
+        when(store.put(any(), any(byte[].class))).thenReturn(true);
+        when(store.remove("k")).thenThrow(new IllegalStateException("offline")).thenReturn(true);
+        final CountDownLatch warning = new CountDownLatch(1);
+        final CountDownLatch closed = new CountDownLatch(1);
+        final FutureTask<Boolean> delivery = new FutureTask<>(() -> closed.await(5, TimeUnit.SECONDS));
+        Mockito.doAnswer(_ -> {
+            warning.countDown();
+            delivery.run();
+            return null;
+        }).when(logger).warn(startsWith("Failed to remove"), any(Throwable.class));
+
+        final AbstractOffHeapCache<Object, byte[]> cache = new AbstractOffHeapCache<>(1, AbstractOffHeapCache.DEFAULT_MAX_BLOCK_SIZE, 1, 0, 0,
+                AbstractOffHeapCache.DEFAULT_VACATING_FACTOR, null, null, store, false, null, (key, value, size) -> 2, logger) {
+            @Override
+            protected long allocate(final long capacityInBytes) {
+                return 0L;
+            }
+
+            @Override
+            protected void deallocate() {
+                // Every value is routed to disk, so there is no native memory to release or copy.
+            }
+
+            @Override
+            protected void copyToMemory(final long startPtr, final byte[] bytes, final int srcOffset, final int len) {
+                throw new UnsupportedOperationException();
+            }
+
+            @Override
+            protected void copyFromMemory(final long startPtr, final byte[] bytes, final int destOffset, final int len) {
+                throw new UnsupportedOperationException();
+            }
+        };
+        try {
+            assertTrue(cache.put("k", new byte[] { 1 }, 1, 0));
+            assertTrue(warning.await(5, TimeUnit.SECONDS), "a maintenance pass must report the failed removal");
+            cache.close();
+            closed.countDown();
+            assertTrue(delivery.get(5, TimeUnit.SECONDS));
+            verify(store, times(2)).remove("k");
+        } finally {
+            closed.countDown();
+            cache.close();
+        }
+    }
+
     @Test
     void timingStatsRejectOverflowAndContinueToExposeCacheState() throws Exception {
         final HeapOffHeapCache cache = new HeapOffHeapCache(mock(Logger.class));

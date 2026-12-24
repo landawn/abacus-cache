@@ -29,6 +29,7 @@ import java.util.concurrent.ExecutionException;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
 import java.util.concurrent.Future;
+import java.util.concurrent.FutureTask;
 import java.util.concurrent.RejectedExecutionException;
 import java.util.concurrent.ThreadPoolExecutor;
 import java.util.concurrent.TimeUnit;
@@ -1215,6 +1216,66 @@ class AbstractCacheTest {
     }
 
     @Test
+    void submissionToARetiringIdleWorkerDoesNotWaitForTheBusyWorker() throws Exception {
+        // The idle worker can take the marker before this thread locks the queue. Use a fresh pool then.
+        boolean submitted = false;
+        for (int attempt = 0; attempt < 10 && !submitted; attempt++) {
+            submitted = submitWhileTheIdleWorkerRetires();
+        }
+        assertTrue(submitted, "the idle worker took the marker in every attempt");
+    }
+
+    /**
+     * Expires the idle worker's keep-alive while it waits for the queue lock, with a submitter behind it
+     * in line for the same lock. The worker sees an empty queue and commits to retiring, and only then
+     * does the submitter add its task.
+     */
+    private static boolean submitWhileTheIdleWorkerRetires() throws Exception {
+        final long keepAliveMillis = 200;
+        final CountDownLatch running = new CountDownLatch(2);
+        final CountDownLatch releaseBusy = new CountDownLatch(1);
+        final CountDownLatch releaseIdle = new CountDownLatch(1);
+        try (ThreadPoolExecutor pool = AbstractCache.createAsyncPool(2)) {
+            try {
+                for (final CountDownLatch gate : List.of(releaseBusy, releaseIdle)) {
+                    pool.submit(() -> {
+                        running.countDown();
+                        gate.await();
+                        return null;
+                    });
+                }
+                assertTrue(running.await(5, TimeUnit.SECONDS));
+                pool.setKeepAliveTime(keepAliveMillis, TimeUnit.MILLISECONDS);
+                releaseIdle.countDown();
+                awaitCondition("the second worker to be idle", () -> pool.getActiveCount() == 1);
+
+                final FutureTask<Integer> task = new FutureTask<>(() -> 42);
+                final Thread submitter = Thread.ofPlatform().daemon().unstarted(() -> pool.execute(task));
+                final Runnable marker = () -> {
+                };
+                // Adding the marker wakes the idle worker. removeIf holds the queue lock during its callback.
+                pool.getQueue().add(marker);
+                final boolean markerRemoved = pool.getQueue().removeIf(queued -> {
+                    final long expired = System.nanoTime() + TimeUnit.MILLISECONDS.toNanos(keepAliveMillis);
+                    submitter.start();
+                    awaitCondition("the submitter to wait for the queue and the keep-alive to expire",
+                            () -> submitter.getState() == Thread.State.WAITING && System.nanoTime() - expired > 0);
+                    return queued == marker;
+                });
+                if (!markerRemoved) {
+                    return false;
+                }
+
+                assertEquals(42, task.get(5, TimeUnit.SECONDS));
+                return true;
+            } finally {
+                releaseBusy.countDown();
+                releaseIdle.countDown();
+            }
+        }
+    }
+
+    @Test
     void concurrentSubmissionWhileResettingAnIdlePoolStillStartsBothWorkers() throws Exception {
         try (ThreadPoolExecutor pool = Mockito.spy(AbstractCache.createAsyncPool(8))) {
             // Simulate a previous peak whose workers have all expired. Interleave the second
@@ -1235,6 +1296,57 @@ class AbstractCacheTest {
                 assertEquals(42, result.get(5, TimeUnit.SECONDS));
             } finally {
                 release.countDown();
+            }
+        }
+    }
+
+    @ParameterizedTest
+    @ValueSource(ints = { 1, 3 })
+    void retiringWorkersStartOnlyEnoughReplacementsForQueuedTasks(final int demand) throws Exception {
+        final CountDownLatch release = new CountDownLatch(1);
+        final AtomicInteger created = new AtomicInteger();
+        try (ThreadPoolExecutor pool = AbstractCache.createAsyncPool(8)) {
+            try {
+                final var factory = pool.getThreadFactory();
+                // Keep the queue intact while recreating the old peak. ThreadPoolExecutor permits a
+                // factory to decline thread creation and still accepts tasks into its queue.
+                pool.setThreadFactory(_ -> null);
+                final List<Future<Integer>> results = new ArrayList<>();
+                for (int i = 0; i < demand; i++) {
+                    results.add(pool.submit(() -> 42));
+                }
+                pool.setCorePoolSize(8);
+                assertEquals(demand, pool.getQueue().size());
+
+                // Replacements are registered in the pool but cannot yet increment liveWorkers or
+                // consume a task. Each retiring thread therefore sees the same nonempty queue.
+                pool.setThreadFactory(worker -> {
+                    created.incrementAndGet();
+                    return Thread.ofPlatform().daemon().unstarted(() -> {
+                        try {
+                            release.await();
+                        } catch (final InterruptedException e) {
+                            Thread.currentThread().interrupt();
+                        }
+                        worker.run();
+                    });
+                });
+                for (int i = 0; i < 8; i++) {
+                    // Run the real factory's retirement callback after an empty worker body.
+                    final Thread retiring = factory.newThread(() -> {
+                    });
+                    retiring.start();
+                    assertTrue(retiring.join(java.time.Duration.ofSeconds(5)));
+                }
+                assertEquals(demand, created.get());
+                release.countDown();
+                for (final Future<Integer> result : results) {
+                    assertEquals(42, result.get(5, TimeUnit.SECONDS));
+                }
+            } finally {
+                release.countDown();
+                // A regression that starts no workers must not leave close() waiting on a full queue.
+                pool.shutdownNow();
             }
         }
     }

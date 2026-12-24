@@ -2470,6 +2470,46 @@ class SpyMemcachedFutureTest {
     }
 
     /**
+     * The driver's isDone() checks its latch before it needs the operation's monitor, which an expiring
+     * wait holds while it completes the request. A cancel() caught in between is told that the request
+     * is still pending, after another caller has already been given the timeout as its outcome.
+     */
+    @Test
+    void expiredWaitReportedDuringACancellationProbeStaysTheOutcome() throws Exception {
+        final MemcachedConnection connection = mock(MemcachedConnection.class);
+        final AtomicReference<Operation> sent = new AtomicReference<>();
+        doAnswer(invocation -> {
+            sent.set(invocation.getArgument(1));
+            return null;
+        }).when(connection).enqueueOperation(anyString(), any());
+        final MemcachedClient delegate = offlineClient(connection);
+
+        try {
+            final Future<Object> read = clientWithDelegate(delegate).asyncGet("k");
+            final FutureTask<Boolean> cancel = new FutureTask<>(() -> read.cancel(true));
+            final Thread canceller = Thread.ofPlatform().daemon(true).name("memcached-read-canceller").unstarted(cancel);
+
+            synchronized (sent.get()) {
+                canceller.start();
+                com.landawn.abacus.TestSupport.awaitCondition("cancel() to pass the latch check and reach the operation's monitor",
+                        () -> canceller.getState() == Thread.State.BLOCKED
+                                && java.util.Arrays.stream(canceller.getStackTrace()).anyMatch(frame -> frame.getMethodName().equals("isDone")));
+                assertThrows(TimeoutException.class, () -> read.get(0L, TimeUnit.NANOSECONDS));
+                assertInstanceOf(TimeoutException.class, assertThrows(ExecutionException.class, read::get).getCause());
+            }
+
+            final boolean cancelled = cancel.get(5, TimeUnit.SECONDS);
+            assertInstanceOf(TimeoutException.class, assertThrows(ExecutionException.class, read::get).getCause(), "the reported failure must not change");
+            assertEquals(Future.State.FAILED, read.state());
+            assertFalse(read.isCancelled());
+            assertFalse(cancelled, "the request had already completed");
+            assertFalse(sent.get().isCancelled(), "a completed request is left alone");
+        } finally {
+            delegate.shutdown();
+        }
+    }
+
+    /**
      * A real spymemcached client over a mocked connection that writes nothing: its futures and
      * operations are spymemcached's own, and every request stays queued for write until the test
      * completes or cancels it.

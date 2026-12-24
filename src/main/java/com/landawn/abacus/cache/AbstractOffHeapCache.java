@@ -813,7 +813,7 @@ abstract class AbstractOffHeapCache<K, V> extends AbstractCache<K, V> {
         REPLACED,
         /**
          * Explicit remove()/clear()/close(), a disk entry whose bytes a failed same-key put
-         * overwrote, or a put's entry the map failed to link.
+         * overwrote, or a put's or promotion's entry the map failed to link.
          */
         REMOVED,
         /** The store already confirmed the bytes are absent. Only the in-memory index needs cleanup. */
@@ -1826,10 +1826,11 @@ abstract class AbstractOffHeapCache<K, V> extends AbstractCache<K, V> {
     }
 
     /**
-     * Publishes a replacement when the old bytes are still intact. Accounting can fail on counter
-     * growth, so install first. A slot-release failure happens after the old entry is retired and
-     * must be reported only after the map has linked the replacement. A still-live disk entry
-     * instead requires aborting the compute and discarding the new entry.
+     * Publishes a replacement when the old bytes are still intact. Installs the new entry first, so
+     * the old one is retired only once its replacement is accounted for. A slot-release failure
+     * happens after the old entry is retired and must be reported only after the map has linked the
+     * replacement. A still-live disk entry instead requires aborting the compute and discarding the
+     * new entry.
      */
     private void installReplacement(final K key, final Entry<V> old, final Entry<V> entry, final PutState<V> state) {
         install(entry);
@@ -2268,10 +2269,10 @@ abstract class AbstractOffHeapCache<K, V> extends AbstractCache<K, V> {
      * exception other than an {@link Error} from removing disk bytes is logged rather than propagated.
      * Repeated removal warnings are summarized after releasing the lifecycle write lock.
      * Other cleanup failures propagate, with the first failure retaining later distinct failures
-     * as suppressed exceptions. The cache releases its references to the store and configured
-     * callbacks even when closing the store fails. This method is idempotent. It preserves the caller's
-     * interrupt status even if a store callback clears it during shutdown. This includes
-     * interruptions observed while waiting for exclusive access or between callbacks.
+     * as suppressed exceptions when enough heap is available. The cache releases its references to
+     * the store and configured callbacks even when closing the store fails. This method is idempotent.
+     * It preserves the caller's interrupt status even if a store callback clears it during shutdown.
+     * This includes interruptions observed while waiting for exclusive access or between callbacks.
      *
      * <p><b>Reentrant callback restriction:</b> a serializer, store selector, or other callback
      * invoked from an operation holding this cache's lifecycle read lock must not close the cache
@@ -2293,8 +2294,9 @@ abstract class AbstractOffHeapCache<K, V> extends AbstractCache<K, V> {
      * @throws IllegalStateException if the current thread attempts to close the cache while it is
      *                               executing a cache operation or callback
      * @throws RuntimeException if canceling maintenance, removing the shutdown hook, releasing an
-     *         entry, deallocating native memory, or closing the configured store throws an unchecked
-     *         exception; later distinct cleanup failures are suppressed on the first failure
+     *         entry, deallocating native memory, closing the configured store, or logging the removal
+     *         warnings throws an unchecked exception. Later distinct cleanup failures are suppressed
+     *         on the first failure when enough heap is available
      */
     @Override
     public void close() throws IllegalStateException, RuntimeException {
@@ -2311,16 +2313,17 @@ abstract class AbstractOffHeapCache<K, V> extends AbstractCache<K, V> {
                 return;
             }
 
+            // Create every step while the cache can still be closed again. Creating one allocates, so
+            // on an exhausted heap a step created later could fail outside run() and skip the native
+            // deallocation, which no later close() would retry.
+            final Runnable[] steps = { this::cancelMaintenance, this::removeShutdownHook, () -> removeAllEntriesOnClose(failures), this::releaseEntryIndex,
+                    () -> removeOrphanedStoreBytesOnClose(failures), this::releaseAllocatorMetadata, this::deallocate, this::closeStoreAndReleaseCallbacks };
+
             closed = true;
 
-            failures.run(this::cancelMaintenance);
-            failures.run(this::removeShutdownHook);
-            failures.run(() -> removeAllEntriesOnClose(failures));
-            failures.run(this::releaseEntryIndex);
-            failures.run(() -> removeOrphanedStoreBytesOnClose(failures));
-            failures.run(this::releaseAllocatorMetadata);
-            failures.run(this::deallocate);
-            failures.run(this::closeStoreAndReleaseCallbacks);
+            for (final Runnable step : steps) {
+                failures.run(step);
+            }
 
             if (failures.first != null) {
                 rethrowUnchecked(failures.first);
@@ -2361,16 +2364,21 @@ abstract class AbstractOffHeapCache<K, V> extends AbstractCache<K, V> {
             if (first == null) {
                 first = failure;
             } else if (first != failure) {
-                // A store can rethrow one instance for thousands of keys. Allocate only on a
-                // second distinct failure and avoid copying the growing suppressed list per key.
-                if (suppressed == null) {
-                    suppressed = new IdentityHashMap<>(4);
-                    for (final Throwable previous : first.getSuppressed()) {
-                        suppressed.put(previous, Boolean.TRUE);
+                try {
+                    // A store can rethrow one instance for thousands of keys. Allocate only on a
+                    // second distinct failure and avoid copying the growing suppressed list per key.
+                    if (suppressed == null) {
+                        suppressed = new IdentityHashMap<>(4);
+                        for (final Throwable previous : first.getSuppressed()) {
+                            suppressed.put(previous, Boolean.TRUE);
+                        }
                     }
-                }
-                if (suppressed.put(failure, Boolean.TRUE) == null) {
-                    first.addSuppressed(failure);
+                    if (suppressed.put(failure, Boolean.TRUE) == null) {
+                        first.addSuppressed(failure);
+                    }
+                } catch (final OutOfMemoryError ignored) {
+                    // Lose a secondary failure rather than the remaining steps. The cache is already
+                    // marked closed, so no later close() would deallocate the native region.
                 }
             }
         }
@@ -2380,7 +2388,9 @@ abstract class AbstractOffHeapCache<K, V> extends AbstractCache<K, V> {
         final ScheduledFuture<?> future = maintenanceFuture;
         if (future != null) {
             maintenanceFuture = null;
-            future.cancel(true);
+            // The caller's exclusive lifecycle hold means no pass is inside the cache. An interrupt
+            // could reach only a pass that has unlocked and is delivering its warnings to the logger.
+            future.cancel(false);
         }
     }
 
@@ -2900,7 +2910,12 @@ abstract class AbstractOffHeapCache<K, V> extends AbstractCache<K, V> {
                 // Nested calls may catch their own failures. Only the outermost caller
                 // knows which failure will escape and whether this is a background pass.
                 if (failure != null || context == WarningContext.CLOSE || (context == WarningContext.OPERATION && diagnostic instanceof Error)) {
-                    failure = mergeFailure(failure, diagnostic);
+                    try {
+                        failure = mergeFailure(failure, diagnostic);
+                    } catch (final OutOfMemoryError ignored) {
+                        // Suppression may allocate after the lock has been released. Keep the original
+                        // failure and continue delivering any remaining warnings, as in CloseFailures.
+                    }
                 }
             }
         }
@@ -3893,8 +3908,9 @@ abstract class AbstractOffHeapCache<K, V> extends AbstractCache<K, V> {
 
     /**
      * Returns fully empty segments to the free pool so they can be re-dedicated to any slot size.
-     * Called by the maintenance pass, the vacate pass, and {@link #clear()}; allocation calls
-     * {@link #reclaimEmptySegmentsLocked()} directly.
+     * Called by the maintenance pass, the vacate pass, {@link #clear()}, and the cleanup of an entry
+     * the map failed to link; allocation and the discarding of unpublished slots already hold the
+     * lock and call {@link #reclaimEmptySegmentsLocked()} directly.
      */
     private void reclaimEmptySegments() {
         synchronized (allocatorLock) {

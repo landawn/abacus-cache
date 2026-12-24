@@ -515,9 +515,9 @@ public class MemcachedLock<K, V> implements AutoCloseable {
      * <p><b>Interruption:</b> like {@link java.util.concurrent.locks.Lock#unlock()}, the release is
      * attempted even if the calling thread's interrupt status is already set (for example, in the
      * {@code finally} block of a cancelled task). The status is cleared only for this call's Memcached
-     * operation and is restored before the method returns or throws. An interrupt that arrives while
-     * waiting for the server's response still ends that wait and is reported as a release failure
-     * with the thread's interrupt status restored.
+     * operation and is restored before the method returns or throws. An interrupt that arrives during
+     * that operation still ends it, possibly before the delete is sent, and is reported as a release
+     * failure with the thread's interrupt status restored. The key can then remain until its TTL.
      *
      * <p>Use {@link #unlockQuietly(Object)} in a {@code finally} block when a communication
      * failure during release could mask an exception from the guarded work.
@@ -565,8 +565,8 @@ public class MemcachedLock<K, V> implements AutoCloseable {
      * <p>Key validation runs even after close. Invalid targets, invalid keys and failures in
      * {@link #toKey(Object)} still throw. Keep the target immutable and key derivation
      * deterministic. A pending interrupt is preserved while allowing a release attempt.
-     * An interruption during the response wait restores the interrupt status and returns
-     * {@code false}.
+     * An interruption while the delete is being queued or awaiting its response restores the
+     * interrupt status and returns {@code false}.
      *
      * <p><b>Usage Examples:</b>
      * <pre>{@code
@@ -716,6 +716,8 @@ public class MemcachedLock<K, V> implements AutoCloseable {
      * <p>The default implementation uses {@link N#stringOf(Object)} to convert
      * the target to a string representation, prepending the configured {@code keyPrefix} when one was
      * supplied to {@link #MemcachedLock(String, String)} or {@link #MemcachedLock(String, String, long)}.
+     * Targets with the same text share one lease. The text can be less precise than the target.
+     * For example, it keeps only the whole seconds of a {@link java.util.Date}.
      * Subclasses may override this to:
      * <ul>
      * <li>Add namespace prefixes to avoid key collisions</li>
@@ -829,14 +831,14 @@ public class MemcachedLock<K, V> implements AutoCloseable {
      * @return {@code true} if an entry was deleted, {@code false} if no entry existed
      * @throws IllegalStateException if the client has been disconnected or the delete cannot be enqueued
      * @throws IllegalArgumentException if the client rejects {@code key}
-     * @throws RuntimeException if the delete fails, times out, or its response wait is interrupted
+     * @throws RuntimeException if the delete fails, times out, or is interrupted
      */
     private boolean removeEvenIfInterrupted(final String key) throws IllegalStateException, IllegalArgumentException, RuntimeException {
         // spymemcached waits interruptibly before enqueueing ANY operation (TCPMemcachedNodeImpl.addOp
         // awaits a latch), so on an already-interrupted thread - typically the finally block of a
         // cancelled task - the delete would never be sent and the lease would stay held until its TTL.
         // Release is cleanup, like Lock.unlock(): clear the status for this one call and restore it.
-        // An interrupt that arrives during the response wait still ends that wait.
+        // An interrupt that arrives during the call still ends the enqueue or response wait.
         final boolean interrupted = Thread.interrupted();
 
         try {

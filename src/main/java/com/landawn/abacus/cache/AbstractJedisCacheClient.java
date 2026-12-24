@@ -61,10 +61,11 @@ import redis.clients.jedis.params.SetParams;
  *       to the owning node using the cluster slot map.</li>
  * </ul>
  *
- * <p><b>Serialization:</b> The default Kryo parser preserves nanosecond timestamps and handles
- * {@link java.util.UUID} without reflective access to its fields. Global UUID registrations and
- * custom timestamp serializers configured before the first use of the default cache codec
- * take precedence. Use a fresh key namespace when
+ * <p><b>Serialization:</b> The default Kryo parser preserves nanosecond timestamps, keeps the
+ * offset of a {@link java.time.ZonedDateTime} whose local time occurs twice when clocks go back,
+ * and handles {@link java.util.UUID} without reflective access to its fields. Global UUID
+ * registrations and custom timestamp or {@code ZonedDateTime} serializers configured before the
+ * first use of the default cache codec take precedence. Use a fresh key namespace when
  * upgrading readers and writers of these types together. A null value is stored as an empty byte
  * array. Unpaired UTF-16 surrogates in keys are rejected before UTF-8 conversion.
  * The parser does not track object references, so shared references are duplicated in the payload
@@ -354,10 +355,12 @@ abstract class AbstractJedisCacheClient<T> extends AbstractDistributedCacheClien
      * Retrieves multiple values from the cache, returning a map of only the keys that were found.
      * Keys that are absent, expired, or decode to {@code null} are omitted from the result.
      *
-     * <p>All keys are validated before the first request. Each distinct key is requested once.
+     * <p>All keys are validated and duplicates are removed before the first request.
      * Standalone clients batch up to 1,000 keys per shard using {@code MGET}, which reports a
      * non-string value as a miss. Cluster clients batch multiple keys that map to the same hash slot
      * (such as hash-tagged keys) with {@code MGET} and issue {@code GET} for single-key slots.
+     * When a migrating slot rejects a batch with {@code TRYAGAIN}, the cluster client retries
+     * each key in that batch with a separate {@code MGET}, preserving the non-string miss rule.
      * Subclasses of {@link JRedisCluster} use individual {@code GET} commands so custom key
      * encoding and routing apply. A {@code GET} fails with {@code WRONGTYPE} for a non-string
      * value. Separate requests can observe different points in time.
@@ -560,11 +563,14 @@ abstract class AbstractJedisCacheClient<T> extends AbstractDistributedCacheClien
         return result;
     }
 
-    /** MGET replies are positional. Validate the full batch before decoding any entry. */
     final void readBatch(final UnifiedJedis client, final byte[][] encoded, final Iterator<String> names, final Map<String, T> result) {
-        final List<byte[]> values = dispatch(() -> client.mget(encoded));
-        if (values == null || values.size() != encoded.length) {
-            throw new JedisException("Expected " + encoded.length + " MGET results, received " + (values == null ? "null" : values.size()));
+        decodeBatch(dispatch(() -> client.mget(encoded)), encoded.length, names, result);
+    }
+
+    /** MGET replies are positional. Validate the full batch before decoding any entry. */
+    final void decodeBatch(final List<byte[]> values, final int expected, final Iterator<String> names, final Map<String, T> result) {
+        if (values == null || values.size() != expected) {
+            throw new JedisException("Expected " + expected + " MGET results, received " + (values == null ? "null" : values.size()));
         }
 
         for (final byte[] bytes : values) {

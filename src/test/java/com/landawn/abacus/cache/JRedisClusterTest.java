@@ -48,8 +48,10 @@ import redis.clients.jedis.ConnectionPool;
 import redis.clients.jedis.HostAndPort;
 import redis.clients.jedis.JedisClusterInfoCache;
 import redis.clients.jedis.RedisClusterClient;
+import redis.clients.jedis.exceptions.JedisAskDataException;
 import redis.clients.jedis.exceptions.JedisBroadcastException;
 import redis.clients.jedis.exceptions.JedisClusterOperationException;
+import redis.clients.jedis.exceptions.JedisDataException;
 import redis.clients.jedis.exceptions.JedisException;
 import redis.clients.jedis.providers.ClusterConnectionProvider;
 
@@ -811,6 +813,95 @@ class JRedisClusterTest {
         // Even a single leftover key must use MGET for consistent handling of non-string values.
         assertEquals(tailSize == 0 ? List.of(JRedis.MGET_BATCH_SIZE) : List.of(JRedis.MGET_BATCH_SIZE, tailSize), batchSizes);
         verify(mockCluster, Mockito.never()).get(any(byte[].class));
+    }
+
+    @ParameterizedTest
+    @ValueSource(strings = { "NOPERM this user has no permissions to run the 'mget' command", "TRYAGAIN_LATER" })
+    void getBulkPropagatesOtherBatchRejectionsWithoutRetrying(final String message) {
+        final JedisDataException rejected = new JedisDataException(message);
+        rejected.addSuppressed(new JedisDataException("TRYAGAIN unrelated cleanup failure"));
+        when(mockCluster.mget(any(byte[][].class))).thenThrow(rejected);
+
+        assertSame(rejected, assertThrows(JedisDataException.class, () -> cache.getBulk("{tag}:a", "{tag}:b")));
+        verify(mockCluster, times(1)).mget(any(byte[][].class));
+    }
+
+    @Test
+    void decoderFailureAfterAnEarlierHitCannotTriggerSlotMigrationRetries() {
+        final JedisDataException failure = new JedisDataException("TRYAGAIN Multiple keys request during rehashing of slot");
+        final byte[] first = cache.encode("before");
+        final byte[] second = cache.encode("second");
+        when(mockCluster.mget(any(byte[][].class))).thenReturn(List.of(first, second)).thenReturn(java.util.Collections.singletonList(null));
+
+        // A decoder can consult a different Redis cache. Its failure belongs to that lookup.
+        final JRedisCluster<Object> reader = Mockito.spy(cache);
+        Mockito.doThrow(failure).when(reader).decode(second);
+        assertSame(failure, assertThrows(JedisDataException.class, () -> reader.getBulk("{tag}:a", "{tag}:b")));
+        verify(reader).decode(first);
+        verify(mockCluster, times(1)).mget(any(byte[][].class));
+    }
+
+    @Test
+    void singleKeyMigrationRetryFailureStopsTheBatch() {
+        final JedisDataException failure = new JedisDataException("TRYAGAIN");
+        when(mockCluster.mget(any(byte[][].class))).thenThrow(new JedisDataException("TRYAGAIN slot migrating")).thenThrow(failure);
+        assertSame(failure, assertThrows(JedisDataException.class, () -> cache.getBulk(List.of("{tag}:a", "{tag}:b"))));
+        verify(mockCluster, times(2)).mget(any(byte[][].class));
+        verify(mockCluster).mget(utf8("{tag}:a"));
+    }
+
+    // While a slot migrates, Redis answers MGET with TRYAGAIN unless one node holds every key. Jedis
+    // does not retry that reply, but does follow the ASK redirection that a one-key MGET receives.
+    @Test
+    @SuppressWarnings("unchecked")
+    void getBulkReadsKeysIndividuallyWhileTheirSlotMigrates() {
+        final HostAndPort importing = new HostAndPort("127.0.0.1", 7001);
+        final Map<String, byte[]> sourceKeys = Map.of("{tag}:unmoved", cache.encode("old owner"));
+        final Map<String, byte[]> targetKeys = Map.of("{tag}:moved", cache.encode("new owner"));
+        final Connection source = mock(Connection.class);
+        final Connection target = mock(Connection.class);
+        when(source.executeCommand(any(redis.clients.jedis.CommandObject.class))).thenAnswer(invocation -> {
+            final List<byte[]> values = replyFrom(sourceKeys, invocation.getArgument(0));
+            if (!values.contains(null)) {
+                return values;
+            }
+            if (values.stream().allMatch(java.util.Objects::isNull)) {
+                throw new JedisAskDataException("ASK 8338 127.0.0.1:7001", importing, 8338);
+            }
+            throw new JedisDataException("TRYAGAIN Multiple keys request during rehashing of slot");
+        });
+        when(target.executeCommand(any(redis.clients.jedis.CommandObject.class))).thenAnswer(invocation -> {
+            final List<byte[]> values = replyFrom(targetKeys, invocation.getArgument(0));
+            if (values.size() > 1 && values.contains(null)) {
+                throw new JedisDataException("TRYAGAIN Multiple keys request during rehashing of slot");
+            }
+            return values;
+        });
+        final ClusterConnectionProvider provider = mock(ClusterConnectionProvider.class);
+        when(provider.getConnection(any(redis.clients.jedis.CommandArguments.class))).thenReturn(source);
+        when(provider.getConnection(importing)).thenReturn(target);
+        final RedisClusterClient cluster = RedisClusterClient.builder()
+                .nodes(java.util.Set.of(new HostAndPort("127.0.0.1", 7000)))
+                .connectionProvider(provider)
+                .maxTotalRetriesDuration(Duration.ofSeconds(10))
+                .build();
+        final JRedisCluster<Object> migrating = new JRedisCluster<>("127.0.0.1:7000", cluster);
+
+        try {
+            assertEquals(Map.of("{tag}:unmoved", "old owner", "{tag}:moved", "new owner"), migrating.getBulk("{tag}:unmoved", "{tag}:moved", "{tag}:missing"));
+            // The importing node rejects a batch on its own when all keys have left the old owner.
+            assertEquals(Map.of("{tag}:moved", "new owner"), migrating.getBulk("{tag}:moved", "{tag}:missing"));
+        } finally {
+            migrating.disconnect();
+        }
+    }
+
+    private static List<byte[]> replyFrom(final Map<String, byte[]> stored, final redis.clients.jedis.CommandObject<?> command) {
+        final List<byte[]> values = new java.util.ArrayList<>();
+        for (int i = 1; i < command.getArguments().size(); i++) {
+            values.add(stored.get(new String(command.getArguments().get(i).getRaw(), StandardCharsets.UTF_8)));
+        }
+        return values;
     }
 
     @Test

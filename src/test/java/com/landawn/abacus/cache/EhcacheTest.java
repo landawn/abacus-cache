@@ -36,7 +36,9 @@ import org.ehcache.config.builders.CacheManagerBuilder;
 import org.ehcache.config.builders.ExpiryPolicyBuilder;
 import org.ehcache.config.builders.ResourcePoolsBuilder;
 import org.ehcache.config.builders.WriteBehindConfigurationBuilder;
+import org.ehcache.config.units.MemoryUnit;
 import org.ehcache.impl.internal.TimeSourceConfiguration;
+import org.ehcache.spi.copy.Copier;
 import org.ehcache.spi.loaderwriter.CacheLoaderWriter;
 import org.ehcache.spi.loaderwriter.CacheLoadingException;
 import org.ehcache.spi.loaderwriter.CacheWritingException;
@@ -353,6 +355,41 @@ class EhcacheTest {
         }
     }
 
+    @Test
+    void putAllReturnsNormallyAndDropsEveryRequestedKeyWhenOneValueCannotBeCopied() {
+        final Copier<String> copier = new Copier<>() {
+            @Override
+            public String copyForRead(final String value) {
+                return value;
+            }
+
+            @Override
+            public String copyForWrite(final String value) {
+                if ("uncopyable".equals(value)) {
+                    throw new IllegalStateException("cannot copy");
+                }
+                return value;
+            }
+        };
+        final CacheManager manager = CacheManagerBuilder.newCacheManagerBuilder().build(true);
+        try {
+            final Ehcache<String, String> wrapper = new Ehcache<>(manager.createCache("copied",
+                    CacheConfigurationBuilder.newCacheConfigurationBuilder(String.class, String.class, ResourcePoolsBuilder.heap(10)).withValueCopier(copier)));
+            wrapper.putAll(Map.of("a", "old", "b", "old", "other", "old"));
+
+            // The bulk path hides the failure behind the resilience strategy, unlike a single put.
+            assertThrows(IllegalStateException.class, () -> wrapper.put("a", "uncopyable"));
+            assertEquals("old", wrapper.getOrNull("a"));
+
+            wrapper.putAll(Map.of("a", "new", "b", "uncopyable"));
+            assertNull(wrapper.getOrNull("a"));
+            assertNull(wrapper.getOrNull("b"));
+            assertEquals("old", wrapper.getOrNull("other"));
+        } finally {
+            manager.close();
+        }
+    }
+
     @ParameterizedTest(name = "null key: {0}")
     @ValueSource(booleans = { false, true })
     void putAllRejectsInvalidEntriesBeforeWritingAnything(final boolean nullKey) {
@@ -567,6 +604,34 @@ class EhcacheTest {
             assertThrows(IllegalArgumentException.class, () -> wrapper.removeAll(null));
         } finally {
             cm.close();
+        }
+    }
+
+    /** Pins the class-level warning: a store failure makes the default resilience strategy call the writer's delete. */
+    @Test
+    void storeFailureCleanupDeletesTheKeyThroughTheWriter() {
+        final String tooLarge = "x".repeat(3 * 1024 * 1024); // the whole off-heap tier holds 1 MB
+        final RecordingWriter writer = new RecordingWriter(0) {
+            @Override
+            public String load(final String key) {
+                super.load(key);
+                return tooLarge;
+            }
+        };
+        final CacheManager manager = CacheManagerBuilder.newCacheManagerBuilder().build(true);
+        try {
+            final Ehcache<String, String> wrapper = new Ehcache<>(manager.createCache("small",
+                    CacheConfigurationBuilder
+                            .newCacheConfigurationBuilder(String.class, String.class, ResourcePoolsBuilder.newResourcePoolsBuilder().offheap(1, MemoryUnit.MB))
+                            .withLoaderWriter(writer)));
+
+            assertEquals(tooLarge, wrapper.getOrNull("read"));
+            assertEquals("delete read", writer.calls.getLast());
+
+            assertTrue(wrapper.put("written", tooLarge));
+            assertEquals("delete written", writer.calls.getLast());
+        } finally {
+            manager.close();
         }
     }
 
@@ -860,7 +925,7 @@ class EhcacheTest {
      * Records each loader/writer callback as one string, e.g. {@code "load m"} or {@code "writeAll [a, b, c]"}.
      * Loads resolve every key to {@code "loaded-" + key}.
      */
-    private static final class RecordingWriter implements CacheLoaderWriter<String, String> {
+    private static class RecordingWriter implements CacheLoaderWriter<String, String> {
         final List<String> calls = new CopyOnWriteArrayList<>();
         private final CountDownLatch expectedCalls;
 

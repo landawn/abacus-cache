@@ -154,18 +154,7 @@ public abstract class AbstractCache<K, V> implements Cache<K, V> {
     }
 
     static ThreadPoolExecutor createAsyncPool(final int workers) {
-        final ThreadFactory factory = cacheThread().daemon().name("abacus-cache-", 0).factory();
-        // A worker may serve many tasks. Count once per thread lifetime so ordinary
-        // submissions after a burst need no ThreadPoolExecutor.getPoolSize() lock.
-        final AtomicInteger liveWorkers = new AtomicInteger();
-        return new AsyncPool(workers, task -> factory.newThread(() -> {
-            liveWorkers.incrementAndGet();
-            try {
-                task.run();
-            } finally {
-                liveWorkers.decrementAndGet();
-            }
-        }), liveWorkers);
+        return new AsyncPool(workers, cacheThread().daemon().name("abacus-cache-", 0).factory());
     }
 
     // A fixed core starts a thread on every submission until the core is full, even for
@@ -174,12 +163,22 @@ public abstract class AbstractCache<K, V> implements Cache<K, V> {
         // Count submissions in progress as well as queued and running work. A sample of
         // getActiveCount() misses tasks between dequeue and execution and can stall growth.
         private final AtomicInteger outstanding = new AtomicInteger();
-        private final AtomicInteger liveWorkers;
+        // A worker may serve many tasks. Count once per thread lifetime so ordinary
+        // submissions after a burst need no ThreadPoolExecutor.getPoolSize() lock.
+        private final AtomicInteger liveWorkers = new AtomicInteger();
         private volatile boolean resetting;
 
-        AsyncPool(final int workers, final ThreadFactory factory, final AtomicInteger liveWorkers) {
+        AsyncPool(final int workers, final ThreadFactory factory) {
             super(1, workers, 180L, TimeUnit.SECONDS, new ArrayBlockingQueue<>(1024), factory);
-            this.liveWorkers = liveWorkers;
+            setThreadFactory(worker -> factory.newThread(() -> {
+                liveWorkers.incrementAndGet();
+                try {
+                    worker.run();
+                } finally {
+                    liveWorkers.decrementAndGet();
+                    replaceRetiredWorker();
+                }
+            }));
             allowCoreThreadTimeOut(true);
         }
 
@@ -201,6 +200,32 @@ public abstract class AbstractCache<K, V> implements Cache<K, V> {
             } catch (final Throwable failure) {
                 outstanding.decrementAndGet();
                 throw failure;
+            }
+            replaceRetiredWorker();
+        }
+
+        /**
+         * Starts a worker for a task queued while an idle worker was retiring. A worker whose
+         * keep-alive has expired leaves without checking the queue again, and ThreadPoolExecutor
+         * replaces it only if it was the last one. The task would otherwise wait for a busy worker
+         * or for the next submission. A submitter queues its task before reading liveWorkers, and
+         * a retiring worker lowers liveWorkers before reading the queue, so one of them sees the other.
+         */
+        private void replaceRetiredWorker() {
+            if (liveWorkers.get() >= Math.min(outstanding.get(), getCorePoolSize()) || getQueue().isEmpty()) {
+                return;
+            }
+
+            // Several workers can retire together and see the same queued task. Count replacements
+            // that have been started but have not entered run() yet, and reserve one at a time.
+            synchronized (outstanding) {
+                if (getPoolSize() < outstanding.get()) {
+                    try {
+                        prestartCoreThread();
+                    } catch (final OutOfMemoryError e) {
+                        // No native thread is available. The task was accepted and stays queued for a busy worker.
+                    }
+                }
             }
         }
 

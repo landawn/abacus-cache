@@ -637,8 +637,8 @@ public final class CacheFactory {
      * @param provider the cache provider specification string in format "ClassName(param1,param2,...)" (must not be null, empty, or blank)
      * @return a new Cache instance configured according to the specification
      * @throws IllegalArgumentException if a required argument is missing, malformed, ambiguous
-     *         or out of range, or the custom provider is unavailable, has an unsupported type
-     *         or lacks a matching constructor
+     *         or out of range, or the custom provider cannot be found or linked, has an unsupported
+     *         type or lacks a matching constructor
      * @throws IllegalStateException for the Redis and RedisCluster providers, if the optional Kryo dependency
      *         (required by the Jedis cache clients) is not on the classpath or cannot be initialized
      * @throws UncheckedIOException if creating the Memcached client's selector or sockets fails
@@ -715,11 +715,24 @@ public final class CacheFactory {
                 throw new IllegalArgumentException("Custom cache class must implement Cache: " + className);
             }
 
-            // Reject interfaces, abstract classes, enums, and non-static inner/local/anonymous classes
-            // before TypeAttrParser.newInstance: otherwise an enum or inner class fails with a misleading
-            // constructor error or triggers enclosing-class instantiation/static initialization first.
-            if (Modifier.isAbstract(cls.getModifiers()) || cls.isEnum() || cls.isLocalClass() || cls.isAnonymousClass()
-                    || (cls.isMemberClass() && !Modifier.isStatic(cls.getModifiers()))) {
+            final boolean unsupported;
+
+            try {
+                // Reject interfaces, abstract classes, enums, and non-static inner/local/anonymous classes
+                // before TypeAttrParser.newInstance: otherwise an enum or inner class fails with a misleading
+                // constructor error or triggers enclosing-class instantiation/static initialization first.
+                unsupported = Modifier.isAbstract(cls.getModifiers()) || cls.isEnum() || cls.isLocalClass() || cls.isAnonymousClass()
+                        || (cls.isMemberClass() && !Modifier.isStatic(cls.getModifiers()));
+
+                // A class that loads can still refer to a missing enclosing class or constructor parameter
+                // type. Link it here, which does not initialize it, so that such a failure is reported as an
+                // unusable provider and stays distinct from an Error raised by its static initializer.
+                cls.getDeclaredConstructors();
+            } catch (final LinkageError e) {
+                throw new IllegalArgumentException("Cannot link custom cache class: " + className, e);
+            }
+
+            if (unsupported) {
                 throw new IllegalArgumentException("Custom cache class must be a concrete class (top-level or static nested, non-enum): " + className);
             }
 

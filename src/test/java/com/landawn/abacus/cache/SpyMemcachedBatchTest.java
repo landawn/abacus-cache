@@ -32,6 +32,7 @@ import java.nio.charset.StandardCharsets;
 import java.util.AbstractCollection;
 import java.util.ArrayDeque;
 import java.util.ArrayList;
+import java.util.Collection;
 import java.util.Iterator;
 import java.util.List;
 import java.util.Map;
@@ -64,6 +65,7 @@ import net.spy.memcached.BroadcastOpFactory;
 import net.spy.memcached.CachedData;
 import net.spy.memcached.ConnectionFactory;
 import net.spy.memcached.DefaultConnectionFactory;
+import net.spy.memcached.FailureMode;
 import net.spy.memcached.MemcachedConnection;
 import net.spy.memcached.MemcachedNode;
 import net.spy.memcached.NodeLocator;
@@ -108,11 +110,15 @@ class SpyMemcachedBatchTest {
     }
 
     private void createTwoNodeClient(final long timeout, final Transcoder<Object> transcoder) {
+        createTwoNodeClient(timeout, transcoder, DefaultConnectionFactory.DEFAULT_FAILURE_MODE);
+    }
+
+    private void createTwoNodeClient(final long timeout, final Transcoder<Object> transcoder, final FailureMode failureMode) {
         try (MockedConstruction<MemcachedConnection> connections = mockConstruction(MemcachedConnection.class, (mock, context) -> {
             connectionFactory = (ConnectionFactory) context.arguments().get(1);
             operationFactory = (OperationFactory) context.arguments().getLast();
         })) {
-            client = new SpyMemcached<>("127.0.0.1:11211,127.0.0.1:11212", timeout, DefaultConnectionFactory.DEFAULT_FAILURE_MODE, transcoder) {
+            client = new SpyMemcached<>("127.0.0.1:11211,127.0.0.1:11212", timeout, failureMode, transcoder) {
                 @Override
                 protected <R> R resultOf(final Future<R> future) {
                     // Subclasses can also call the untimed Future.get() from this hook.
@@ -1273,6 +1279,86 @@ class SpyMemcachedBatchTest {
         assertTrue(read.cancel(true));
     }
 
+    /** The driver drops a connection, with every request on it, after too many consecutive timeouts. */
+    @Test
+    void pollingOneBulkReadRepeatedlyCountsAsOneTimeout() throws Exception {
+        final SocketChannel channel = mock(SocketChannel.class);
+        when(channel.isConnected()).thenReturn(true);
+        final MemcachedNode node = connectionFactory.createMemcachedNode(new InetSocketAddress("127.0.0.1", 11211), channel, 128);
+        node.connected();
+        final List<Operation> requests = new ArrayList<>();
+        doAnswer(call -> {
+            final Map<MemcachedNode, Operation> nodes = call.getArgument(0);
+            nodes.get(a).setHandlingNode(node);
+            requests.add(nodes.get(a));
+            return null;
+        }).when(connection).addOperations(any());
+
+        final Future<?> read = client.asyncGetBulk("a");
+        for (int i = 0; i < 5; i++) {
+            assertThrows(TimeoutException.class, () -> read.get(0, TimeUnit.NANOSECONDS));
+        }
+        assertEquals(1, node.getContinuousTimeout());
+
+        final Future<?> next = client.asyncGetBulk("a");
+        assertThrows(TimeoutException.class, () -> next.get(0, TimeUnit.NANOSECONDS));
+        assertEquals(2, node.getContinuousTimeout(), "each unanswered request must still count");
+        for (final Operation request : requests) {
+            reply(request, "END");
+        }
+        assertEquals(0, node.getContinuousTimeout(), "a late miss still proves that the server is responding");
+        assertEquals(Map.of(), read.get(1, TimeUnit.SECONDS));
+        assertEquals(Map.of(), next.get(1, TimeUnit.SECONDS));
+    }
+
+    @ParameterizedTest
+    @ValueSource(booleans = { false, true })
+    void bulkRepliesResetOnlyTheirOwnServerOnceEvenBetweenPolls(final boolean pollBeforeHit) throws Exception {
+        client.disconnect();
+        createTwoNodeClient(DistributedCacheClient.DEFAULT_TIMEOUT, new SerializingTranscoder());
+        final AtomicReference<Map<MemcachedNode, Operation>> requests = new AtomicReference<>();
+        doAnswer(call -> {
+            final Map<MemcachedNode, Operation> nodes = call.getArgument(0);
+            nodes.forEach((node, operation) -> operation.setHandlingNode(node));
+            requests.set(nodes);
+            return null;
+        }).when(connection).addOperations(any());
+
+        final Future<?> read = client.asyncGetBulk("a", "b");
+        if (pollBeforeHit) {
+            assertThrows(TimeoutException.class, () -> read.get(0, TimeUnit.NANOSECONDS));
+        }
+        reply(requests.get().get(a), "VALUE a 0 1\r\nx\r\nEND");
+        verify(a).setContinuousTimeout(false);
+        assertThrows(TimeoutException.class, () -> read.get(0, TimeUnit.NANOSECONDS));
+        verify(a, times(pollBeforeHit ? 1 : 0)).setContinuousTimeout(true);
+        verify(b).setContinuousTimeout(true);
+        verify(b, never()).setContinuousTimeout(false);
+
+        reply(requests.get().get(b), "END");
+        verify(b).setContinuousTimeout(false);
+        assertEquals(Map.of("a", "x"), read.get());
+        assertEquals(Map.of("a", "x"), read.get(0, TimeUnit.NANOSECONDS));
+        // Reading a completed future again must not reset timeouts from subsequent requests.
+        verify(a).setContinuousTimeout(false);
+        verify(b).setContinuousTimeout(false);
+    }
+
+    @Test
+    void bulkCancellationDoesNotResetTheServerTimeoutCount() {
+        doAnswer(call -> {
+            final Map<MemcachedNode, Operation> nodes = call.getArgument(0);
+            nodes.get(a).setHandlingNode(a);
+            return null;
+        }).when(connection).addOperations(any());
+
+        final Future<?> read = client.asyncGetBulk("a");
+        assertThrows(TimeoutException.class, () -> read.get(0, TimeUnit.NANOSECONDS));
+        assertTrue(read.cancel(true));
+        verify(a).setContinuousTimeout(true);
+        verify(a, never()).setContinuousTimeout(false);
+    }
+
     @Test
     void aFlushNeedsAnExplicitSuccessFromEveryNode() throws Exception {
         when(connection.broadcastOperation(any(), any())).thenAnswer(call -> {
@@ -1490,6 +1576,24 @@ class SpyMemcachedBatchTest {
         assertFalse(flush.get());
         assertFalse(flush.get(1, TimeUnit.SECONDS));
         assertFalse(flush.isCancelled());
+    }
+
+    @Test
+    void rejectedShutdownBarrierDoesNotAbandonAnotherServersRequests() throws Exception {
+        when(connection.broadcastOperation(any(), any())).thenAnswer(call -> {
+            final BroadcastOpFactory factory = call.getArgument(0);
+            final CountDownLatch latch = new CountDownLatch(2);
+            final Operation rejected = factory.newOp(a, latch);
+            final Operation outstanding = factory.newOp(b, latch);
+            assertThrows(OperationException.class, () -> reply(rejected, "ERROR"));
+            rejected.cancel(); // Exactly what TCPMemcachedNodeImpl.setupResend does after the error.
+            assertEquals(1, latch.getCount(), "the graceful wait must still cover the server that has not answered");
+            reply(outstanding, "VERSION 1.6.40");
+            assertEquals(0, latch.getCount());
+            return latch;
+        });
+        client.disconnect(5_000);
+        verify(connection).shutdown();
     }
 
     @ParameterizedTest
@@ -2153,6 +2257,58 @@ class SpyMemcachedBatchTest {
         assertFalse(node.hasWriteOp());
         assertSame(request, node.removeCurrentReadOp());
         assertFalse(node.hasReadOp());
+    }
+
+    /**
+     * In Redistribute mode MemcachedConnection.queueReconnect takes the unsent requests from the node and adds
+     * each back to the same node. It runs on the I/O thread, the only thread that can make room in the queue.
+     */
+    @Test
+    void connectionLossKeepsUnsentRequestsInOrderEvenIfCallersRefillTheQueue() {
+        final MemcachedNode node = connectionFactory.createMemcachedNode(new InetSocketAddress("127.0.0.1", 11211), mock(SocketChannel.class), 128);
+        final GetOperation.Callback callback = mock(GetOperation.Callback.class);
+        final List<Operation> expected = new ArrayList<>();
+        expected.add(enqueueGet(node, callback));
+
+        node.reconnecting();
+        node.setupResend();
+        final Collection<Operation> toRedistribute = node.destroyInputQueue();
+        for (int i = 0; i < DefaultConnectionFactory.DEFAULT_OP_QUEUE_LEN; i++) {
+            expected.add(enqueueGet(node, callback));
+        }
+        for (final Operation request : toRedistribute) {
+            assertEquals(OperationState.WRITE_QUEUED, request.getState());
+            node.addOp(request); // Blocks for ten seconds and then discards the remaining requests if the queue is full.
+        }
+
+        node.copyInputQueue();
+        node.connected();
+        for (final Operation request : expected) {
+            assertSame(request, node.removeCurrentWriteOp());
+        }
+        assertFalse(node.hasWriteOp());
+    }
+
+    @Test
+    void connectionLossStillHandsUnsentRequestsToTheDriverForCancellation() {
+        client.disconnect();
+        createTwoNodeClient(DistributedCacheClient.DEFAULT_TIMEOUT, null, FailureMode.Cancel);
+        final MemcachedNode node = connectionFactory.createMemcachedNode(new InetSocketAddress("127.0.0.1", 11211), mock(SocketChannel.class), 128);
+        final GetOperation.Callback callback = mock(GetOperation.Callback.class);
+        final List<Operation> requests = List.of(enqueueGet(node, callback), enqueueGet(node, callback));
+        node.reconnecting();
+        node.setupResend();
+        assertEquals(requests, List.copyOf(node.destroyInputQueue()));
+        node.copyInputQueue();
+        assertFalse(node.hasWriteOp());
+    }
+
+    private Operation enqueueGet(final MemcachedNode node, final GetOperation.Callback callback) {
+        final Operation request = operationFactory.get("a", callback);
+        request.setHandlingNode(node);
+        request.initialize();
+        node.addOp(request);
+        return request;
     }
 
     @ParameterizedTest

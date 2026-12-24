@@ -17,6 +17,11 @@ package com.landawn.abacus.cache;
 import java.io.OutputStream;
 import java.lang.reflect.Array;
 import java.sql.Timestamp;
+import java.time.DateTimeException;
+import java.time.LocalDateTime;
+import java.time.ZoneId;
+import java.time.ZoneOffset;
+import java.time.ZonedDateTime;
 import java.util.UUID;
 
 import com.esotericsoftware.kryo.ClassResolver;
@@ -30,6 +35,7 @@ import com.esotericsoftware.kryo.io.Output;
 import com.esotericsoftware.kryo.serializers.DefaultArraySerializers;
 import com.esotericsoftware.kryo.serializers.DefaultSerializers;
 import com.esotericsoftware.kryo.serializers.ImmutableSerializer;
+import com.esotericsoftware.kryo.serializers.TimeSerializers;
 import com.landawn.abacus.parser.KryoParser;
 import com.landawn.abacus.parser.ParserFactory;
 import com.landawn.abacus.util.N;
@@ -79,6 +85,11 @@ final class CacheKryo {
         if (existing.uuidId >= 0) {
             // FieldSerializer cannot access UUID's private fields on a modular JDK.
             parser.register(UUID.class, new CacheUuidSerializer(), existing.uuidId);
+        }
+        if (existing.zonedDateTimeId >= 0) {
+            parser.register(ZonedDateTime.class, new CacheZonedDateTimeSerializer(), existing.zonedDateTimeId);
+        } else if (existing.defaultZonedDateTime) {
+            parser.register(ZonedDateTime.class, new CacheZonedDateTimeSerializer());
         }
         return parser;
     }
@@ -171,8 +182,10 @@ final class CacheKryo {
      */
     private static final class Registrations implements RegistrationProbe {
         private boolean defaultTimestamp;
+        private boolean defaultZonedDateTime;
         private int timestampId = -1;
         private int uuidId = -1;
+        private int zonedDateTimeId = -1;
 
         @Override
         public void write(final Kryo kryo, final Output output) {
@@ -181,7 +194,7 @@ final class CacheKryo {
             if (timestamp == null) {
                 // If an application displaced Timestamp from its built-in ID, assign a stable
                 // explicit ID instead of an automatic one that shifts with unrelated global registrations.
-                timestampId = nextFreeId(resolver, 16_380, -1);
+                timestampId = nextFreeId(resolver, 16_380);
             } else if (timestamp.getSerializer().getClass() == DefaultSerializers.DateSerializer.class) {
                 defaultTimestamp = true;
             }
@@ -189,13 +202,22 @@ final class CacheKryo {
                 // An automatic ID moves whenever an unrelated class is registered globally.
                 // Start at the last two-byte class tag (Kryo adds two), skipping IDs the
                 // application already owns. No global registrations are changed.
-                uuidId = nextFreeId(resolver, 16_381, timestampId);
+                uuidId = nextFreeId(resolver, 16_381);
+            }
+            final Registration zonedDateTime = resolver.getRegistration(ZonedDateTime.class);
+            if (zonedDateTime == null) {
+                // A displaced type otherwise falls back to Kryo's lossy serializer. The new registration
+                // also reads legacy class-name headers, which Kryo resolves by type.
+                zonedDateTimeId = nextFreeId(resolver, 16_382);
+            } else {
+                defaultZonedDateTime = zonedDateTime.getSerializer().getClass() == TimeSerializers.ZonedDateTimeSerializer.class;
             }
         }
 
-        private static int nextFreeId(final ClassResolver resolver, final int startId, final int reservedId) {
+        private int nextFreeId(final ClassResolver resolver, final int startId) {
             int id = startId;
-            while (id == reservedId || resolver.getRegistration(id) != null) {
+            // IDs chosen earlier in this probe have not yet been registered on the parser.
+            while (id == timestampId || id == uuidId || resolver.getRegistration(id) != null) {
                 id++;
             }
             return id;
@@ -313,6 +335,48 @@ final class CacheKryo {
         public UUID read(final Kryo kryo, final Input input, final Class<? extends UUID> type) {
             final long least = input.readVarLong(false);
             return new UUID(input.readVarLong(false), least);
+        }
+    }
+
+    /**
+     * Kryo's ZonedDateTimeSerializer omits the offset. When clocks go back, one local time occurs
+     * twice, and Kryo reads the later occurrence as the earlier one, typically an hour off. Keep
+     * its bytes for every value they restore. For a later occurrence, write a null zone ID, which
+     * Kryo never emits here, then the offset and the real zone ID. A reader without this serializer
+     * fails on the null instead of returning the wrong instant.
+     */
+    private static final class CacheZonedDateTimeSerializer extends ImmutableSerializer<ZonedDateTime> {
+        private final TimeSerializers.LocalDateTimeSerializer dateTimes = new TimeSerializers.LocalDateTimeSerializer();
+        private final TimeSerializers.ZoneOffsetSerializer offsets = new TimeSerializers.ZoneOffsetSerializer();
+
+        @Override
+        public void write(final Kryo kryo, final Output output, final ZonedDateTime value) {
+            dateTimes.write(kryo, output, value.toLocalDateTime());
+            if (!value.equals(value.withEarlierOffsetAtOverlap())) {
+                output.writeString(null);
+                offsets.write(kryo, output, value.getOffset());
+            }
+            output.writeString(value.getZone().getId());
+        }
+
+        @Override
+        public ZonedDateTime read(final Kryo kryo, final Input input, final Class<? extends ZonedDateTime> type) {
+            final LocalDateTime dateTime = dateTimes.read(kryo, input, LocalDateTime.class);
+            final String zoneId = input.readString();
+            if (zoneId != null) {
+                return ZonedDateTime.of(dateTime, ZoneId.of(zoneId));
+            }
+            // An incompatible zone database or damaged offset must not silently select another instant.
+            try {
+                final ZoneOffset offset = offsets.read(kryo, input, ZoneOffset.class);
+                final String region = input.readString();
+                if (region == null) {
+                    throw new KryoException("Missing zone ID for an explicit ZonedDateTime offset");
+                }
+                return ZonedDateTime.ofStrict(dateTime, offset, ZoneId.of(region));
+            } catch (final DateTimeException e) {
+                throw new KryoException("Invalid zone or offset for cached ZonedDateTime " + dateTime, e);
+            }
         }
     }
 }

@@ -150,10 +150,6 @@ class ForeignMemoryOffHeapCacheTest {
     // Allocation and cleanup
 
     /**
-     * Exercises the failure branch of {@code allocate()} directly: {@code Arena.allocate} rejects
-     * an overflowing size with {@link OutOfMemoryError} and a negative size with
-     * {@link IllegalArgumentException}. The failure must propagate unchanged (the fresh arena is
-    /**
      * Direct {@link ForeignMemoryOffHeapCache#allocate(long)} failures on an uninitialized instance
      * must close the temporary arena without self-suppression and propagate the allocation error.
      */

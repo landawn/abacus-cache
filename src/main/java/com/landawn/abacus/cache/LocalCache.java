@@ -34,6 +34,8 @@ import com.landawn.abacus.util.N;
  *
  * <p>Call {@link #close()} when the cache is retired. The default pool registers a JVM
  * shutdown hook that retains the pool and its entries even if periodic eviction is disabled.
+ * The hook thread also inherits the creating thread's {@link InheritableThreadLocal} values and
+ * keeps them until close, so avoid creating a long-lived cache on a thread carrying request state.
  *
  * <p><b>Capacity eviction:</b> when the cache is full, storing a <i>new</i> key makes the default
  * pool evict a batch of entries before admitting it: {@code max(1, 20%)} of the current entries,

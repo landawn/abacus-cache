@@ -18,6 +18,7 @@ import java.net.InetSocketAddress;
 import java.time.Duration;
 import java.util.ArrayList;
 import java.util.HashMap;
+import java.util.Iterator;
 import java.util.LinkedHashSet;
 import java.util.List;
 import java.util.Map;
@@ -34,6 +35,8 @@ import redis.clients.jedis.Connection;
 import redis.clients.jedis.HostAndPort;
 import redis.clients.jedis.JedisClientConfig;
 import redis.clients.jedis.RedisClusterClient;
+import redis.clients.jedis.exceptions.JedisBroadcastException;
+import redis.clients.jedis.exceptions.JedisDataException;
 import redis.clients.jedis.exceptions.JedisException;
 
 /**
@@ -44,8 +47,10 @@ import redis.clients.jedis.exceptions.JedisException;
  * uses it to send every command directly to the slot-owning node (following {@code MOVED}/{@code ASK}
  * redirects when its cached topology is stale). Objects are serialized using Kryo ({@code null}
  * values are stored as empty byte arrays; cyclic object graphs fail with {@code KryoException} or
- * {@link StackOverflowError}). For {@link java.util.UUID} and nanosecond timestamps use a
- * separate key namespace during upgrades, as described in {@link JRedis}.
+ * {@link StackOverflowError}). Upgrade readers before writing {@link java.util.UUID},
+ * sub-millisecond timestamps or the later occurrence of a repeated local time in a
+ * {@link java.time.ZonedDateTime}, or use a fresh key namespace. If a global registration
+ * takes the built-in {@code ZonedDateTime} ID, this applies to all such values. See {@link JRedis}.
  *
  * <p><b>Serialization &amp; Counters:</b> Keys are UTF-8 encoded, rejecting unpaired UTF-16 surrogates.
  * Counter keys ({@code incr}/{@code decr}, which auto-initialize missing keys to {@code 0} and allow
@@ -58,8 +63,9 @@ import redis.clients.jedis.exceptions.JedisException;
  * <p><b>Bulk reads.</b> Keys in the same hash slot, such as {@code "{tenant}:name"} and
  * {@code "{tenant}:region"}, share an {@code MGET} of up to 1,000 keys. A single key in
  * a slot uses {@code GET}. Redis treats non-string values as misses in {@code MGET} and
- * rejects them in {@code GET}. Subclasses use individual {@code GET} commands so that
- * custom key encoding and routing also apply to bulk reads.
+ * rejects them in {@code GET}. If Redis refuses a batch with {@code TRYAGAIN} because the slot
+ * is migrating, each key is retried with its own {@code MGET}. Subclasses use individual {@code GET}
+ * commands so that custom key encoding and routing also apply to bulk reads.
  *
  * <p><b>When to use this vs {@link JRedis}:</b>
  * <ul>
@@ -160,7 +166,7 @@ public class JRedisCluster<T> extends AbstractJedisCacheClient<T> {
      * loops against a partially unavailable cluster.
      *
      * @param serverUrl the Redis Cluster seed node(s) as comma- or whitespace-separated {@code host:port} pairs (ports must be in {@code [1, 65535]}). Must not be {@code null}, empty, or blank.
-     * @throws IllegalArgumentException if {@code serverUrl} is {@code null}, empty, blank, or contains no valid server addresses (including port {@code 0} or out-of-range ports)
+     * @throws IllegalArgumentException if {@code serverUrl} is {@code null}, empty, blank, or contains an invalid server address (including port {@code 0} or an out-of-range port)
      * @throws IllegalStateException if the optional Kryo dependency is not on the classpath or cannot be initialized (checked
      *         before the cluster client is built)
      * @throws RuntimeException if seed resolution, initial topology discovery, or client construction fails
@@ -208,7 +214,7 @@ public class JRedisCluster<T> extends AbstractJedisCacheClient<T> {
      *
      * @param serverUrl the Redis Cluster seed node(s) as comma- or whitespace-separated {@code host:port} pairs. Must not be {@code null}, empty, or blank.
      * @param timeout the pool wait, connection and socket read timeout in milliseconds, from 1 to {@link Integer#MAX_VALUE}
-     * @throws IllegalArgumentException if {@code serverUrl} is {@code null}, empty, blank, or contains no valid server addresses,
+     * @throws IllegalArgumentException if {@code serverUrl} is {@code null}, empty, blank, or contains an invalid server address,
      *         or if {@code timeout} is not positive or exceeds {@link Integer#MAX_VALUE}
      * @throws IllegalStateException if the optional Kryo dependency is not on the classpath or cannot be initialized (checked
      *         after {@code timeout} and non-blank {@code serverUrl} validation, before server addresses are parsed or the cluster client is built)
@@ -407,7 +413,39 @@ public class JRedisCluster<T> extends AbstractJedisCacheClient<T> {
         for (int i = 0; i < encoded.length; i++) {
             encoded[i] = names.get(i).getBytes(Charsets.UTF_8);
         }
-        readBatch(requireConnected(cluster), encoded, names.iterator(), result);
+
+        final RedisClusterClient client = requireConnected(cluster);
+        final List<byte[]> values;
+        try {
+            values = dispatch(() -> client.mget(encoded));
+        } catch (final JedisDataException e) {
+            if (names.size() == 1 || !isSlotMigrating(e)) {
+                throw e;
+            }
+            // A migrating slot is split between two nodes, and each refuses a multi-key command unless
+            // it holds every key. One miss would then fail the whole read until the migration ends.
+            // Redis serves or redirects a request for a single key. Stay on MGET, because GET would
+            // reject a non-string value instead of reporting a miss.
+            final Iterator<String> keys = names.iterator();
+            for (final byte[] key : encoded) {
+                readBatch(client, new byte[][] { key }, keys, result);
+            }
+            return;
+        }
+
+        // A custom decoder can itself throw JedisDataException after earlier hits were added.
+        // Retrying that batch could hide the failure and retain hits that are now misses.
+        decodeBatch(values, encoded.length, names.iterator(), result);
+    }
+
+    /** Jedis does not retry {@code TRYAGAIN}. It reports the reply as the cause of a broadcast failure. */
+    private static boolean isSlotMigrating(final JedisDataException failure) {
+        final Throwable reply = failure instanceof JedisBroadcastException ? failure.getCause() : failure;
+        if (!(reply instanceof JedisDataException)) {
+            return false;
+        }
+        final String message = reply.getMessage();
+        return message != null && (message.equals("TRYAGAIN") || message.startsWith("TRYAGAIN "));
     }
 
     /**
@@ -510,6 +548,8 @@ public class JRedisCluster<T> extends AbstractJedisCacheClient<T> {
      * primary in the client's current cluster view. A role change can leave that view stale
      * and a former primary can return {@code READONLY}. Jedis reports broadcast failures
      * after attempting the other nodes, which may already have flushed their data.
+     * After a connection failure or read timeout Jedis sends the command to that node again,
+     * so keys written since the first attempt can also be removed.
      *
      * <p><b>Usage Examples:</b>
      * <pre>{@code

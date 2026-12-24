@@ -68,13 +68,16 @@ import lombok.experimental.Accessors;
  *     when subclass identity, state or precision must be preserved.</li>
  * <li>The paired Kryo defaults preserve nanoseconds for exact {@link java.sql.Timestamp} values, including in
  *     arrays and bean properties, and support {@link java.util.UUID} without opening
- *     {@code java.util} to reflection. An existing global UUID registration or custom timestamp
- *     serializer takes precedence. Finish global registrations before using any built-in
+ *     {@code java.util} to reflection. They also keep the offset of a {@link java.time.ZonedDateTime}
+ *     whose local time occurs twice when clocks go back. An existing global UUID registration, or a
+ *     custom timestamp or {@code ZonedDateTime} serializer, takes precedence. Finish global
+ *     registrations before using any built-in
  *     cache codec and keep them stable. Configure both serialization callbacks to use
  *     different codecs or to handle types Kryo cannot instantiate, such as
  *     {@code Collections.unmodifiableList(...)} wrappers. When exactly one callback is
  *     supplied, its counterpart uses the ordinary Kryo parser without these cache-specific
- *     registrations. Its standard timestamp encoding has millisecond precision.</li>
+ *     registrations. Its standard timestamp encoding has millisecond precision, and its standard
+ *     {@code ZonedDateTime} encoding cannot tell the two occurrences of a repeated local time apart.</li>
  * <li>If Kryo is absent from the classpath, or cannot initialize because the JVM does not open
  *     {@code java.io} to it (see the flags below), the default callbacks serialize values as JSON,
  *     which cannot restore erased type arguments. Elements of collections, maps, generic optionals

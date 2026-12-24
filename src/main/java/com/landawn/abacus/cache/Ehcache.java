@@ -50,6 +50,13 @@ import com.landawn.abacus.util.N;
  * The wrapper checks for nulls before passing the same collection to Ehcache. This avoids
  * copying the entire batch. A loader or writer failure may leave partial results.
  *
+ * <p><b>&#9888;&#65039; Store failures with a cache writer:</b> When an internal store operation fails,
+ * for example because a value is too large for the off-heap tier, Ehcache's default resilience strategy
+ * recovers by removing the key. If a cache writer is configured, that removal also calls the writer's
+ * {@code delete}. A read, or a {@code put} that returns {@code true}, can therefore delete the record
+ * from the backing system. Size the tiers for the largest value, or configure a custom
+ * {@code ResilienceStrategy} that does not remove through the writer.
+ *
  * <p><b>Application-wide usage example:</b>
  * <pre>{@code
  * // Create cache using Ehcache 3.x API
@@ -279,7 +286,7 @@ public class Ehcache<K, V> extends AbstractCache<K, V> {
      * @throws IllegalArgumentException if {@code key} is {@code null}
      * @throws ClassCastException if {@code key} does not match the underlying cache's configured key type
      * @throws CacheWritingException if the cache writer fails
-     * @throws RuntimeException if a configured copier or resilience strategy fails while removing the entry
+     * @throws RuntimeException if the configured resilience strategy fails while handling a store failure
      */
     @Override
     public void remove(final K key) throws IllegalStateException, IllegalArgumentException, ClassCastException, CacheWritingException, RuntimeException {
@@ -317,7 +324,7 @@ public class Ehcache<K, V> extends AbstractCache<K, V> {
      *         available (for example, it was removed from or closed with its {@code CacheManager})
      * @throws IllegalArgumentException if {@code key} is {@code null}
      * @throws ClassCastException if {@code key} does not match the underlying cache's configured key type
-     * @throws RuntimeException if a configured copier or resilience strategy fails while checking the entry
+     * @throws RuntimeException if the configured resilience strategy fails while handling a store failure
      */
     @Override
     public boolean containsKey(final K key) throws IllegalStateException, IllegalArgumentException, ClassCastException, RuntimeException {
@@ -395,7 +402,7 @@ public class Ehcache<K, V> extends AbstractCache<K, V> {
      * @throws ClassCastException if {@code key} or {@code value} does not match the underlying cache's configured types
      * @throws CacheLoadingException if a configured cache loader fails
      * @throws CacheWritingException if a configured cache writer fails
-     * @throws RuntimeException if a configured copier or resilience strategy fails
+     * @throws RuntimeException if the configured resilience strategy fails while handling a store failure
      */
     public boolean remove(final K key, final V value)
             throws IllegalStateException, IllegalArgumentException, ClassCastException, CacheLoadingException, CacheWritingException, RuntimeException {
@@ -460,7 +467,7 @@ public class Ehcache<K, V> extends AbstractCache<K, V> {
      * @return {@code true} if the value was replaced, {@code false} otherwise
      * @throws IllegalStateException if the cache has been closed, or if the underlying Ehcache instance is not available
      * @throws IllegalArgumentException if {@code key}, {@code oldValue}, or {@code newValue} is {@code null}
-     * @throws ClassCastException if {@code key}, {@code oldValue}, {@code newValue}, or a loaded value does not match the underlying cache's configured types
+     * @throws ClassCastException if {@code key}, {@code oldValue}, or {@code newValue} does not match the underlying cache's configured types
      * @throws CacheLoadingException if a configured cache loader fails
      * @throws CacheWritingException if a configured cache writer fails
      * @throws RuntimeException if a configured copier or resilience strategy fails
@@ -530,7 +537,7 @@ public class Ehcache<K, V> extends AbstractCache<K, V> {
      * @throws IllegalStateException if the cache has been closed, or if the underlying Ehcache instance is not
      *         available (for example, it was removed from or closed with its {@code CacheManager})
      * @throws IllegalArgumentException if {@code keys} is {@code null} or contains a {@code null} element
-     * @throws ClassCastException if a key in {@code keys} or a loaded value does not match the underlying cache's configured types
+     * @throws ClassCastException if a key in {@code keys} does not match the underlying cache's configured key type
      * @throws BulkCacheLoadingException if the bulk cache loader fails
      * @throws RuntimeException if a configured copier or resilience strategy fails while retrieving the entries
      */
@@ -560,7 +567,10 @@ public class Ehcache<K, V> extends AbstractCache<K, V> {
      * </ul>
      *
      * <p><b>&#9888;&#65039; Partial write:</b> A {@link BulkCacheWritingException} can report
-     * both successful and failed entries; the operation is not all-or-nothing.
+     * both successful and failed entries; the operation is not all-or-nothing. An internal store
+     * failure, such as a value of the wrong type or (without a cache writer) a failing copier, goes
+     * to Ehcache's resilience strategy instead. The default strategy can return normally after
+     * dropping the requested keys from the cache, including mappings that existed before the call.
      *
      * <p><b>Note:</b> This is an Ehcache-specific method not present in the base Cache interface,
      * delegating to Ehcache's native {@code putAll}.
@@ -585,9 +595,10 @@ public class Ehcache<K, V> extends AbstractCache<K, V> {
      * @throws IllegalStateException if the cache has been closed, or if the underlying Ehcache instance is not
      *         available (for example, it was removed from or closed with its {@code CacheManager})
      * @throws IllegalArgumentException if {@code entries} is {@code null} or contains a {@code null} key or {@code null} value
-     * @throws ClassCastException if a key or value in {@code entries} does not match the underlying cache's configured types
+     * @throws ClassCastException if a key in {@code entries} does not match the underlying cache's configured key type
      * @throws BulkCacheWritingException if the bulk cache writer fails
-     * @throws RuntimeException if a configured copier or resilience strategy fails while storing the entries
+     * @throws RuntimeException if a configured copier or resilience strategy fails while storing the entries,
+     *         unless the resilience strategy absorbs the copier failure as described above
      */
     public void putAll(final Map<? extends K, ? extends V> entries)
             throws IllegalStateException, IllegalArgumentException, ClassCastException, BulkCacheWritingException, RuntimeException {
@@ -644,7 +655,7 @@ public class Ehcache<K, V> extends AbstractCache<K, V> {
      * @throws IllegalArgumentException if {@code keys} is {@code null} or contains a {@code null} element
      * @throws ClassCastException if a key in {@code keys} does not match the underlying cache's configured key type
      * @throws BulkCacheWritingException if the bulk cache writer fails
-     * @throws RuntimeException if a configured copier or resilience strategy fails while removing the entries
+     * @throws RuntimeException if the configured resilience strategy fails while handling a store failure
      */
     public void removeAll(final Set<? extends K> keys)
             throws IllegalStateException, IllegalArgumentException, ClassCastException, BulkCacheWritingException, RuntimeException {
