@@ -3537,6 +3537,43 @@ class AbstractOffHeapCacheTest {
             }
         }
 
+        /** Evicting every entry could not make room for a value larger than the whole region. */
+        @Test
+        void throwingStoreWriteOfAnOversizedValueDoesNotEvictOtherEntries() throws Exception {
+            final IllegalStateException unavailable = new IllegalStateException("store unavailable");
+            final OffHeapStore<String> store = mock();
+            when(store.put(anyString(), any())).thenThrow(unavailable);
+            final OffHeapCache<String, byte[]> cache = OffHeapCache.<String, byte[]> builder().capacityInMB(1).evictDelay(0).offHeapStore(store).build();
+            try {
+                assertTrue(cache.put("occupant", new byte[] { 1 }));
+                assertDoesNotScheduleVacation(cache, () -> assertSame(unavailable,
+                        assertThrows(IllegalStateException.class, () -> cache.put("oversized", new byte[AbstractOffHeapCache.SEGMENT_SIZE + 1]))));
+                assertTrue(cache.containsKey("occupant"));
+            } finally {
+                cache.close();
+            }
+        }
+
+        /** A store written in another JVM language can throw an undeclared InterruptedException. */
+        @Test
+        void interruptedStoreWriteRestoresTheInterruptAndRelievesMemoryPressure() throws Exception {
+            final InterruptedException interrupted = new InterruptedException("store write interrupted");
+            final OffHeapStore<String> store = mock();
+            when(store.put(anyString(), any())).thenAnswer(_ -> {
+                throw interrupted;
+            });
+            final OffHeapCache<String, byte[]> cache = OffHeapCache.<String, byte[]> builder().capacityInMB(1).evictDelay(0).offHeapStore(store).build();
+            try {
+                assertTrue(cache.put("occupant", new byte[AbstractOffHeapCache.SEGMENT_SIZE]));
+                assertSame(interrupted, assertThrows(InterruptedException.class, () -> cache.put("crowded-out", new byte[1])));
+                assertTrue(Thread.interrupted(), "the caller must still see the interrupt");
+                awaitCondition("memory entry evicted", () -> cache.stats().evictionCount() == 1);
+            } finally {
+                Thread.interrupted();
+                cache.close();
+            }
+        }
+
         @Test
         void throwingStoreWriteStillRelievesMemoryPressure() throws Exception {
             final IllegalStateException unavailable = new IllegalStateException("store unavailable");

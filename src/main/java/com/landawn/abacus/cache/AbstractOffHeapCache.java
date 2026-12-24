@@ -607,8 +607,9 @@ abstract class AbstractOffHeapCache<K, V> extends AbstractCache<K, V> {
      * {@code Boolean}, {@code List}, {@code Map}). For example, an {@code EnumSet<TimeUnit>} reads
      * back as a {@code LinkedHashSet<String>}, an {@code EnumMap} as a {@code LinkedHashMap} with
      * {@code String} keys, and an {@code EnumSet<?>[]} as a {@code LinkedHashSet<?>[]}. An array otherwise keeps its component type
-     * ({@code TimeUnit[]} round-trips) and a bean's properties keep their declared generic types. Put
-     * Kryo on the classpath, or configure a serializer/deserializer, for such values.
+     * ({@code TimeUnit[]} round-trips) and a bean's properties keep their declared generic types. For
+     * such values, configure a serializer/deserializer, or put Kryo on the classpath and let it
+     * initialize, which on current JDKs needs {@code --add-opens=java.base/java.io=ALL-UNNAMED}.
      */
     private static Object deserializePlainJson(final Parser<?, ?> jsonParser, final byte[] bytes, final Class<?> rawType) {
         if (Enum.class.isAssignableFrom(rawType)) {

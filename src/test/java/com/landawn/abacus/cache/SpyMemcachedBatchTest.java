@@ -2224,6 +2224,54 @@ class SpyMemcachedBatchTest {
         assertTrue(second.get(1, TimeUnit.SECONDS));
     }
 
+    /** A large live backlog is swept only on doubling or periodically, but then loses every abandoned request. */
+    @Test
+    void largeLiveBacklogIsSweptOnDoublingOrPeriodically() throws Exception {
+        client.disconnect();
+        createTwoNodeClient(60_000, new SerializingTranscoder());
+        final SocketChannel channel = mock(SocketChannel.class);
+        when(channel.isConnected()).thenReturn(true);
+        final MemcachedNode node = connectionFactory.createMemcachedNode(new InetSocketAddress("127.0.0.1", 11211), channel, 128);
+        node.connected();
+        doAnswer(call -> {
+            final Operation request = call.getArgument(1);
+            request.setHandlingNode(node);
+            request.initialize();
+            node.addOp(request);
+            return null;
+        }).when(connection).enqueueOperation(any(), any());
+        final var writesField = node.getClass().getDeclaredField("writes");
+        writesField.setAccessible(true);
+        final var writes = (java.util.Collection<?>) writesField.get(node);
+        final var lastSweep = node.getClass().getDeclaredField("lastSweepNanos");
+        lastSweep.setAccessible(true);
+
+        for (int i = 0; i < 20; i++) {
+            client.asyncPut("live" + i, "v", 0);
+        }
+        node.copyInputQueue(); // The queue was empty before, so nothing shows yet that the socket is stalled.
+        node.copyInputQueue(); // Sweeps, finds 20 live requests, and next sweeps early at 40.
+
+        // Move the last sweep instead of sleeping, so a slow machine cannot reach the periodic sweep.
+        lastSweep.setLong(node, System.nanoTime() + TimeUnit.HOURS.toNanos(1));
+        for (int i = 0; i < 19; i++) {
+            assertTrue(client.asyncPut("early" + i, "v", 0).cancel(false));
+            node.copyInputQueue();
+        }
+        assertEquals(39, writes.size(), "each arrival must not rescan a large live backlog");
+        assertTrue(client.asyncPut("doubling", "v", 0).cancel(false));
+        node.copyInputQueue();
+        assertEquals(20, writes.size(), "a doubled queue must be swept at once");
+
+        lastSweep.setLong(node, System.nanoTime() + TimeUnit.HOURS.toNanos(1));
+        assertTrue(client.asyncPut("late", "v", 0).cancel(false));
+        node.copyInputQueue();
+        assertEquals(21, writes.size());
+        lastSweep.setLong(node, System.nanoTime() - TimeUnit.MILLISECONDS.toNanos(100));
+        node.copyInputQueue();
+        assertEquals(20, writes.size(), "abandoned requests must not wait for the backlog to double");
+    }
+
     @Test
     void anOutageDoesNotAccumulateAbandonedRequestsInTheWriteQueue() throws Exception {
         client.disconnect();
@@ -2548,6 +2596,73 @@ class SpyMemcachedBatchTest {
         assertInstanceOf(TimeoutException.class, assertThrows(ExecutionException.class, read::get).getCause());
         assertEquals(Future.State.FAILED, read.state());
         assertFalse(read.cancel(false));
+    }
+
+    /**
+     * The driver flags an expired wait only after giving up on it, so the selector thread can still
+     * end the request in between. A cancellation or failure that lands there stays the outcome, while
+     * an ordinary reply gives way to the timeout the driver flags over it.
+     */
+    @ParameterizedTest
+    @CsvSource({ "true,cancel", "false,cancel", "true,cancelRetry", "false,cancelRetry", "true,SERVER_ERROR rejected", "false,SERVER_ERROR rejected",
+            "true,LOCK_ERROR", "false,LOCK_ERROR", "true,undecodable", "false,undecodable", "true,hit", "false,hit", "true,END", "false,END", "true,NOT_STORED",
+            "false,NOT_STORED" })
+    void outcomeArrivingAsTheWaitExpiresIsReportedConsistently(final boolean timed, final String event) throws Exception {
+        client.disconnect();
+        final IllegalStateException undecodable = new IllegalStateException("cannot prepare the decoder");
+        final SerializingTranscoder transcoder = mock(SerializingTranscoder.class);
+        when(transcoder.getMaxSize()).thenReturn(CachedData.MAX_SIZE);
+        when(transcoder.encode(any())).thenReturn(new CachedData(0, new byte[] { 1 }, CachedData.MAX_SIZE));
+        when(transcoder.decode(any())).thenReturn("decoded");
+        if (event.equals("undecodable")) {
+            when(transcoder.asyncDecode(any())).thenThrow(undecodable);
+        }
+        createTwoNodeClient(50, transcoder);
+        final AtomicReference<Operation> sent = new AtomicReference<>();
+        doAnswer(call -> {
+            final Operation op = call.getArgument(1);
+            op.setHandlingNode(a);
+            sent.set(op);
+            return null;
+        }).when(connection).enqueueOperation(any(), any());
+        // OperationFuture updates the node's timeout count just before flagging the operation.
+        doAnswer(call -> {
+            switch (event) {
+                case "cancel" -> sent.get().cancel();
+                // Only the retry's own flag is set; the original learns of it through the shared callback.
+                case "cancelRetry" -> operationFactory.clone((KeyedOperation) sent.get()).iterator().next().cancel();
+                case "SERVER_ERROR rejected" -> assertThrows(OperationException.class, () -> reply(sent.get(), event));
+                case "undecodable", "hit" -> reply(sent.get(), "VALUE a 0 1\r\nx\r\nEND");
+                default -> reply(sent.get(), event);
+            }
+            return null;
+        }).when(a).setContinuousTimeout(true);
+
+        final Future<?> future = event.equals("NOT_STORED") ? client.asyncAdd("a", "v", 0) : client.asyncGet("a");
+        if (timed) {
+            assertThrows(TimeoutException.class, () -> future.get(0, TimeUnit.NANOSECONDS));
+        } else {
+            assertInstanceOf(TimeoutException.class, assertThrows(RuntimeException.class, future::get).getCause());
+        }
+
+        final boolean cancelled = event.startsWith("cancel");
+        for (int i = 0; i < 2; i++) {
+            assertEquals(cancelled, future.isCancelled());
+            assertEquals(cancelled ? Future.State.CANCELLED : Future.State.FAILED, future.state());
+            for (final Executable read : List.<Executable> of(future::get, () -> future.get(0, TimeUnit.NANOSECONDS))) {
+                if (cancelled) {
+                    assertThrows(CancellationException.class, read);
+                    continue;
+                }
+                final Throwable cause = assertThrows(ExecutionException.class, read).getCause();
+                switch (event) {
+                    case "SERVER_ERROR rejected", "LOCK_ERROR" -> assertInstanceOf(OperationException.class, cause);
+                    case "undecodable" -> assertSame(undecodable, cause);
+                    default -> assertInstanceOf(TimeoutException.class, cause);
+                }
+            }
+        }
+        assertFalse(future.cancel(false));
     }
 
     @Test

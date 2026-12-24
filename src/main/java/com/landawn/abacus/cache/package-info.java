@@ -155,7 +155,8 @@
  * caches, which fall back to JSON serialization, and for Memcached, which uses SpyMemcached's
  * default transcoder when Kryo is absent. The Redis clients require Kryo. On current JDKs Kryo can
  * initialize only with {@code --add-opens=java.base/java.io=ALL-UNNAMED}. Without that flag it is
- * treated as absent even when it is on the classpath, and the first use of a fallback logs a warning.
+ * treated as absent even when it is on the classpath, and a warning is logged once: when an off-heap
+ * cache first uses its JSON fallback, or when a Memcached client that needs the fallback is created.
  *
  * <h2>Lifecycle and thread safety</h2>
  *

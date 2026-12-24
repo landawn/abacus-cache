@@ -336,8 +336,9 @@ interface LegacySpyMemcachedAsyncApi<T> {
  * {@code get(timeout, unit)}, as the operation's own timeout. The future completes and
  * {@code cancel} returns {@code false}. An unsent request is skipped, but one already sent may
  * still take effect. The caller whose wait expired sees its timeout. If a concurrent caller
- * already reported a reply or a failure, later calls see that outcome. Otherwise later calls
- * and any still decoding the reply throw {@link ExecutionException} with a timeout cause.
+ * already reported a reply or a failure, or the request was cancelled or failed just before the
+ * timeout took effect, later calls see that outcome. Otherwise later calls and any still decoding
+ * the reply throw {@link ExecutionException} with a timeout cause.
  * A caller-timed wait leaves bulk-get and flush futures pending.
  *
  * <p><b>Cancellation:</b> cancelling a returned future stops its request only where it has not
@@ -1101,7 +1102,10 @@ public class SpyMemcached<T> extends AbstractDistributedCacheClient<T> implement
      * pending part is cancelled so nothing stays queued.</li>
      * <li>The first reply or failure any {@code get} reports for a single-key operation is kept. In
      * spymemcached, a caller whose timed wait expires just as the reply arrives marks the completed
-     * operation timed out, so a reply already returned to one caller would become a failure.</li>
+     * operation timed out, so a reply already returned to one caller would become a failure.
+     * An expired wait is kept the same way, unless a cancellation or a failure completed the
+     * operation first; that earlier outcome then stands, so {@code get} still agrees with
+     * {@code isCancelled()}.</li>
      * </ul>
      * Everything else passes straight through. For a single-key operation, an expired timed
      * {@code get} is spymemcached's own operation timeout: it completes the future, after which
@@ -1196,9 +1200,25 @@ public class SpyMemcached<T> extends AbstractDistributedCacheClient<T> implement
         private void recordTimeout(final TimeoutException timeout) {
             // The expiring caller keeps its own timeout. A decoder that already passed the
             // driver's timeout check must still observe it if no reply was reported first.
-            if (!isBulkRead(delegate)) {
+            if (!isBulkRead(delegate) && !failedBeforeTimeout()) {
                 recordOutcome(null, new ExecutionException(timeout));
             }
+        }
+
+        /**
+         * Whether a cancellation or a failure completed the operation between this wait's expiry and
+         * the driver's timeout flag. {@link FirstReply} keeps the earlier status. Recording the timeout
+         * over it would make {@code get} contradict {@code isCancelled()}, or hide a server error, so
+         * leave the outcome for the next {@code get} to recover through {@link #firstFailure}.
+         */
+        private boolean failedBeforeTimeout() {
+            final OperationStatus status = singleKeyStatus(delegate);
+            if (status == null || status.isSuccess()) {
+                return false;
+            }
+            final StatusCode code = status.getStatusCode();
+            // A miss or a refused store is an ordinary reply, which the timeout supersedes like a value.
+            return code != StatusCode.TIMEDOUT && code != StatusCode.ERR_NOT_FOUND && code != negativeReply;
         }
 
         private record Outcome<V>(V value, ExecutionException failure) {
@@ -3360,19 +3380,27 @@ public class SpyMemcached<T> extends AbstractDistributedCacheClient<T> implement
 
     // OperationFuture inspects its error and cancellation flags before the timeout flag.
     // Recover an earlier status for both synchronous and asynchronous callers, including
-    // LOCK_ERROR, which the driver reports without setting the operation's error flag.
+    // LOCK_ERROR, which the driver reports without setting the operation's error flag. A wait
+    // that expires just as the operation ends sets the timeout flag over that earlier status too.
     private static ExecutionException firstFailure(final Future<?> future, final ExecutionException failure) {
         final OperationStatus status = singleKeyStatus(future);
         if (status != null) {
-            if (status instanceof final RejectedReply rejection && failure.getCause() instanceof CancellationException) {
-                return new ExecutionException(rejection.cause);
-            }
-            if (status.getStatusCode() == StatusCode.TIMEDOUT && !(failure.getCause() instanceof TimeoutException)) {
+            final StatusCode code = status.getStatusCode();
+            final boolean timedOut = failure.getCause() instanceof TimeoutException;
+            if (code == StatusCode.TIMEDOUT && !timedOut) {
                 return new ExecutionException(new TimeoutException(status.getMessage()));
             }
-            if ((status.getStatusCode() == StatusCode.ERR_TEMP_FAIL || status.getStatusCode() == StatusCode.ERR_INTERNAL)
-                    && failure.getCause() instanceof CancellationException) {
-                return new ExecutionException(serverFailure(status));
+            if (code == StatusCode.CANCELLED && timedOut) {
+                // Only the redistributed operation that ran has its cancellation flag set.
+                return new ExecutionException(new CancellationException(status.getMessage()));
+            }
+            if (timedOut || failure.getCause() instanceof CancellationException) {
+                if (status instanceof final RejectedReply rejection) {
+                    return new ExecutionException(rejection.cause);
+                }
+                if (code == StatusCode.ERR_TEMP_FAIL || code == StatusCode.ERR_INTERNAL) {
+                    return new ExecutionException(serverFailure(status));
+                }
             }
         }
         return failure;
