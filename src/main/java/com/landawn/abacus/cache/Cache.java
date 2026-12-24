@@ -75,6 +75,7 @@ public interface Cache<K, V> {
      * Default time-to-live of three hours, in milliseconds. This is the default of
      * {@link AbstractCache}'s no-argument constructor, {@link LocalCache#LocalCache(int)},
      * {@link LocalCache#LocalCache(int, long)}, {@link LocalCache#LocalCache(com.landawn.abacus.pool.KeyedObjectPool)},
+     * {@link CacheFactory#createLocalCache(int, long)},
      * {@link CacheFactory#createLocalCache(com.landawn.abacus.pool.KeyedObjectPool)},
      * {@link DistributedCache} (unless a custom {@code defaultLiveTime} is supplied), and the one- and
      * two-argument off-heap factory methods in {@link CacheFactory} ({@link CacheFactory#createOffHeapCache(int)},

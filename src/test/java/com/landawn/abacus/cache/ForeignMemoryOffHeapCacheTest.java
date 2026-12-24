@@ -250,7 +250,7 @@ class ForeignMemoryOffHeapCacheTest {
     }
 
     /**
-     * Documented copy-hook contract: unlike the {@code Unsafe} variant, every copy is bounds-checked
+     * Documented copy-hook contract, shared with the {@code Unsafe} variant: every copy is bounds-checked
      * against the arena's segment and the heap array, failing with {@link IndexOutOfBoundsException}
      * without touching memory, and any access after {@code close()} fails with
      * {@link IllegalStateException} instead of reading released memory.

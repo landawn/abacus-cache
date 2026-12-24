@@ -60,10 +60,11 @@ import com.landawn.abacus.annotation.MayReturnNull;
  *     {@link IllegalStateException}, except from the calls the cache's own {@code close()} makes,
  *     where it returns at once). A slow {@code put} or {@code remove} also delays concurrent
  *     writes to the same key and to other keys that share its internal map bin. It delays reads of
- *     the same key only when it overwrites or removes the bytes of an existing disk-backed entry
- *     (the read waits for that entry's exclusive write hold); while a {@code put} spills a value for
- *     a key that has no disk-backed entry yet, reads still see the previous in-memory value, or the
- *     key's absence. A slow {@code get} delays concurrent writes and removals of the same key (and,
+ *     the same key when it overwrites or removes the bytes of an existing disk-backed entry
+ *     (the read waits for that entry's exclusive write hold), or when the read finds the key's previous
+ *     entry expired (retiring it waits for the map-bin lock). Otherwise, while a {@code put} spills a
+ *     value for a key that has no disk-backed entry yet, reads still see the previous in-memory value,
+ *     or the key's absence. A slow {@code get} delays concurrent writes and removals of the same key (and,
  *     while they wait, other keys sharing their map bin), and every store call delays {@code close()}.</li>
  * </ul>
  *

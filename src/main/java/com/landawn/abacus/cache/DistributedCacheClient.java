@@ -169,11 +169,12 @@ public interface DistributedCacheClient<T> {
      * @throws IllegalStateException if this client has been disconnected or is being disconnected
      * @throws IllegalArgumentException if {@code key} is {@code null}, contains an unpaired UTF-16 surrogate,
      *         or violates an implementation-specific key restriction; if {@code value} is {@code null}
-     *         and the implementation rejects null values; or if {@code liveTime} is too large
-     *         for the implementation's expiration representation (see above)
+     *         and the implementation rejects null values; or if the client itself finds
+     *         {@code liveTime} too large to represent, as {@link SpyMemcached} does
      * @throws RuntimeException if {@code value} cannot be encoded by the implementation (including a
-     *         {@code null} value it does not support), a backend request fails or is cancelled, or the
-     *         response wait times out or is interrupted
+     *         {@code null} value it does not support), a backend request fails or is cancelled (including
+     *         an extreme {@code liveTime} that the Redis server rejects), or the response wait times out
+     *         or is interrupted
      * @throws StackOverflowError if a Kryo-backed implementation encounters a cycle made only of
      *         collections, maps, or arrays in {@code value}
      */
@@ -200,11 +201,12 @@ public interface DistributedCacheClient<T> {
      * @throws IllegalStateException if this client has been disconnected or is being disconnected
      * @throws IllegalArgumentException if {@code key} is {@code null}, contains an unpaired UTF-16 surrogate,
      *         or violates an implementation-specific key restriction; if {@code value} is {@code null}
-     *         and the implementation rejects null values; or if {@code liveTime} is too large
-     *         for the implementation's expiration representation (see {@link #put(String, Object, long)})
+     *         and the implementation rejects null values; or if the client itself finds
+     *         {@code liveTime} too large to represent, as {@link SpyMemcached} does
      * @throws RuntimeException if {@code value} cannot be encoded by the implementation (including a
-     *         {@code null} value it does not support), a backend request fails or is cancelled, or the
-     *         response wait times out or is interrupted
+     *         {@code null} value it does not support), a backend request fails or is cancelled (including
+     *         an extreme {@code liveTime} that the Redis server rejects), or the response wait times out
+     *         or is interrupted
      * @throws StackOverflowError if a Kryo-backed implementation encounters a cycle made only of
      *         collections, maps, or arrays in {@code value}
      * @deprecated Use {@link #put(String, Object, long)}. Retained for source and binary

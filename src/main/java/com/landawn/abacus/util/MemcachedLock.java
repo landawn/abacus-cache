@@ -510,6 +510,7 @@ public class MemcachedLock<K, V> implements AutoCloseable {
      *
      * <p>A timeout or lost reply can leave the outcome unknown. The server may already have
      * deleted the key and accepted a new lease. Retrying the delete can remove that newer lease.
+     * A delete that was sent before the timeout can also take effect after this method throws.
      *
      * <p><b>Interruption:</b> like {@link java.util.concurrent.locks.Lock#unlock()}, the release is
      * attempted even if the calling thread's interrupt status is already set (for example, in the

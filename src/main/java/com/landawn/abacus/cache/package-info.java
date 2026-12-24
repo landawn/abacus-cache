@@ -153,7 +153,9 @@
  * {@code provided} scope, as is {@code abacus-common}. Supply {@code abacus-common} and the libraries
  * needed by your selected backend on the runtime classpath. Kryo is optional for the off-heap
  * caches, which fall back to JSON serialization, and for Memcached, which uses SpyMemcached's
- * default transcoder when Kryo is absent. The Redis clients require Kryo.
+ * default transcoder when Kryo is absent. The Redis clients require Kryo. On current JDKs Kryo can
+ * initialize only with {@code --add-opens=java.base/java.io=ALL-UNNAMED}. Without that flag it is
+ * treated as absent even when it is on the classpath, and the first use of a fallback logs a warning.
  *
  * <h2>Lifecycle and thread safety</h2>
  *

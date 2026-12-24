@@ -336,7 +336,8 @@ interface LegacySpyMemcachedAsyncApi<T> {
  * {@code get(timeout, unit)}, as the operation's own timeout: the future completes, a request not
  * yet written is never sent (one already sent may still take effect), every later {@code get}
  * throws {@link ExecutionException} with a timeout cause, and {@code cancel} returns {@code false}.
- * A caller-timed wait leaves bulk-get and flush futures pending.
+ * If a reply that arrived at the same moment was already returned to another caller, later
+ * {@code get} calls return that reply instead. A caller-timed wait leaves bulk-get and flush futures pending.
  *
  * <p><b>Cancellation:</b> cancelling a returned future stops its request only where it has not
  * been written to a server yet; {@code cancel} nevertheless returns {@code true} whenever it leaves
@@ -609,8 +610,14 @@ public class SpyMemcached<T> extends AbstractDistributedCacheClient<T> implement
         operationTimeoutMillis = effectiveTimeout;
 
         try {
-            final Transcoder<Object> effectiveTranscoder = transcoder != null ? transcoder
-                    : (ParserFactory.isKryoParserAvailable() ? DefaultKryoTranscoderHolder.INSTANCE : null);
+            Transcoder<Object> effectiveTranscoder = transcoder;
+            if (transcoder == null) {
+                if (ParserFactory.isKryoParserAvailable()) {
+                    effectiveTranscoder = DefaultKryoTranscoderHolder.INSTANCE;
+                } else {
+                    KryoFallback.warnIfInstalled();
+                }
+            }
             mc = createSpyMemcachedClient(serverUrl, serverAddresses, new SpyConnectionFactory(effectiveTimeout, effectiveTranscoder, failureMode));
         } catch (final RuntimeException e) {
             warnOnFailure(logger, "Failed to create SpyMemcached client for server(s): " + serverUrl + " (timeout=" + timeout + "ms)", e);
@@ -1091,6 +1098,9 @@ public class SpyMemcached<T> extends AbstractDistributedCacheClient<T> implement
      * <li>A bulk read whose wait ends with one node's request failed or discarded while another's is
      * still pending can never succeed: it fails with that failure on every {@code get}, and its
      * pending part is cancelled so nothing stays queued.</li>
+     * <li>The first reply or failure any {@code get} reports for a single-key operation is kept. In
+     * spymemcached, a caller whose timed wait expires just as the reply arrives marks the completed
+     * operation timed out, so a reply already returned to one caller would become a failure.</li>
      * </ul>
      * Everything else passes straight through. For a single-key operation, an expired timed
      * {@code get} is spymemcached's own operation timeout: it completes the future, after which
@@ -1138,6 +1148,8 @@ public class SpyMemcached<T> extends AbstractDistributedCacheClient<T> implement
         private ExecutionException failure;
         /** The timeout wait failure of a {@link #TIMED_OUT} decision; written before the decision is published. */
         private Exception timeoutCause;
+        /** The first outcome a {@code get} reported for a single-key operation; guarded by this object's monitor. */
+        private Outcome<R> reported;
 
         CancellationContractFuture(final Future<R> delegate) {
             this(delegate, null);
@@ -1150,6 +1162,35 @@ public class SpyMemcached<T> extends AbstractDistributedCacheClient<T> implement
 
         private R checkResult(final R value) throws ExecutionException {
             return negativeReply == null ? checkReadResult(delegate, value) : checkMutationReply(delegate, value, negativeReply);
+        }
+
+        /**
+         * Returns or throws the first outcome reported by any {@code get}. The driver can still flag a
+         * completed single-key operation as timed out: a timed wait that expired before the reply was
+         * published flags it afterwards. A bulk read has no such flag and builds a new map per call.
+         *
+         * @param value the delegate's reply, ignored if {@code failure} is not {@code null}
+         * @param failure the delegate's failure, or {@code null} for a reply
+         * @return the first reported reply
+         * @throws ExecutionException if a failure was reported first
+         */
+        private R firstOutcome(final R value, final ExecutionException failure) throws ExecutionException {
+            Outcome<R> first = new Outcome<>(value, failure);
+            if (!isBulkRead(delegate)) {
+                synchronized (this) {
+                    if (reported == null) {
+                        reported = first;
+                    }
+                    first = reported;
+                }
+            }
+            if (first.failure != null) {
+                throw first.failure;
+            }
+            return first.value;
+        }
+
+        private record Outcome<V>(V value, ExecutionException failure) {
         }
 
         /**
@@ -1321,7 +1362,7 @@ public class SpyMemcached<T> extends AbstractDistributedCacheClient<T> implement
                 result = checkResult(delegate.get());
             } catch (final ExecutionException e) {
                 abandonIfPartlyPending(e);
-                throw settle(e, awaitDecision());
+                return firstOutcome(null, settle(e, awaitDecision()));
             } catch (final RuntimeException e) {
                 // OperationFuture.get() wraps a timeout in RuntimeException. Wait for any concurrent
                 // decision in progress so cancel() winning the race is observed consistently.
@@ -1330,7 +1371,7 @@ public class SpyMemcached<T> extends AbstractDistributedCacheClient<T> implement
             }
 
             throwIfDecided(awaitDecision());
-            return result;
+            return firstOutcome(result, null);
         }
 
         /**
@@ -1365,7 +1406,7 @@ public class SpyMemcached<T> extends AbstractDistributedCacheClient<T> implement
                 result = checkResult(delegate.get(timeout, unit));
             } catch (final ExecutionException e) {
                 abandonIfPartlyPending(e);
-                throw settle(e, awaitDecision(startNanos, timeoutNanos));
+                return firstOutcome(null, settle(e, awaitDecision(startNanos, timeoutNanos)));
             } catch (final RuntimeException e) {
                 // A decoder can fail while another caller is deciding cancellation; wait within our budget.
                 throwIfDecided(awaitDecision(startNanos, timeoutNanos));
@@ -1381,7 +1422,7 @@ public class SpyMemcached<T> extends AbstractDistributedCacheClient<T> implement
             }
 
             throwIfDecided(awaitDecision(startNanos, timeoutNanos));
-            return result;
+            return firstOutcome(result, null);
         }
 
         /** Throws the outcome of a {@link #CANCELLED}, {@link #TIMED_OUT}, or {@link #FAILED} decision; otherwise returns. */
@@ -3348,7 +3389,7 @@ public class SpyMemcached<T> extends AbstractDistributedCacheClient<T> implement
 
     // The driver checks flags on the original operation even when a retry supplied the
     // response. Only the callback status distinguishes a failed retry from a normal miss.
-    private static Exception responseFailure(final String command, final OperationStatus status) {
+    private static Throwable responseFailure(final String command, final OperationStatus status) {
         if (status instanceof final RejectedReply rejection) {
             return rejection.cause;
         }
@@ -3564,6 +3605,11 @@ public class SpyMemcached<T> extends AbstractDistributedCacheClient<T> implement
         @Override
         public synchronized void writeComplete() {
             delegate.writeComplete();
+            buffer = null;
+        }
+
+        /** Drops the frame of a request that will not be sent, or sent again. */
+        synchronized void releaseBuffer() {
             buffer = null;
         }
 
@@ -3841,11 +3887,12 @@ public class SpyMemcached<T> extends AbstractDistributedCacheClient<T> implement
     }
 
     // The driver constructs CachedData and asks the transcoder about scheduling on the
-    // selector thread. Throwing there closes the connection and discards unrelated reads.
+    // selector thread. An exception thrown there closes the connection and discards unrelated
+    // reads. An Error ends that thread, and the client never sends or receives again.
     private static final class RejectedReply extends OperationStatus {
-        private final Exception cause;
+        private final Throwable cause;
 
-        RejectedReply(final Exception cause) {
+        RejectedReply(final Throwable cause) {
             super(false, "Cannot accept Memcached reply", StatusCode.ERR_CLIENT);
             this.cause = cause;
         }
@@ -3919,9 +3966,9 @@ public class SpyMemcached<T> extends AbstractDistributedCacheClient<T> implement
         public synchronized void gotData(final String key, final int flags, final byte[] data) {
             try {
                 forwardValue(key, flags, data);
-            } catch (final Exception failure) {
-                // Drain the reply through END, including when a custom transcoder
-                // throws an undeclared checked exception on the selector thread.
+            } catch (final Throwable failure) {
+                // Drain the reply through END, including when a custom transcoder throws an
+                // undeclared checked exception or a linkage error on the selector thread.
                 rejection = new RejectedReply(failure);
             }
         }
@@ -4263,9 +4310,15 @@ public class SpyMemcached<T> extends AbstractDistributedCacheClient<T> implement
      * command on reconnect. Only a live WRITING request can be replayed. It skips the
      * driver's WRITE_QUEUED branch, so restore its response slot before resending it.
      * Otherwise the next operation can consume the retry's reply and a failed ADD can appear to succeed.
+     *
+     * <p>The driver also moves every request to an unbounded write queue, but discards abandoned ones
+     * only when it next writes. Drop them during an outage too, or their payloads accumulate until
+     * the server returns.
      */
     private static final class ResendingNode implements MemcachedNode {
         private interface LocalMethods {
+            void copyInputQueue();
+
             void setupResend();
 
             void fillWriteBuffer(boolean optimizeGets);
@@ -4281,6 +4334,24 @@ public class SpyMemcached<T> extends AbstractDistributedCacheClient<T> implement
             this.delegate = delegate;
             this.replies = replies;
             this.timeoutMillis = timeoutMillis;
+        }
+
+        @Override
+        public void copyInputQueue() {
+            delegate.copyInputQueue();
+            if (delegate.isActive()) {
+                return; // The write path discards abandoned requests, and the head can be partly sent.
+            }
+
+            // Requests arrive in age order, so checking the head is enough to bound the queue. The
+            // driver never sends a request older than the operation timeout. Allow twice that so a
+            // caller waiting for the full timeout still reports its own expiry. The clamped operation
+            // timeout leaves room for the doubling in the driver's conversion to nanoseconds.
+            Operation head = delegate.getCurrentWriteOp();
+            while (head != null && (head.isCancelled() || head.isTimedOut(2 * timeoutMillis))) {
+                discardCurrentWrite(head);
+                head = delegate.getCurrentWriteOp();
+            }
         }
 
         @Override
@@ -4318,13 +4389,17 @@ public class SpyMemcached<T> extends AbstractDistributedCacheClient<T> implement
                 // owns a separate buffer that setupResend can rewind and leave queued.
                 if (state != OperationState.WRITING || head.hasErrored() || head.isCancelled() || head.isTimedOut()
                         || (beforeWrite && head.isTimedOut(timeoutMillis))) {
-                    delegate.removeCurrentWriteOp();
-                    if (head instanceof final SizedStoreOperation store) {
-                        store.buffer = null;
-                    }
+                    discardCurrentWrite(head);
                 } else if (beforeWrite) {
                     replies.add(head);
                 }
+            }
+        }
+
+        private void discardCurrentWrite(final Operation head) {
+            delegate.removeCurrentWriteOp();
+            if (head instanceof final SizedStoreOperation store) {
+                store.releaseBuffer();
             }
         }
 

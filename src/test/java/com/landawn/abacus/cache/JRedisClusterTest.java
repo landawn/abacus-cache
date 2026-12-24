@@ -20,6 +20,7 @@ import static org.mockito.Mockito.when;
 
 import java.nio.charset.StandardCharsets;
 import java.time.Duration;
+import java.time.Instant;
 import java.util.List;
 import java.util.Map;
 import java.util.concurrent.CountDownLatch;
@@ -616,6 +617,38 @@ class JRedisClusterTest {
             assertEquals("WARN".equals(level) ? 1 : 0, logs.messages().size());
             if ("WARN".equals(level)) {
                 assertTrue(logs.messages().get(0).contains("Failed to close the Redis Cluster client"));
+            }
+        }
+    }
+
+    // Jedis derives the retry budget from the socket timeout, and zero means "wait forever".
+    @Test
+    @SuppressWarnings("unchecked")
+    void unlimitedSocketTimeoutStillFollowsARedirect() {
+        final HostAndPort newOwner = new HostAndPort("127.0.0.1", 7001);
+        final Connection staleOwner = mock(Connection.class);
+        when(staleOwner.executeCommand(any(redis.clients.jedis.CommandObject.class))).thenAnswer(invocation -> {
+            // The retry deadline precedes this call. Let the wall clock tick, as a real round trip does.
+            final Instant received = Instant.now();
+            while (!Instant.now().isAfter(received)) {
+                Thread.onSpinWait();
+            }
+            throw new redis.clients.jedis.exceptions.JedisMovedDataException("MOVED 7629 127.0.0.1:7001", newOwner, 7629);
+        });
+        final Connection owner = mock(Connection.class);
+        when(owner.executeCommand(any(redis.clients.jedis.CommandObject.class))).thenReturn(5L);
+
+        try (MockedConstruction<ClusterConnectionProvider> providers = Mockito.mockConstruction(ClusterConnectionProvider.class, (provider, ctx) -> {
+            when(provider.getConnection(any(redis.clients.jedis.CommandArguments.class))).thenReturn(staleOwner);
+            when(provider.getConnection(newOwner)).thenReturn(owner);
+        })) {
+            final redis.clients.jedis.JedisClientConfig unlimited = redis.clients.jedis.DefaultJedisClientConfig.builder().socketTimeoutMillis(0).build();
+            final JRedisCluster<Object> local = new JRedisCluster<>("127.0.0.1:7000", unlimited, AbstractJedisCacheClient.buildPoolConfig(300L));
+            try {
+                assertEquals(5L, local.incr("counter"));
+                verify(providers.constructed().get(0)).renewSlotCache(staleOwner);
+            } finally {
+                local.disconnect();
             }
         }
     }

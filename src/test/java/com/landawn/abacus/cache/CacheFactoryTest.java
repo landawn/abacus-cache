@@ -12,6 +12,7 @@ import static org.junit.jupiter.api.Assertions.assertSame;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
+import java.io.InputStream;
 import java.lang.reflect.Field;
 import java.net.URL;
 import java.net.URLClassLoader;
@@ -1276,6 +1277,40 @@ class CacheFactoryTest {
                 assertTrue(failure.getCause() instanceof ClassNotFoundException);
                 assertEquals(1, failure.getCause().getSuppressed().length);
                 assertSame(loaderFailure, failure.getCause().getSuppressed()[0].getCause());
+            } finally {
+                Thread.currentThread().setContextClassLoader(previous);
+            }
+        }
+
+        /**
+         * A provider compiled for a newer Java release is found but cannot be defined. That is an
+         * unavailable provider, reported like any other, with the version error kept as the root cause.
+         */
+        @Test
+        void providerCompiledForANewerJavaReleaseIsReportedAsConfigurationError() throws Exception {
+            final byte[] classFile;
+            try (InputStream in = DummyProviderCache.class.getResourceAsStream("DummyProviderCache.class")) {
+                classFile = in.readAllBytes();
+            }
+            classFile[6] = 0x7F; // high byte of major_version, far above any released Java version
+
+            final ClassLoader previous = Thread.currentThread().getContextClassLoader();
+            try {
+                Thread.currentThread().setContextClassLoader(new ClassLoader(null) {
+                    @Override
+                    protected Class<?> findClass(final String name) throws ClassNotFoundException {
+                        if (name.equals("newer.application.Cache")) {
+                            return defineClass(null, classFile, 0, classFile.length);
+                        }
+
+                        return super.findClass(name);
+                    }
+                });
+
+                final IllegalArgumentException failure = assertThrows(IllegalArgumentException.class,
+                        () -> CacheFactory.createCache("newer.application.Cache()"));
+                assertEquals("Cannot find class: newer.application.Cache", failure.getMessage());
+                assertTrue(failure.getCause().getSuppressed()[0].getCause() instanceof UnsupportedClassVersionError);
             } finally {
                 Thread.currentThread().setContextClassLoader(previous);
             }

@@ -275,7 +275,8 @@ class CaffeineCacheTest {
         final CaffeineCache<String, String> cache = newCache();
         try {
             cache.put("a", "1");
-            assertThrows(UnsupportedOperationException.class, cache::keySet);
+            final UnsupportedOperationException failure = assertThrows(UnsupportedOperationException.class, cache::keySet);
+            assertEquals("keySet() is not supported by CaffeineCache - use asMap().keySet() on the underlying Caffeine cache", failure.getMessage());
         } finally {
             cache.close();
         }

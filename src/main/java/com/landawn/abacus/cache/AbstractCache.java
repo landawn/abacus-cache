@@ -119,6 +119,9 @@ public abstract class AbstractCache<K, V> implements Cache<K, V> {
      * Neither the workers nor the shutdown hook inherit the creating thread's
      * {@link InheritableThreadLocal} values. Workers run at normal priority in a dedicated
      * thread group so interrupting a submitter's application group does not interrupt shared work.
+     * Their context class loader is the system class loader, not the submitter's. A serializer,
+     * loader or client that finds classes through {@link Thread#getContextClassLoader()} must
+     * be given the application's class loader explicitly to work in the asynchronous methods.
      * The pool grows with concurrent demand and reclaims idle workers after 180 seconds.
      * Worker threads are daemon threads and the pool is shut down
      * by a JVM exit hook, so an application that only used async cache operations can

@@ -652,7 +652,7 @@ public class CaffeineCache<K, V> extends AbstractCache<K, V> {
     @UnsupportedOperation
     @Override
     public Set<K> keySet() throws UnsupportedOperationException {
-        throw new UnsupportedOperationException();
+        throw new UnsupportedOperationException("keySet() is not supported by CaffeineCache - use asMap().keySet() on the underlying Caffeine cache");
     }
 
     /**

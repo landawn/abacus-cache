@@ -63,8 +63,9 @@ import lombok.experimental.Accessors;
  * <li>Needs no JVM access flags for its own Foreign Memory operations (arena allocation and
  *     {@link MemorySegment} copies are not restricted methods, so neither
  *     {@code --sun-misc-unsafe-memory-access} nor {@code --enable-native-access} is required). The
- *     optional default Kryo serialization may still need the same flags as with
- *     {@link OffHeapCache} for some JDK types:
+ *     default Kryo codec needs the same flags as with {@link OffHeapCache}. It cannot initialize at
+ *     all without the {@code java.io} flag: the cache then uses the JSON fallback and logs one
+ *     warning, even though Kryo is on the classpath. The other flags matter only for some value types:
  *     <pre>
  *     --add-exports=java.base/sun.nio.ch=ALL-UNNAMED
  *     --add-opens=java.base/java.lang=ALL-UNNAMED
@@ -91,7 +92,8 @@ import lombok.experimental.Accessors;
  *     {@code Collections.unmodifiableList(...)} wrappers. When exactly one callback is
  *     supplied, its counterpart uses the ordinary Kryo parser without these cache-specific
  *     registrations. Its standard timestamp encoding has millisecond precision.</li>
- * <li>Without Kryo on the classpath, the default callbacks serialize values as JSON,
+ * <li>If Kryo is absent from the classpath, or cannot initialize because the JVM does not open
+ *     {@code java.io} to it (see the flags above), the default callbacks serialize values as JSON,
  *     which cannot restore erased type arguments. Elements of collections, maps, generic optionals
  *     and holders come back in their JSON-native forms. JDK collection and map classes
  *     the JSON parser cannot instantiate come back as an instantiable JDK class implementing the
@@ -224,11 +226,11 @@ public class ForeignMemoryOffHeapCache<K, V> extends AbstractOffHeapCache<K, V> 
      * @throws IllegalArgumentException if {@code capacityInMB} is not positive
      * @throws OutOfMemoryError if native memory allocation fails, or if the Java heap cannot hold the
      *         per-megabyte segment bookkeeping
+     * @throws IllegalStateException if the JVM is already shutting down when the cache registers its shutdown hook
      * @throws RejectedExecutionException if the maintenance scheduler rejects the maintenance task (this constructor
      *         always schedules one, using a 3000 ms eviction delay)
-     * @throws IllegalStateException if the JVM is already shutting down when the cache registers its shutdown hook
      */
-    ForeignMemoryOffHeapCache(final int capacityInMB) throws IllegalArgumentException, OutOfMemoryError, RejectedExecutionException, IllegalStateException {
+    ForeignMemoryOffHeapCache(final int capacityInMB) throws IllegalArgumentException, OutOfMemoryError, IllegalStateException, RejectedExecutionException {
         this(capacityInMB, DEFAULT_EVICT_DELAY);
     }
 
@@ -260,11 +262,11 @@ public class ForeignMemoryOffHeapCache<K, V> extends AbstractOffHeapCache<K, V> 
      * @throws IllegalArgumentException if {@code capacityInMB} is not positive
      * @throws OutOfMemoryError if native memory allocation fails, or if the Java heap cannot hold the
      *         per-megabyte segment bookkeeping
-     * @throws RejectedExecutionException if {@code evictDelay} is positive and the maintenance scheduler rejects its task
      * @throws IllegalStateException if the JVM is already shutting down when the cache registers its shutdown hook
+     * @throws RejectedExecutionException if {@code evictDelay} is positive and the maintenance scheduler rejects its task
      */
     ForeignMemoryOffHeapCache(final int capacityInMB, final long evictDelay)
-            throws IllegalArgumentException, OutOfMemoryError, RejectedExecutionException, IllegalStateException {
+            throws IllegalArgumentException, OutOfMemoryError, IllegalStateException, RejectedExecutionException {
         this(capacityInMB, evictDelay, DEFAULT_LIVE_TIME, DEFAULT_MAX_IDLE_TIME);
     }
 
@@ -296,11 +298,11 @@ public class ForeignMemoryOffHeapCache<K, V> extends AbstractOffHeapCache<K, V> 
      * @throws IllegalArgumentException if {@code capacityInMB} is not positive
      * @throws OutOfMemoryError if native memory allocation fails, or if the Java heap cannot hold the
      *         per-megabyte segment bookkeeping
-     * @throws RejectedExecutionException if {@code evictDelay} is positive and the maintenance scheduler rejects its task
      * @throws IllegalStateException if the JVM is already shutting down when the cache registers its shutdown hook
+     * @throws RejectedExecutionException if {@code evictDelay} is positive and the maintenance scheduler rejects its task
      */
     ForeignMemoryOffHeapCache(final int capacityInMB, final long evictDelay, final long defaultLiveTime, final long defaultMaxIdleTime)
-            throws IllegalArgumentException, OutOfMemoryError, RejectedExecutionException, IllegalStateException {
+            throws IllegalArgumentException, OutOfMemoryError, IllegalStateException, RejectedExecutionException {
         this(capacityInMB, DEFAULT_MAX_BLOCK_SIZE, evictDelay, defaultLiveTime, defaultMaxIdleTime, DEFAULT_VACATING_FACTOR, null, null, null, false, null,
                 null);
     }
@@ -360,15 +362,15 @@ public class ForeignMemoryOffHeapCache<K, V> extends AbstractOffHeapCache<K, V> 
      *                                  outside [1024, 1048576], or if {@code vacatingFactor} is NaN or outside [0.0, 1.0]
      * @throws OutOfMemoryError if native memory allocation fails, or if the Java heap cannot hold the
      *         per-megabyte segment bookkeeping
-     * @throws RejectedExecutionException if {@code evictDelay} is positive and the maintenance scheduler rejects its task
      * @throws IllegalStateException if the JVM is already shutting down when the cache registers its shutdown hook
+     * @throws RejectedExecutionException if {@code evictDelay} is positive and the maintenance scheduler rejects its task
      */
     ForeignMemoryOffHeapCache(final int capacityInMB, final int maxBlockSize, final long evictDelay, final long defaultLiveTime, final long defaultMaxIdleTime,
             final float vacatingFactor, final BiConsumer<? super V, ByteArrayOutputStream> serializer,
             final BiFunction<byte[], Type<V>, ? extends V> deserializer, final OffHeapStore<K> offHeapStore, final boolean statsTimeOnDisk,
             final TriPredicate<ActivityPrint, Integer, Long> testerForLoadingItemFromDiskToMemory,
             final TriFunction<? super K, ? super V, Integer, Integer> storeSelector)
-            throws IllegalArgumentException, OutOfMemoryError, RejectedExecutionException, IllegalStateException {
+            throws IllegalArgumentException, OutOfMemoryError, IllegalStateException, RejectedExecutionException {
         super(capacityInMB, maxBlockSize, evictDelay, defaultLiveTime, defaultMaxIdleTime, vacatingFactor, serializer, deserializer, offHeapStore,
                 statsTimeOnDisk, testerForLoadingItemFromDiskToMemory, storeSelector, logger);
     }
@@ -632,9 +634,9 @@ public class ForeignMemoryOffHeapCache<K, V> extends AbstractOffHeapCache<K, V> 
      *
      * <p><b>&#9888;&#65039; Store ownership:</b> A built cache assumes ownership of its configured
      * {@link OffHeapStore} and closes it during explicit early shutdown or from the cache's JVM
-     * shutdown hook. If {@link #build()} fails after the native memory was allocated (a
-     * {@link RejectedExecutionException} from scheduling maintenance, an {@link IllegalStateException}
-     * from registering the shutdown hook, or an {@link Error} raised in between), the store is closed
+     * shutdown hook. If {@link #build()} fails after the native memory was allocated (an
+     * {@link IllegalStateException} from registering the shutdown hook, a {@link RejectedExecutionException}
+     * from scheduling maintenance, or an {@link Error} raised in between), the store is closed
      * as part of that cleanup; a failure before or during the allocation (an invalid argument, or an
      * {@link OutOfMemoryError} sizing the segment table or allocating the native region) leaves it
      * open and owned by the caller. Give a store to one cache only: calling {@code build()} again on
@@ -1149,7 +1151,7 @@ public class ForeignMemoryOffHeapCache<K, V> extends AbstractOffHeapCache<K, V> 
          * @throws RejectedExecutionException if {@code evictDelay} is positive and the maintenance scheduler rejects its task
          * @throws IllegalStateException if the JVM is already shutting down when the cache registers its shutdown hook
          */
-        public ForeignMemoryOffHeapCache<K, V> build() throws IllegalArgumentException, OutOfMemoryError, RejectedExecutionException, IllegalStateException {
+        public ForeignMemoryOffHeapCache<K, V> build() throws IllegalArgumentException, OutOfMemoryError, IllegalStateException, RejectedExecutionException {
             return new ForeignMemoryOffHeapCache<>(capacityInMB, maxBlockSizeInBytes == 0 ? DEFAULT_MAX_BLOCK_SIZE : maxBlockSizeInBytes, evictDelay,
                     defaultLiveTime, defaultMaxIdleTime, vacatingFactor, serializer, deserializer, offHeapStore, statsTimeOnDisk,
                     testerForLoadingItemFromDiskToMemory, storeSelector);

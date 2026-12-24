@@ -55,6 +55,7 @@ import java.util.concurrent.atomic.AtomicInteger;
 import java.util.function.BiConsumer;
 import java.util.function.BiFunction;
 
+import org.apache.logging.log4j.Level;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.EnumSource;
@@ -63,6 +64,7 @@ import org.mockito.MockedConstruction;
 import org.mockito.MockedStatic;
 import org.mockito.Mockito;
 
+import com.landawn.abacus.LogCapture;
 import com.landawn.abacus.parser.Parser;
 import com.landawn.abacus.parser.ParserFactory;
 import com.landawn.abacus.type.Type;
@@ -587,6 +589,43 @@ class OffHeapCacheInitializationTest {
         assertArrayEquals(bytes, ((ByteBuffer) cache.getOrNull("raw")).array());
     }
 
+    /**
+     * The availability check gives the same answer for a missing Kryo and for one the JVM will not let
+     * initialize. Only the second is a surprise, and only once a value really needs the fallback.
+     */
+    @ParameterizedTest
+    @ValueSource(booleans = { false, true })
+    void fallbackWarnsOnceOnlyWhenKryoIsInstalled(final boolean installed) throws Exception {
+        final Class<?> fallback = Class.forName(KryoFallback.class.getName(), true, new IsolatedCacheClassLoader(installed));
+        final Method warn = fallback.getDeclaredMethod("warnIfInstalled");
+        warn.setAccessible(true);
+        try (LogCapture log = new LogCapture(KryoFallback.class, Level.WARN)) {
+            warn.invoke(null);
+            warn.invoke(null);
+            assertEquals(installed ? 1 : 0, log.messages().size());
+            assertTrue(!installed || log.messages().get(0).contains("--add-opens=java.base/java.io=ALL-UNNAMED"));
+        }
+    }
+
+    @Test
+    void jsonFallbackWarnsOnTheFirstTypedValueButNotForRawBytes() throws Exception {
+        try (MockedStatic<ParserFactory> parsers = mockStatic(ParserFactory.class, Mockito.CALLS_REAL_METHODS);
+             LogCapture log = new LogCapture(KryoFallback.class, Level.WARN);
+             IsolatedOffHeapClasses classes = new IsolatedOffHeapClasses()) {
+            parsers.when(ParserFactory::isKryoParserAvailable).thenReturn(false);
+            final Cache<String, Object> cache = classes.newCache();
+            try {
+                assertTrue(cache.put("raw", new byte[] { 1 }));
+                assertTrue(log.messages().isEmpty());
+                assertTrue(cache.put("typed", "a"));
+                assertTrue(cache.put("typed", "b"));
+                assertEquals(1, log.messages().size());
+            } finally {
+                cache.close();
+            }
+        }
+    }
+
     @Test
     void missingKryoFallsBackToJsonForObjectRoundTrips() throws Exception {
         final Object jsonParser = ParserFactory.createJsonParser();
@@ -868,7 +907,7 @@ class OffHeapCacheInitializationTest {
      */
     private static final class IsolatedOffHeapClasses implements AutoCloseable {
         private static final Set<String> ISOLATED = Set.of("OffHeapCache", "ForeignMemoryOffHeapCache", "AbstractOffHeapCache", "AbstractCache", "CacheKryo",
-                "CacheCleanup");
+                "CacheCleanup", "KryoFallback");
         private final ClassLoader loader;
 
         IsolatedOffHeapClasses() {

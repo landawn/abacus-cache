@@ -3537,6 +3537,36 @@ class AbstractOffHeapCacheTest {
             }
         }
 
+        @Test
+        void throwingStoreWriteStillRelievesMemoryPressure() throws Exception {
+            final IllegalStateException unavailable = new IllegalStateException("store unavailable");
+            final OffHeapStore<String> store = mock();
+            when(store.put(anyString(), any())).thenThrow(unavailable);
+            final OffHeapCache<String, byte[]> cache = OffHeapCache.<String, byte[]> builder()
+                    .capacityInMB(1)
+                    .evictDelay(0)
+                    .offHeapStore(store)
+                    .storeSelector((key, value, size) -> "disk".equals(key) ? 2 : 0)
+                    .build();
+            try {
+                assertTrue(cache.put("occupant", new byte[AbstractOffHeapCache.SEGMENT_SIZE]));
+
+                // Eviction cannot help a value that is only allowed on disk.
+                assertDoesNotScheduleVacation(cache,
+                        () -> assertSame(unavailable, assertThrows(IllegalStateException.class, () -> cache.put("disk", new byte[1]))));
+
+                assertSame(unavailable, assertThrows(IllegalStateException.class, () -> cache.put("crowded-out", new byte[1])));
+                assertEquals(0, unavailable.getSuppressed().length);
+                awaitCondition("memory entry evicted", () -> cache.stats().evictionCount() == 1 && cache.stats().occupiedSlots().isEmpty());
+
+                assertTrue(cache.put("crowded-out", new byte[] { 1 }), "the store must not be needed once memory is free again");
+                assertArrayEquals(new byte[] { 1 }, cache.getOrNull("crowded-out"));
+                assertEquals(0, cache.stats().putCountToDisk());
+            } finally {
+                cache.close();
+            }
+        }
+
         /**
          * A value no larger than the capacity in bytes can still be impossible to place: its
          * slot-rounded chunks need whole segments per size class. In a 2 MB cache with the default
@@ -5179,7 +5209,12 @@ class AbstractOffHeapCacheTest {
         final Map<String, byte[]> backing = new ConcurrentHashMap<>();
         final IllegalStateException removalFailure = new IllegalStateException("try again");
         final OffHeapStore<String> store = newRemoveFailingStore(backing, new AtomicInteger(1), removalFailure);
-        final PromotionCopyOffHeapCache cache = new PromotionCopyOffHeapCache(store, (key, value, size) -> 2, logger);
+        final AtomicReference<Runnable> insidePut = new AtomicReference<>(() -> {
+        });
+        final PromotionCopyOffHeapCache cache = new PromotionCopyOffHeapCache(store, (key, value, size) -> {
+            insidePut.get().run();
+            return 2;
+        }, logger);
         try {
             final AssertionError diagnostic = new AssertionError("appender unavailable");
             final AtomicBoolean unlinked = new AtomicBoolean();
@@ -5191,10 +5226,18 @@ class AbstractOffHeapCacheTest {
             assertTrue(cache.put("k", new byte[] { 1 }));
             // An invalid lifetime fails entry construction after the store has overwritten the prior bytes.
             final Method putToDisk = putToDiskMethod();
-            final Throwable failure = assertThrows(java.lang.reflect.InvocationTargetException.class,
-                    () -> putToDisk.invoke(cache, "k", Type.of(byte[].class), new byte[] { 2 }, 0L, 60_000L, true)).getCause();
+            // Run it inside a put, whose lifecycle read hold and warning delivery it relies on.
+            insidePut.set(() -> {
+                try {
+                    putToDisk.invoke(cache, "k", Type.of(byte[].class), new byte[] { 2 }, 0L, 60_000L, true);
+                } catch (final java.lang.reflect.InvocationTargetException e) {
+                    throw (IllegalArgumentException) e.getCause();
+                } catch (final IllegalAccessException e) {
+                    throw new AssertionError(e);
+                }
+            });
+            final IllegalArgumentException failure = assertThrows(IllegalArgumentException.class, () -> cache.put("outer", new byte[] { 3 }));
 
-            org.junit.jupiter.api.Assertions.assertInstanceOf(IllegalArgumentException.class, failure);
             assertArrayEquals(new Throwable[] { diagnostic }, failure.getSuppressed());
             assertTrue(unlinked.get(), "the overwritten entry must be unlinked before the warning");
             assertNull(cache.getOrNull("k"));

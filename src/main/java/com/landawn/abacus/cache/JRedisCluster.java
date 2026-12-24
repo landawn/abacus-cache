@@ -15,6 +15,7 @@
 package com.landawn.abacus.cache;
 
 import java.net.InetSocketAddress;
+import java.time.Duration;
 import java.util.ArrayList;
 import java.util.HashMap;
 import java.util.LinkedHashSet;
@@ -125,6 +126,10 @@ public class JRedisCluster<T> extends AbstractJedisCacheClient<T> {
         }
     }
 
+    /** The budget Jedis itself uses for its default socket timeout and attempt count. */
+    private static final Duration UNLIMITED_READ_RETRY_BUDGET = Duration
+            .ofMillis((long) RedisClusterClient.DEFAULT_TIMEOUT * RedisClusterClient.DEFAULT_MAX_ATTEMPTS);
+
     private volatile RedisClusterClient cluster;
 
     /**
@@ -217,12 +222,14 @@ public class JRedisCluster<T> extends AbstractJedisCacheClient<T> {
     /**
      * Creates a new {@code JRedisCluster} instance with custom Jedis client and connection-pool configurations.
      * Use this constructor when authentication (password/ACL), TLS/SSL, client naming, or custom pool sizing
-     * is required.
+     * is required. Redirects and retries of one command share a time budget of five times the configured
+     * socket timeout, or 10 seconds if the socket timeout is zero (unlimited).
      *
      * <p><b>Usage Examples:</b>
      * <pre>{@code
      * GenericObjectPoolConfig<Connection> pools = new GenericObjectPoolConfig<>();
      * pools.setMaxTotal(8);   // limits each node's pool to eight connections
+     * pools.setMaxWait(Duration.ofSeconds(1));   // the default waits forever for a free connection
      * JRedisCluster<String> cache = new JRedisCluster<>(seeds, clientConfig, pools);
      * try {
      *     cache.get("theme");   // routes the request using the discovered slot map
@@ -234,7 +241,8 @@ public class JRedisCluster<T> extends AbstractJedisCacheClient<T> {
      * @param serverUrl the Redis Cluster seed node(s) as comma- or whitespace-separated {@code host:port} pairs
      *                  (ports in {@code [1, 65535]}); must not be {@code null}, empty, or blank
      * @param clientConfig the Jedis client configuration (timeouts, credentials, TLS, etc.); must not be {@code null}
-     * @param poolConfig the commons-pool2 configuration applied to each node's connection pool; must not be {@code null}
+     * @param poolConfig the commons-pool2 configuration applied to each node's connection pool; must not be {@code null}.
+     *                   Unless {@code maxWait} is set, commands wait without limit when a pool is exhausted
      * @throws IllegalArgumentException if {@code serverUrl} is blank or malformed, or if {@code clientConfig} or {@code poolConfig} is {@code null}
      * @throws IllegalStateException if the optional Kryo dependency is not on the classpath or cannot be initialized
      * @throws RuntimeException if seed resolution, initial topology discovery, or client construction fails
@@ -257,7 +265,15 @@ public class JRedisCluster<T> extends AbstractJedisCacheClient<T> {
             nodes.add(new HostAndPort(addr.getHostString(), addr.getPort()));
         }
 
-        cluster = runCommand(() -> RedisClusterClient.builder().nodes(nodes).clientConfig(clientConfig).poolConfig(poolConfig).build());
+        cluster = runCommand(() -> {
+            final var builder = RedisClusterClient.builder().nodes(nodes).clientConfig(clientConfig).poolConfig(poolConfig);
+            if (clientConfig.getSocketTimeoutMillis() == 0) {
+                // Jedis multiplies the socket timeout by the attempt count to get its retry deadline. Zero means
+                // an unlimited read, but would make the deadline expire before even a MOVED redirect is followed.
+                builder.maxTotalRetriesDuration(UNLIMITED_READ_RETRY_BUDGET);
+            }
+            return builder.build();
+        });
     }
 
     /**

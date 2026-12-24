@@ -143,8 +143,9 @@ import com.landawn.abacus.util.u;
  * because the store write was rejected — the put normally returns {@code false}. It schedules
  * an asynchronous vacate pass unless one is pending or one finished within the last 3 seconds.
  * If the shared executor rejects the task, the put throws {@link RejectedExecutionException}
- * and a later put can retry scheduling. The pass first removes the expired
- * memory-resident entries, then evicts least-recently-accessed ones until about
+ * and a later put can retry scheduling. A store write that throws also schedules the pass; the put
+ * then rethrows the store's failure, with any scheduling failure suppressed. The pass first
+ * removes the expired memory-resident entries, then evicts least-recently-accessed ones until about
  * {@code vacatingFactor} of the memory-resident entries present when it started are gone (expired
  * ones included), and reclaims the now-empty segments.
  *
@@ -219,6 +220,7 @@ abstract class AbstractOffHeapCache<K, V> extends AbstractCache<K, V> {
 
         private static Parser<?, ?> parser() {
             if (!KRYO_AVAILABLE) {
+                KryoFallback.warnIfInstalled();
                 return JSON_PARSER;
             }
 
@@ -255,6 +257,7 @@ abstract class AbstractOffHeapCache<K, V> extends AbstractCache<K, V> {
 
     /** The JSON fallback preserves date precision and escapes text values that the parser otherwise writes as raw UTF-8. */
     private static void serializeJsonFallback(final Object value, final ByteArrayOutputStream output) {
+        KryoFallback.warnIfInstalled();
         // The type factory can record a Date or Timestamp subclass as its JDK base type.
         // Match that recorded type or the reader will expect numbers where the writer emitted ISO text.
         final Class<?> type = value instanceof Date ? N.typeOf(value.getClass()).javaType() : value.getClass();
@@ -1020,12 +1023,12 @@ abstract class AbstractOffHeapCache<K, V> extends AbstractCache<K, V> {
      * @throws OutOfMemoryError if the Java heap cannot hold the per-segment table (allocated
      *                          before any native memory is requested; possible for a very large
      *                          {@code capacityInMB}), or if the native allocation cannot be reserved
-     * @throws RejectedExecutionException if {@code evictDelay} is positive and the maintenance
-     *                                    scheduler rejects its task (all cache-owned resources are
-     *                                    released before this propagates)
      * @throws IllegalStateException if the JVM is already shutting down when the shutdown hook is
      *                               registered (all cache-owned resources are released before this
      *                               propagates)
+     * @throws RejectedExecutionException if {@code evictDelay} is positive and the maintenance
+     *                                    scheduler rejects its task (all cache-owned resources are
+     *                                    released before this propagates)
      */
     @SuppressWarnings({ "unchecked", "rawtypes" })
     protected AbstractOffHeapCache(final int capacityInMB, final int maxBlockSize, final long evictDelay, final long defaultLiveTime,
@@ -1033,7 +1036,7 @@ abstract class AbstractOffHeapCache<K, V> extends AbstractCache<K, V> {
             final BiFunction<byte[], Type<V>, ? extends V> deserializer, final OffHeapStore<K> offHeapStore, final boolean statsTimeOnDisk,
             final TriPredicate<ActivityPrint, Integer, Long> testerForLoadingItemFromDiskToMemory,
             final TriFunction<? super K, ? super V, Integer, Integer> storeSelector, final Logger logger)
-            throws IllegalArgumentException, OutOfMemoryError, RejectedExecutionException, IllegalStateException {
+            throws IllegalArgumentException, OutOfMemoryError, IllegalStateException, RejectedExecutionException {
         super(defaultLiveTime, defaultMaxIdleTime);
 
         N.checkArgPositive(capacityInMB, cs.capacityInMB);
@@ -1569,7 +1572,8 @@ abstract class AbstractOffHeapCache<K, V> extends AbstractCache<K, V> {
      * disk-routed value, after the store write has completed; map installation follows.
      *
      * <p>An unchecked exception thrown by a custom serializer, by the {@code storeSelector}, or by
-     * the {@link OffHeapStore} write is propagated, leaving any prior mapping unchanged.
+     * the {@link OffHeapStore} write is propagated, leaving any prior mapping unchanged. A failed store
+     * write of a value that found no free memory also schedules a vacate pass, as a rejected one does.
      *
      * <p><b>Key requirements:</b> keys must implement {@code hashCode}, {@code equals}, and, for a
      * {@link Comparable} key, {@code compareTo} consistently and without throwing. The internal
@@ -1772,8 +1776,17 @@ abstract class AbstractOffHeapCache<K, V> extends AbstractCache<K, V> {
                     Objectory.recycle(toRecycle);
                 }
 
-                if (putToDisk(key, type, bytes, effectiveLiveTime, effectiveMaxIdleTime, selectedStore == STORE_DISK_ONLY)) {
-                    return true;
+                try {
+                    if (putToDisk(key, type, bytes, effectiveLiveTime, effectiveMaxIdleTime, selectedStore == STORE_DISK_ONLY)) {
+                        return true;
+                    }
+                } catch (final Throwable e) {
+                    if (canBeStoredInMemory) {
+                        // Memory is as short as when the store rejects the value. Without a vacate pass,
+                        // a store that keeps throwing would leave a full region full and fail every put.
+                        CacheCleanup.collect(e, this::vacate);
+                    }
+                    throw e;
                 }
             }
 
@@ -2597,27 +2610,26 @@ abstract class AbstractOffHeapCache<K, V> extends AbstractCache<K, V> {
         if (cleanup != null) {
             CacheCleanup.suppressOnce(failure, cleanup.deferredFailure);
             if (cleanup.orphanCountForWarning != 0 || cleanup.storeRemovalFailure != null) {
-                CacheCleanup.collect(failure, () -> queueRemovalWarnings(cleanup, failure));
+                CacheCleanup.collect(failure, () -> queueRemovalWarnings(cleanup));
             }
         }
     }
 
     private void finishCleanup(final CleanupState cleanup) {
         if (cleanup != null) {
-            queueRemovalWarnings(cleanup, cleanup.deferredFailure);
+            queueRemovalWarnings(cleanup);
             if (cleanup.deferredFailure != null) {
                 rethrowUnchecked(cleanup.deferredFailure);
             }
         }
     }
 
-    private void queueRemovalWarnings(final CleanupState cleanup, final Throwable pendingFailure) {
+    private void queueRemovalWarnings(final CleanupState cleanup) {
         // A failed disk overwrite can record an orphan while attaching the removal
         // failure directly to the write failure, leaving no separate exception to log.
-        warnOrphanedStoreKeys(cleanup.orphanCountForWarning, pendingFailure);
+        warnOrphanedStoreKeys(cleanup.orphanCountForWarning);
         if (cleanup.storeRemovalFailure != null) {
-            warnStoreCleanup("Failed to remove the backing bytes of an off-heap cache entry from the OffHeapStore", cleanup.storeRemovalFailure,
-                    pendingFailure);
+            deferWarning("Failed to remove the backing bytes of an off-heap cache entry from the OffHeapStore", cleanup.storeRemovalFailure);
         }
     }
 
@@ -2770,7 +2782,7 @@ abstract class AbstractOffHeapCache<K, V> extends AbstractCache<K, V> {
         try {
             removeStoreBytesIfUnowned(key);
         } catch (final Throwable e) {
-            warnOrphanedStoreKeys(recordOrphanedStoreKeyAfter(key, e), e);
+            warnOrphanedStoreKeys(recordOrphanedStoreKeyAfter(key, e));
             throw e;
         }
     }
@@ -2808,10 +2820,10 @@ abstract class AbstractOffHeapCache<K, V> extends AbstractCache<K, V> {
         }
     }
 
-    private void warnOrphanedStoreKeys(final int recorded, final Throwable pendingFailure) {
+    private void warnOrphanedStoreKeys(final int recorded) {
         if (recorded != 0) {
-            warnStoreCleanup(recorded + " off-heap cache keys have orphaned OffHeapStore bytes awaiting removal by clear() or close(); a key type whose "
-                    + "hashCode, equals, or compareTo keeps failing, or a failing OffHeapStore.remove, is retaining them", null, pendingFailure);
+            deferWarning(recorded + " off-heap cache keys have orphaned OffHeapStore bytes awaiting removal by clear() or close(); a key type whose "
+                    + "hashCode, equals, or compareTo keeps failing, or a failing OffHeapStore.remove, is retaining them", null);
         }
     }
 
@@ -2829,13 +2841,10 @@ abstract class AbstractOffHeapCache<K, V> extends AbstractCache<K, V> {
         }
     }
 
-    private void warnStoreCleanup(final String message, final Throwable failure, final Throwable pendingFailure) {
-        deferWarning(message, failure);
-        if (lifecycleLock.getReadHoldCount() == 0 && !lifecycleLock.isWriteLockedByCurrentThread()) {
-            reportCleanupWarnings(pendingFailure, WarningContext.OPERATION);
-        }
-    }
-
+    /**
+     * Queues a warning for {@link #reportCleanupWarnings}. Every caller holds a lifecycle hold, and
+     * whoever releases a thread's outermost hold then delivers what the thread has queued.
+     */
     private void deferWarning(final String message, final Throwable cause) {
         // A failing store can reject every entry during clear, maintenance or close. Retain
         // just the first cause and a count for each message, in order of first occurrence.
@@ -2956,7 +2965,7 @@ abstract class AbstractOffHeapCache<K, V> extends AbstractCache<K, V> {
                 } catch (final Throwable e) {
                     interrupted |= e instanceof InterruptedException;
                     try {
-                        warnOrphanedStoreKeys(recordOrphanedStoreKey(key), null);
+                        warnOrphanedStoreKeys(recordOrphanedStoreKey(key));
                     } catch (final Throwable recordFailure) {
                         // The bookkeeping failure aborts the retry (the finally re-inserts this key and
                         // the unprocessed ones). So that it does not reach the caller alone, it carries
@@ -3015,10 +3024,10 @@ abstract class AbstractOffHeapCache<K, V> extends AbstractCache<K, V> {
         }
 
         if (firstFailure != null) {
-            warnStoreCleanup(
+            deferWarning(
                     failedCount + " of " + keys.size()
                             + " off-heap cache keys with orphaned OffHeapStore bytes could not be removed; retrying on the next clear() or close()",
-                    firstFailure, error);
+                    firstFailure);
         }
 
         if (error != null) {
@@ -3047,7 +3056,7 @@ abstract class AbstractOffHeapCache<K, V> extends AbstractCache<K, V> {
                 try {
                     offHeapStore.remove(key);
                 } catch (final Exception e) {
-                    warnStoreCleanup("Failed to remove orphaned backing bytes of an off-heap cache key from the OffHeapStore", e, null);
+                    deferWarning("Failed to remove orphaned backing bytes of an off-heap cache key from the OffHeapStore", e);
                 }
             } catch (final Throwable e) {
                 failures.record(e);
@@ -3480,9 +3489,9 @@ abstract class AbstractOffHeapCache<K, V> extends AbstractCache<K, V> {
     /**
      * Allocates the slots needed for a multi-chunk value of the given serialized size: one
      * {@code maxBlockSize} slot per full chunk plus a smaller-class slot for the final partial
-     * chunk. Returns {@code null} when the region cannot currently satisfy the request. Any partial
-     * allocation is released, and segments made empty by that rollback are immediately returned to
-     * the free pool so a disk fallback cannot strand them in the attempted size class.
+     * chunk. Returns {@code null}, without reserving anything, when the region cannot currently
+     * satisfy the request. If an allocation step throws, the slots already reserved are released and
+     * segments made empty by that rollback are immediately returned to the free pool.
      */
     private long[] allocateSlots(final int size) {
         final int chunkCount = chunkCountOf(size);
@@ -3490,31 +3499,22 @@ abstract class AbstractOffHeapCache<K, V> extends AbstractCache<K, V> {
         final int lastSlotSize = slotSizeOfSingle(size - lastIndex * maxBlockSize);
 
         synchronized (allocatorLock) {
-            // When every segment is in use, only the existing vacancies can satisfy the
-            // request. Count just enough of them to decide before allocating the handle
-            // array or reserving (and then rolling back) potentially millions of slots.
-            if (nextFreeSegmentHint >= segments.length && emptyDedicatedSegmentCount == 0) {
-                if (vacancyHeads[classIndexOf(lastSlotSize)] == null) {
-                    return null;
-                }
-
-                int needed = lastSlotSize == maxBlockSize ? chunkCount : lastIndex;
-                for (Segment segment = vacancyHeads[classIndexOf(maxBlockSize)]; needed > 0; segment = segment.next) {
-                    if (segment == null) {
-                        return null;
-                    }
-                    needed -= segment.slotCount - segment.used;
-                }
+            // Decide before allocating the handle array: a doomed request would otherwise reserve and
+            // then roll back every slot it can get, potentially millions, while holding the lock.
+            if (!canAllocateSlotsLocked(chunkCount, lastSlotSize)) {
+                return null;
             }
 
             final long[] slots = new long[chunkCount];
             for (int i = 0; i < chunkCount; i++) {
-                final long slot;
-
-                // The try covers only the allocation: a failure inside a rollback below must never
-                // make a catch roll back again from slot zero (re-releasing already freed slots).
                 try {
-                    slot = allocateSlotLocked(i < lastIndex ? maxBlockSize : lastSlotSize);
+                    final long slot = allocateSlotLocked(i < lastIndex ? maxBlockSize : lastSlotSize);
+                    if (slot < 0) {
+                        // Unreachable while canAllocateSlotsLocked is exact. A handle of -1 would address
+                        // memory outside the region, so never let one into an entry.
+                        throw new IllegalStateException("The off-heap allocator ran out of slots after confirming that " + chunkCount + " were available");
+                    }
+                    slots[i] = slot;
                 } catch (final Throwable e) {
                     // allocateSlotLocked can throw OutOfMemoryError (new Segment, slot BitSet growth).
                     // Without this rollback the chunks already reserved would stay occupied while no
@@ -3523,17 +3523,42 @@ abstract class AbstractOffHeapCache<K, V> extends AbstractCache<K, V> {
                     CacheCleanup.collect(e, () -> rollBackPartialAllocationLocked(slots, reserved));
                     throw e;
                 }
-
-                if (slot < 0) {
-                    rollBackPartialAllocationLocked(slots, i);
-                    return null;
-                }
-
-                slots[i] = slot;
             }
 
             return slots;
         }
+    }
+
+    /**
+     * Whether {@code chunkCount} slots, the last of size {@code lastSlotSize} and the others of size
+     * {@code maxBlockSize}, can all be allocated now. The answer is exact: a slot comes either from a
+     * partially used segment of its own class or from a segment that is free or empty, and empty ones
+     * can be reclaimed for any class. Caller holds the allocator lock.
+     */
+    private boolean canAllocateSlotsLocked(final int chunkCount, final int lastSlotSize) {
+        final int slotsPerSegment = SEGMENT_SIZE / maxBlockSize;
+        long wholeSegments = segments.length - dedicatedSegments.cardinality() + emptyDedicatedSegmentCount;
+        long needed = chunkCount;
+
+        // Empty segments stay behind all partially used ones in a vacancy list, so an empty head
+        // (counted in wholeSegments) means the class has no partially used segment.
+        if (lastSlotSize != maxBlockSize) {
+            needed--;
+            final Segment head = vacancyHeads[classIndexOf(lastSlotSize)];
+            if ((head == null || head.used == 0) && --wholeSegments < 0) {
+                return false;
+            }
+        }
+
+        needed -= wholeSegments * slotsPerSegment;
+        for (Segment segment = vacancyHeads[classIndexOf(maxBlockSize)]; needed > 0; segment = segment.next) {
+            if (segment == null || segment.used == 0) {
+                return false;
+            }
+            needed -= segment.slotCount - segment.used;
+        }
+
+        return true;
     }
 
     /**
@@ -4175,8 +4200,12 @@ abstract class AbstractOffHeapCache<K, V> extends AbstractCache<K, V> {
         private volatile int flags;
         /** Inline reader-writer state: {@link #WRITER_MASK}, {@link #FREED_MASK}, and active reader count. */
         private volatile int rwState;
-        /** Reentrancy depth of the thread currently holding the exclusive write hold under {@code synchronized (this)}. */
-        private int writeDepth;
+        /**
+         * Reentrancy depth of the thread currently holding the exclusive write hold under
+         * {@code synchronized (this)}; at most 2. A {@code byte} because an {@code int} would push the
+         * object past 48 bytes, costing every cached entry another 8.
+         */
+        private byte writeDepth;
 
         /**
          * Creates an entry with fresh expiration metadata.

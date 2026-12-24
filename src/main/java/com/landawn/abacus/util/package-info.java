@@ -55,7 +55,8 @@
  *
  * <p>{@code abacus-common} and spymemcached ({@code net.spy:spymemcached}) are {@code provided}-scope
  * dependencies of this library, so both must be on your runtime classpath. Kryo
- * ({@code com.esotericsoftware:kryo}, also {@code provided}) is optional. When present, it encodes
+ * ({@code com.esotericsoftware:kryo}, also {@code provided}) is optional. When present and able to
+ * initialize (on current JDKs this needs {@code --add-opens=java.base/java.io=ALL-UNNAMED}), it encodes
  * lock values. Otherwise spymemcached's default transcoder handles common scalar types and uses
  * Java serialization for other objects, which must implement {@link java.io.Serializable}.
  * Participants that read each other's metadata must use compatible encodings. During upgrades,

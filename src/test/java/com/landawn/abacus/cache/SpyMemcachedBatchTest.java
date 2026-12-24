@@ -631,6 +631,38 @@ class SpyMemcachedBatchTest {
     }
 
     @ParameterizedTest
+    @ValueSource(booleans = { false, true })
+    void linkageErrorInADecoderFailsOnlyItsReadInsteadOfEndingTheIoThread(final boolean bulk) {
+        client.disconnect();
+        final SerializingTranscoder transcoder = mock(SerializingTranscoder.class);
+        final NoClassDefFoundError failure = new NoClassDefFoundError("missing/Codec");
+        when(transcoder.getMaxSize()).thenReturn(CachedData.MAX_SIZE);
+        when(transcoder.asyncDecode(any())).thenThrow(failure);
+        createTwoNodeClient(DistributedCacheClient.DEFAULT_TIMEOUT, transcoder);
+        doAnswer(call -> {
+            reply(call.getArgument(1), "VALUE a 0 1\r\nx\r\nEND");
+            return null;
+        }).when(connection).enqueueOperation(any(), any());
+        doAnswer(call -> {
+            final Map<MemcachedNode, Operation> nodes = call.getArgument(0);
+            reply(nodes.get(a), "VALUE a 0 1\r\nx\r\nEND");
+            return null;
+        }).when(connection).addOperations(any());
+
+        // The driver's I/O loop catches no Error, so one escaping the inline reply would end its thread.
+        final Future<?> read = bulk ? client.asyncGetBulk("a") : client.asyncGet("a");
+        assertSame(failure, assertThrows(ExecutionException.class, read::get).getCause());
+        final RuntimeException reported = assertThrows(RuntimeException.class, () -> {
+            if (bulk) {
+                client.getBulk("a");
+            } else {
+                client.get("a");
+            }
+        });
+        assertSame(failure, reported.getCause());
+    }
+
+    @ParameterizedTest
     @CsvSource({ "false,false", "false,true", "true,false", "true,true" })
     void decoderSetupFailureStaysOnTheAffectedFuture(final boolean bulk, final boolean tooLarge) throws Exception {
         client.disconnect();
@@ -2123,6 +2155,81 @@ class SpyMemcachedBatchTest {
         assertFalse(node.hasReadOp());
     }
 
+    @Test
+    void anOutageDoesNotAccumulateAbandonedRequestsInTheWriteQueue() throws Exception {
+        client.disconnect();
+        createTwoNodeClient(60_000, new SerializingTranscoder());
+        final MemcachedNode node = connectionFactory.createMemcachedNode(new InetSocketAddress("127.0.0.1", 11211), mock(SocketChannel.class), 128);
+        final List<Operation> requests = new ArrayList<>();
+        doAnswer(call -> {
+            final Operation request = call.getArgument(1);
+            request.setHandlingNode(node);
+            request.initialize();
+            node.addOp(request);
+            requests.add(request);
+            return null;
+        }).when(connection).enqueueOperation(any(), any());
+
+        final Future<Boolean> cancelled = client.asyncPut("cancelled", "value", 0);
+        final Future<Boolean> timedOut = client.asyncPut("timedOut", "value", 0);
+        final Future<Boolean> forgotten = client.asyncPut("forgotten", "value", 0);
+        final Future<Boolean> aging = client.asyncPut("aging", "value", 0);
+        final Future<Boolean> recent = client.asyncPut("recent", "value", 0);
+        assertTrue(cancelled.cancel(false));
+        assertThrows(TimeoutException.class, () -> timedOut.get(0, TimeUnit.NANOSECONDS));
+        age(requests.get(2), 150);
+        age(requests.get(3), 90);
+
+        node.copyInputQueue();
+        assertSame(requests.get(3), node.getCurrentWriteOp(), "abandoned requests must not wait for the server to return");
+        assertInstanceOf(TimeoutException.class, assertThrows(ExecutionException.class, forgotten::get).getCause());
+        assertFalse(aging.isDone(), "a caller can still be about to report its own timeout");
+        assertFalse(recent.isDone());
+
+        // The driver itself skips the request that expired and sends the live one after reconnecting.
+        node.connected();
+        node.fillWriteBuffer(false);
+        assertTrue(aging.isDone());
+        assertSame(requests.get(4), node.getCurrentReadOp());
+        assertFalse(node.hasWriteOp());
+    }
+
+    @Test
+    void anAbandonedPartialWriteDoesNotBlockTheQueueDuringAnOutage() throws Exception {
+        final SocketChannel channel = mock(SocketChannel.class);
+        final MemcachedNode node = connectionFactory.createMemcachedNode(new InetSocketAddress("127.0.0.1", 11211), channel, 128);
+        final StoreOperation partial = operationFactory.store(StoreType.replace, "a", Integer.MAX_VALUE, Integer.MAX_VALUE, new byte[300],
+                mock(StoreOperation.Callback.class));
+        final Operation queued = operationFactory.get("b", mock(GetOperation.Callback.class));
+        for (final Operation request : List.of(partial, queued)) {
+            request.initialize();
+            node.addOp(request);
+        }
+        node.copyInputQueue();
+        node.connected();
+        node.fillWriteBuffer(false);
+        assertEquals(OperationState.WRITING, partial.getState());
+        node.reconnecting();
+        node.setupResend();
+        node.copyInputQueue();
+        assertSame(partial, node.getCurrentWriteOp(), "a live partial write is still resent");
+
+        partial.cancel();
+        node.copyInputQueue();
+        assertSame(queued, node.getCurrentWriteOp());
+        assertNull(partial.getBuffer());
+        node.connected();
+        node.fillWriteBuffer(false);
+        assertSame(queued, node.removeCurrentReadOp());
+        assertFalse(node.hasReadOp());
+    }
+
+    private static void age(final Operation operation, final long seconds) throws Exception {
+        final var created = BaseOperationImpl.class.getDeclaredField("creationTime");
+        created.setAccessible(true);
+        created.setLong(operation, System.nanoTime() - TimeUnit.SECONDS.toNanos(seconds));
+    }
+
     @ParameterizedTest
     @ValueSource(booleans = { false, true })
     void explicitStoreTimeoutReleasesOnlyAQueuedBuffer(final boolean writing) {
@@ -2283,6 +2390,40 @@ class SpyMemcachedBatchTest {
         assertFalse(read.isCancelled());
         assertEquals(Future.State.FAILED, read.state());
         assertInstanceOf(OperationException.class, assertThrows(ExecutionException.class, () -> read.get(2, TimeUnit.SECONDS)).getCause());
+    }
+
+    /**
+     * A timed wait can expire while the I/O thread is still publishing the reply under the operation's
+     * monitor. The driver then flags the completed operation as timed out, which must not change the
+     * outcome another caller already received.
+     */
+    @ParameterizedTest
+    @ValueSource(booleans = { false, true })
+    void waitExpiringAsTheReplyArrivesKeepsTheOutcomeAlreadyReported(final boolean read) throws Exception {
+        final AtomicReference<Operation> sent = new AtomicReference<>();
+        doAnswer(call -> {
+            sent.set(call.getArgument(1));
+            return null;
+        }).when(connection).enqueueOperation(any(), any());
+        final Future<?> request = read ? client.asyncGet("a") : client.asyncPut("a", "v", 0L);
+        final Object expected = read ? null : Boolean.TRUE;
+        final Operation operation = sent.get();
+        final FutureTask<Object> expiring = new FutureTask<>(() -> request.get(1L, TimeUnit.MILLISECONDS));
+        final Thread waiter = new Thread(expiring);
+
+        synchronized (operation) {
+            waiter.start();
+            com.landawn.abacus.TestSupport.awaitCondition("the expired wait to reach the operation's monitor", () -> waiter.getState() == Thread.State.BLOCKED);
+            reply(operation, read ? "END" : "STORED");
+            assertEquals(expected, request.get(5, TimeUnit.SECONDS));
+        }
+
+        assertInstanceOf(TimeoutException.class, assertThrows(ExecutionException.class, () -> expiring.get(5, TimeUnit.SECONDS)).getCause());
+        assertTrue(operation.isTimedOut(), "the driver flagged the completed operation");
+        assertEquals(expected, request.get());
+        assertEquals(expected, request.get(0L, TimeUnit.MILLISECONDS));
+        assertEquals(Future.State.SUCCESS, request.state());
+        assertFalse(request.cancel(true));
     }
 
     @Test

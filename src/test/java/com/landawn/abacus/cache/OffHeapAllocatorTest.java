@@ -20,8 +20,10 @@ import java.lang.reflect.InvocationTargetException;
 import java.lang.reflect.Method;
 import java.util.Arrays;
 import java.util.BitSet;
+import java.util.HashMap;
 import java.util.Map;
 import java.util.Objects;
+import java.util.Random;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.ExecutorService;
@@ -123,8 +125,116 @@ class OffHeapAllocatorTest {
         }
     }
 
+    /**
+     * A free or empty segment does not make a value fit: the request must be refused before any slot
+     * is reserved, also when the free-segment search hint is stale (it is only a lower bound, so after
+     * a low segment is reclaimed and dedicated again it points below segments that are all in use).
+     */
     @Test
-    void allocationRollbackReclaimsSegmentsFilledByEarlierChunks() {
+    void valueNeedingMoreThanTheFreeSegmentsIsRefusedWithoutReservingASlot() throws Exception {
+        for (final boolean foreignMemory : new boolean[] { false, true }) {
+            final Map<String, byte[]> disk = new ConcurrentHashMap<>();
+            final AbstractOffHeapCache<String, byte[]> cache = newCache(foreignMemory, 3, 1024, store(disk));
+            try {
+                assertTrue(cache.put("low", new byte[64]));
+                assertTrue(cache.put("half", new byte[512 * 1024]));
+                final FailingBitSet dedicated = installFailingBitSet(cache, "dedicatedSegments");
+                final FailingBitSet half = installFailingSlotBits(segmentsOf(cache)[1]);
+
+                // 512 free slots in segment 1 and 1,024 in the free segment 2: one slot short.
+                final byte[] tooLarge = new byte[1537 * 1024];
+                assertTrue(cache.put("spill", tooLarge));
+                assertTrue(disk.containsKey("spill"));
+                // They hold all the full chunks, but then no segment is left for the 128-byte tail.
+                assertTrue(cache.put("spill", new byte[1536 * 1024 + 128]));
+                assertTrue(disk.containsKey("spill"));
+                assertEquals(0, dedicated.nextClearBitCalls);
+                assertEquals(0, half.nextClearBitCalls);
+
+                // Dedicate every segment, then reclaim and reuse the lowest one.
+                assertTrue(cache.put("high", new byte[128]));
+                cache.remove("low");
+                assertTrue(cache.put("low", new byte[192]));
+                assertEquals(1, field(cache, "nextFreeSegmentHint"));
+                dedicated.nextClearBitCalls = 0;
+                assertTrue(cache.put("spill", new byte[513 * 1024]));
+                assertTrue(disk.containsKey("spill"));
+                assertEquals(0, dedicated.nextClearBitCalls);
+                assertEquals(0, half.nextClearBitCalls);
+
+                assertTrue(cache.put("spill", new byte[512 * 1024]));
+                assertTrue(disk.isEmpty(), "an exact fit must still be placed in memory");
+            } finally {
+                cache.close();
+            }
+        }
+    }
+
+    /** Compares every placement decision with a chunk-by-chunk simulation over the reported occupancy. */
+    @Test
+    void multiSlotValuesGoToMemoryExactlyWhenTheirChunksFit() {
+        for (int seed = 0; seed < 6; seed++) {
+            final int currentSeed = seed;
+            final Random random = new Random(seed);
+            final int maxBlockSize = new int[] { 64 * 1024, 100 * 1024, SEGMENT_SIZE / 2, SEGMENT_SIZE, 5 * 1024, 300 * 1024 }[seed];
+            final Map<String, byte[]> disk = new ConcurrentHashMap<>();
+            final AbstractOffHeapCache<String, byte[]> cache = newCache(false, 6, maxBlockSize, store(disk));
+            try {
+                int inMemory = 0;
+                int onDisk = 0;
+                for (int op = 0; op < 2000; op++) {
+                    final String key = "k" + random.nextInt(24);
+                    cache.remove(key);
+                    if (random.nextInt(3) == 0) {
+                        continue;
+                    }
+
+                    final boolean multiSlot = random.nextBoolean();
+                    final int size = multiSlot ? maxBlockSize + 1 + random.nextInt(3 * SEGMENT_SIZE) : 1 + random.nextInt(4) * 64;
+                    final boolean fits = fits(cache.stats().occupiedSlots(), 6, maxBlockSize, size);
+                    assertTrue(cache.put(key, new byte[size]));
+                    final int currentOp = op;
+                    assertEquals(fits, !disk.containsKey(key), () -> "seed " + currentSeed + ", op " + currentOp + ", size " + size);
+                    if (multiSlot) {
+                        inMemory += fits ? 1 : 0;
+                        onDisk += fits ? 0 : 1;
+                    }
+                }
+                assertTrue(inMemory > 50 && onDisk > 50, "both outcomes must be exercised: " + inMemory + " in memory, " + onDisk + " on disk");
+            } finally {
+                cache.close();
+            }
+        }
+    }
+
+    /** Whether a value fits, given each segment's slot size and used count; segments with none used can take any size. */
+    private static boolean fits(final Map<Integer, Map<Integer, Integer>> occupied, final int segmentCount, final int maxBlockSize, final int size) {
+        final Map<Integer, Integer> partialSlots = new HashMap<>();
+        int wholeSegments = segmentCount;
+        for (final Map.Entry<Integer, Map<Integer, Integer>> sizeClass : occupied.entrySet()) {
+            for (final int used : sizeClass.getValue().values()) {
+                if (used > 0) {
+                    wholeSegments--;
+                    partialSlots.merge(sizeClass.getKey(), SEGMENT_SIZE / sizeClass.getKey() - used, Integer::sum);
+                }
+            }
+        }
+
+        for (int left = size; left > 0; left -= maxBlockSize) {
+            final int slotSize = (Math.min(left, maxBlockSize) + 63) / 64 * 64;
+            if (partialSlots.getOrDefault(slotSize, 0) == 0) {
+                if (wholeSegments-- == 0) {
+                    return false;
+                }
+                partialSlots.put(slotSize, SEGMENT_SIZE / slotSize);
+            }
+            partialSlots.merge(slotSize, -1, Integer::sum);
+        }
+        return true;
+    }
+
+    @Test
+    void spilledMultiSlotValueLeavesNoSegmentDedicatedToItsSizeClass() {
         for (final boolean foreignMemory : new boolean[] { false, true }) {
             final Map<String, byte[]> disk = new ConcurrentHashMap<>();
             final AbstractOffHeapCache<String, byte[]> cache = newCache(foreignMemory, 2, SEGMENT_SIZE / 2, store(disk));
@@ -535,17 +645,16 @@ class OffHeapAllocatorTest {
     }
 
     /**
-     * Regression: the "-1" rollback ran inside the try that guards allocation, so a release failure
-     * during that rollback made the catch roll back AGAIN from slot zero, re-releasing a slot that
-     * was already free (an assertion failure, or a warning in production) and abandoning the rest.
-     * Now the rollback runs once, best-effort: it continues past the failing slot (which alone stays
-     * allocated) and still reclaims emptied segments.
+     * A failed allocation rolls back once, best-effort: a release failure during the rollback must
+     * not start it again from slot zero, which would re-release a slot that is already free. The
+     * rollback continues past the failing slot (which alone stays allocated), still reclaims emptied
+     * segments, and attaches its failure to the allocation failure.
      */
     @Test
     void rollbackFailureDoesNotReReleaseEarlierSlotsAndStillReclaims() throws Exception {
-        // 3 MB, 1 MB slots: a filler takes segment 0, the value's two 1 MB chunks take segments 1-2,
-        // and its 128-byte final chunk finds no segment, so allocateSlots rolls back (-1 path).
-        final AbstractOffHeapCache<String, byte[]> cache = newCache(false, 3, SEGMENT_SIZE, null);
+        // 4 MB, 1 MB slots: a filler takes segment 0, the value's two 1 MB chunks take segments 1-2,
+        // and dedicating segment 3 to its 128-byte final chunk fails, so allocateSlots rolls back.
+        final AbstractOffHeapCache<String, byte[]> cache = newCache(false, 4, SEGMENT_SIZE, null);
         try {
             assertTrue(cache.put("filler", new byte[64]));
 
@@ -558,10 +667,12 @@ class OffHeapAllocatorTest {
             final FailingBitSet first = installFailingSlotBits(segmentsOf(cache)[1]);
             final FailingBitSet second = installFailingSlotBits(segmentsOf(cache)[2]);
             second.failOnClearCall = 1; // releasing the second chunk fails
+            installFailingBitSet(cache, "dedicatedSegments").failOnNextClearBitCall = 1;
 
             final OutOfMemoryError failure = assertThrows(OutOfMemoryError.class, () -> cache.put("big", new byte[2 * SEGMENT_SIZE + 100]));
-            assertFalse(Arrays.stream(failure.getSuppressed()).anyMatch(AssertionError.class::isInstance),
-                    "the rollback must not run twice and re-release a freed slot: " + Arrays.toString(failure.getSuppressed()));
+            assertEquals("simulated allocator OOM", failure.getMessage());
+            assertEquals(1, failure.getSuppressed().length, "only the one failed release: " + Arrays.toString(failure.getSuppressed()));
+            assertEquals("simulated release OOM", failure.getSuppressed()[0].getMessage());
             assertEquals(1, first.clearCalls, "each reserved chunk is released exactly once");
             assertEquals(1, second.clearCalls, "each reserved chunk is released exactly once");
 

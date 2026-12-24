@@ -583,6 +583,12 @@ public class KryoTranscoder<T> implements Transcoder<T> {
      * Even a counter's ASCII digits can form a valid Kryo payload with some registrations.
      * Use separate keys for native counters and serialized objects.
      *
+     * <p>A class without a registration ID is stored by name, and Kryo looks that name up through the
+     * class loader that loaded the Kryo library, not the thread's context class loader. If a container
+     * loads Kryo from a parent of the application's class loader, application values can be encoded
+     * but not decoded unless their classes are registered. Because a payload can name any class that
+     * loader can see, decode only data from trusted writers.
+     *
      * <p><b>Usage Examples:</b>
      * <pre>{@code
      * KryoTranscoder<String> transcoder = new KryoTranscoder<>();

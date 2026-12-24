@@ -205,15 +205,15 @@ public final class CacheFactory {
      * @throws IllegalArgumentException if {@code capacityInMB} is not positive
      * @throws OutOfMemoryError if the native allocation cannot be reserved, or if the Java heap cannot
      *         hold the per-megabyte segment bookkeeping
+     * @throws IllegalStateException if shutdown-hook registration is attempted during JVM shutdown
      * @throws RejectedExecutionException if the maintenance scheduler rejects the eviction task (this
      *         overload always schedules one, using the default eviction delay)
-     * @throws IllegalStateException if shutdown-hook registration is attempted during JVM shutdown
      * @see #createOffHeapCache(int, long)
      * @see #createOffHeapCache(int, long, long, long)
      * @see OffHeapCache#builder()
      */
     public static <K, V> OffHeapCache<K, V> createOffHeapCache(final int capacityInMB)
-            throws IllegalArgumentException, OutOfMemoryError, RejectedExecutionException, IllegalStateException {
+            throws IllegalArgumentException, OutOfMemoryError, IllegalStateException, RejectedExecutionException {
         return new OffHeapCache<>(capacityInMB);
     }
 
@@ -241,14 +241,14 @@ public final class CacheFactory {
      * @throws IllegalArgumentException if {@code capacityInMB} is not positive
      * @throws OutOfMemoryError if the native allocation cannot be reserved, or if the Java heap cannot
      *         hold the per-megabyte segment bookkeeping
+     * @throws IllegalStateException if shutdown-hook registration is attempted during JVM shutdown
      * @throws RejectedExecutionException if {@code evictDelay} is positive and the maintenance
      *         scheduler rejects its task
-     * @throws IllegalStateException if shutdown-hook registration is attempted during JVM shutdown
      * @see #createOffHeapCache(int)
      * @see #createOffHeapCache(int, long, long, long)
      */
     public static <K, V> OffHeapCache<K, V> createOffHeapCache(final int capacityInMB, final long evictDelay)
-            throws IllegalArgumentException, OutOfMemoryError, RejectedExecutionException, IllegalStateException {
+            throws IllegalArgumentException, OutOfMemoryError, IllegalStateException, RejectedExecutionException {
         return new OffHeapCache<>(capacityInMB, evictDelay);
     }
 
@@ -277,14 +277,14 @@ public final class CacheFactory {
      * @throws IllegalArgumentException if {@code capacityInMB} is not positive
      * @throws OutOfMemoryError if the native allocation cannot be reserved, or if the Java heap cannot
      *         hold the per-megabyte segment bookkeeping
+     * @throws IllegalStateException if shutdown-hook registration is attempted during JVM shutdown
      * @throws RejectedExecutionException if {@code evictDelay} is positive and the maintenance
      *         scheduler rejects its task
-     * @throws IllegalStateException if shutdown-hook registration is attempted during JVM shutdown
      * @see #createOffHeapCache(int)
      * @see #createOffHeapCache(int, long)
      */
     public static <K, V> OffHeapCache<K, V> createOffHeapCache(final int capacityInMB, final long evictDelay, final long defaultLiveTime,
-            final long defaultMaxIdleTime) throws IllegalArgumentException, OutOfMemoryError, RejectedExecutionException, IllegalStateException {
+            final long defaultMaxIdleTime) throws IllegalArgumentException, OutOfMemoryError, IllegalStateException, RejectedExecutionException {
         return new OffHeapCache<>(capacityInMB, evictDelay, defaultLiveTime, defaultMaxIdleTime);
     }
 
@@ -310,14 +310,14 @@ public final class CacheFactory {
      * @return a cache backed by the Java Foreign Function &amp; Memory API
      * @throws IllegalArgumentException if {@code capacityInMB} is not positive
      * @throws OutOfMemoryError if allocation of the arena or its metadata fails
-     * @throws RejectedExecutionException if the maintenance scheduler rejects the task
      * @throws IllegalStateException if JVM shutdown prevents shutdown hook registration
+     * @throws RejectedExecutionException if the maintenance scheduler rejects the task
      * @see #createForeignMemoryOffHeapCache(int, long)
      * @see #createForeignMemoryOffHeapCache(int, long, long, long)
      * @see ForeignMemoryOffHeapCache#builder()
      */
     public static <K, V> ForeignMemoryOffHeapCache<K, V> createForeignMemoryOffHeapCache(final int capacityInMB)
-            throws IllegalArgumentException, OutOfMemoryError, RejectedExecutionException, IllegalStateException {
+            throws IllegalArgumentException, OutOfMemoryError, IllegalStateException, RejectedExecutionException {
         return new ForeignMemoryOffHeapCache<>(capacityInMB);
     }
 
@@ -342,13 +342,13 @@ public final class CacheFactory {
      * @return a new foreign-memory cache
      * @throws IllegalArgumentException if {@code capacityInMB} is not positive
      * @throws OutOfMemoryError if allocation of the arena or its metadata fails
-     * @throws RejectedExecutionException if enabled maintenance cannot be scheduled
      * @throws IllegalStateException if JVM shutdown prevents shutdown hook registration
+     * @throws RejectedExecutionException if enabled maintenance cannot be scheduled
      * @see #createForeignMemoryOffHeapCache(int)
      * @see #createForeignMemoryOffHeapCache(int, long, long, long)
      */
     public static <K, V> ForeignMemoryOffHeapCache<K, V> createForeignMemoryOffHeapCache(final int capacityInMB, final long evictDelay)
-            throws IllegalArgumentException, OutOfMemoryError, RejectedExecutionException, IllegalStateException {
+            throws IllegalArgumentException, OutOfMemoryError, IllegalStateException, RejectedExecutionException {
         return new ForeignMemoryOffHeapCache<>(capacityInMB, evictDelay);
     }
 
@@ -375,14 +375,14 @@ public final class CacheFactory {
      * @return a new foreign-memory cache
      * @throws IllegalArgumentException if {@code capacityInMB} is not positive
      * @throws OutOfMemoryError if allocation of the arena or its metadata fails
-     * @throws RejectedExecutionException if enabled maintenance cannot be scheduled
      * @throws IllegalStateException if JVM shutdown prevents shutdown hook registration
+     * @throws RejectedExecutionException if enabled maintenance cannot be scheduled
      * @see #createForeignMemoryOffHeapCache(int)
      * @see #createForeignMemoryOffHeapCache(int, long)
      */
     public static <K, V> ForeignMemoryOffHeapCache<K, V> createForeignMemoryOffHeapCache(final int capacityInMB, final long evictDelay,
             final long defaultLiveTime, final long defaultMaxIdleTime)
-            throws IllegalArgumentException, OutOfMemoryError, RejectedExecutionException, IllegalStateException {
+            throws IllegalArgumentException, OutOfMemoryError, IllegalStateException, RejectedExecutionException {
         return new ForeignMemoryOffHeapCache<>(capacityInMB, evictDelay, defaultLiveTime, defaultMaxIdleTime);
     }
 
@@ -736,8 +736,8 @@ public final class CacheFactory {
      *
      * @param className the fully qualified name of the custom cache class
      * @return the resolved, uninitialized class
-     * @throws IllegalArgumentException if the class cannot be found (including a {@link NoClassDefFoundError}
-     *         while loading it) by this library's classloader or by the thread context classloader
+     * @throws IllegalArgumentException if the class cannot be found, or its class file cannot be loaded
+     *         (a {@link LinkageError}), by this library's classloader or by the thread context classloader
      */
     private static Class<?> loadCustomCacheClass(final String className) throws IllegalArgumentException {
         final ClassLoader libraryClassLoader = CacheFactory.class.getClassLoader();
@@ -775,7 +775,7 @@ public final class CacheFactory {
      * @param classLoader the class loader to use
      * @return the resolved, uninitialized class
      * @throws ClassNotFoundException if no spelling of {@code className} can be loaded; this is the
-     *         failure for the name exactly as given, with the {@code NoClassDefFoundError}-backed failures
+     *         failure for the name exactly as given, with the {@code LinkageError}-backed failures
      *         of the alternate spellings attached as suppressed exceptions
      */
     private static Class<?> forNameWithoutInitializing(final String className, final ClassLoader classLoader) throws ClassNotFoundException {
@@ -794,7 +794,7 @@ public final class CacheFactory {
                     return loadWithoutInitializing(binaryName.toString(), classLoader);
                 } catch (final ClassNotFoundException retryFailure) {
                     // Try the next enclosing level. A plain miss is expected for every wrong spelling,
-                    // but a converted NoClassDefFoundError (which carries a cause) means this spelling
+                    // but a converted LinkageError (which carries a cause) means this spelling
                     // found a class file that could not be loaded. A custom loader can reuse a
                     // failure for several spellings and across subsequent calls.
                     if (retryFailure.getCause() != null) {
@@ -809,22 +809,23 @@ public final class CacheFactory {
 
     /**
      * {@code Class.forName(className, false, classLoader)} that also reports a
-     * {@link NoClassDefFoundError} as a {@link ClassNotFoundException}.
+     * {@link LinkageError} as a {@link ClassNotFoundException}.
      *
      * @param className the binary class name
      * @param classLoader the class loader to use
      * @return the resolved, uninitialized class
      * @throws ClassNotFoundException if the class cannot be found, or its class file cannot be defined
-     *         under {@code className} (the {@code NoClassDefFoundError} is the cause)
+     *         under {@code className} (the {@code LinkageError} is the cause)
      */
     private static Class<?> loadWithoutInitializing(final String className, final ClassLoader classLoader) throws ClassNotFoundException {
         try {
             return Class.forName(className, false, classLoader);
-        } catch (final NoClassDefFoundError e) {
+        } catch (final LinkageError e) {
             // On a case-insensitive file system a name that differs only in case (e.g. "mycache")
             // finds MyCache.class, which the loader then rejects with "NoClassDefFoundError (wrong
-            // name: ...)"; a class whose superclass is not visible to this loader fails the same way.
-            // Either way the class cannot be loaded under this name here. Letting the Error escape
+            // name: ...)"; a class whose superclass is not visible to this loader fails the same way,
+            // and one compiled for a newer Java release fails with UnsupportedClassVersionError.
+            // In every case the class cannot be loaded under this name here. Letting the Error escape
             // would skip the remaining spellings and the context-classloader fallback, and would
             // bypass the documented IllegalArgumentException.
             throw new ClassNotFoundException(className, e);
