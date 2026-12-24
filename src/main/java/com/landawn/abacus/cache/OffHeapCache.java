@@ -538,7 +538,7 @@ public class OffHeapCache<K, V> extends AbstractOffHeapCache<K, V> {
         // Bounds come before the deallocation check, as in ForeignMemoryOffHeapCache, whose
         // MemorySegment.copy checks bounds before the arena's liveness.
         Objects.checkFromIndexSize(srcOffset, len, srcBytes.length);
-        Objects.checkFromIndexSize(startPtr - baseAddress, (long) len, capacityInBytes);
+        Objects.checkFromIndexSize(startPtr - baseAddress, len, capacityInBytes);
 
         if (deallocated != 0) {
             throw new IllegalStateException("This off-heap memory region has been deallocated");
@@ -585,7 +585,7 @@ public class OffHeapCache<K, V> extends AbstractOffHeapCache<K, V> {
         N.checkArgNotNull(bytes, cs.bytes);
 
         Objects.checkFromIndexSize(destOffset, len, bytes.length);
-        Objects.checkFromIndexSize(startPtr - baseAddress, (long) len, capacityInBytes);
+        Objects.checkFromIndexSize(startPtr - baseAddress, len, capacityInBytes);
 
         if (deallocated != 0) {
             throw new IllegalStateException("This off-heap memory region has been deallocated");

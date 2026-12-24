@@ -20,6 +20,7 @@ import java.util.function.Supplier;
 
 import com.landawn.abacus.annotation.MayReturnNull;
 import com.landawn.abacus.annotation.SuppressFBWarnings;
+import com.landawn.abacus.cache.DistributedCacheClient;
 import com.landawn.abacus.cache.SpyMemcached;
 import com.landawn.abacus.cache.cs;
 import com.landawn.abacus.exception.UncheckedIOException;
@@ -159,7 +160,7 @@ public class MemcachedLock<K, V> implements AutoCloseable {
      * @see #MemcachedLock(String, String, long)
      */
     public MemcachedLock(final String serverUrl) throws IllegalArgumentException, UncheckedIOException {
-        this(serverUrl, null, SpyMemcached.DEFAULT_TIMEOUT, false);
+        this(serverUrl, null, DistributedCacheClient.DEFAULT_TIMEOUT, false);
     }
 
     /**
@@ -217,7 +218,7 @@ public class MemcachedLock<K, V> implements AutoCloseable {
      * @see #MemcachedLock(String, String, long)
      */
     public MemcachedLock(final String serverUrl, final String keyPrefix) throws IllegalArgumentException, UncheckedIOException {
-        this(serverUrl, keyPrefix, SpyMemcached.DEFAULT_TIMEOUT, true);
+        this(serverUrl, keyPrefix, DistributedCacheClient.DEFAULT_TIMEOUT, true);
     }
 
     /**
@@ -249,12 +250,12 @@ public class MemcachedLock<K, V> implements AutoCloseable {
     }
 
     private MemcachedLock(final String serverUrl, final String keyPrefix, final long timeout, final boolean requireKeyPrefix) {
-        N.checkArgNotBlank(serverUrl, cs.serverUrl);
+        CommonUtil.checkArgNotBlank(serverUrl, cs.serverUrl);
         if (requireKeyPrefix) {
-            N.checkArgNotNull(keyPrefix, cs.keyPrefix);
+            CommonUtil.checkArgNotNull(keyPrefix, cs.keyPrefix);
             SpyMemcached.checkKey(keyPrefix);
         }
-        N.checkArgPositive(timeout, cs.timeout);
+        CommonUtil.checkArgPositive(timeout, cs.timeout);
 
         // The default Redistribute policy could send an add to another server where this
         // lease is absent, even while the primary is just finishing its initial connection.
@@ -390,12 +391,12 @@ public class MemcachedLock<K, V> implements AutoCloseable {
     public boolean tryLock(final K target, final V value, final long liveTime)
             throws IllegalStateException, IllegalArgumentException, RuntimeException, StackOverflowError {
         assertOpen();
-        N.checkArgNotNull(target, cs.target);
-        N.checkArgPositive(liveTime, cs.liveTime);
+        CommonUtil.checkArgNotNull(target, cs.target);
+        CommonUtil.checkArgPositive(liveTime, cs.liveTime);
         final String key = validatedKey(target);
         assertOpen();
 
-        final V lockValue = value == null ? (V) N.EMPTY_BYTE_ARRAY : value;
+        final V lockValue = value == null ? (V) CommonUtil.EMPTY_BYTE_ARRAY : value;
 
         try {
             final boolean acquired = mc.add(key, lockValue, liveTime);
@@ -789,11 +790,11 @@ public class MemcachedLock<K, V> implements AutoCloseable {
      * @throws RuntimeException if converting {@code target} with {@link N#stringOf(Object)} fails
      */
     protected String toKey(final K target) throws IllegalArgumentException, RuntimeException {
-        N.checkArgNotNull(target, cs.target);
+        CommonUtil.checkArgNotNull(target, cs.target);
         // Reject a null string representation here so super.toKey(target) honors its non-null contract
         // and neither built-in keyPrefix nor documented subclasses (e.g. "lock:" + super.toKey(target))
         // can silently turn a null toString() into "<prefix>null".
-        final String targetKey = N.checkArgNotNull(N.stringOf(target), "The string representation of target must not be null");
+        final String targetKey = CommonUtil.checkArgNotNull(CommonUtil.stringOf(target), "The string representation of target must not be null");
         return Strings.isEmpty(keyPrefix) ? targetKey : keyPrefix + targetKey;
     }
 
@@ -821,13 +822,13 @@ public class MemcachedLock<K, V> implements AutoCloseable {
      */
     private String validatedKey(final K target) throws IllegalArgumentException, RuntimeException {
         // Reject null even if a subclass would turn it into a valid key such as "lock:null".
-        N.checkArgNotNull(target, cs.target);
+        CommonUtil.checkArgNotNull(target, cs.target);
         // An override or the target's toString() may consume a pending interrupt before
         // removeEvenIfInterrupted can save it or an acquisition can observe it.
         final Thread caller = Thread.currentThread();
         boolean interrupted = caller.isInterrupted();
         try {
-            final String key = N.checkArgNotNull(toKey(target), "The key returned by toKey must not be null");
+            final String key = CommonUtil.checkArgNotNull(toKey(target), "The key returned by toKey must not be null");
             SpyMemcached.checkKey(key);
             return key;
         } catch (final Throwable failure) {
@@ -989,7 +990,7 @@ public class MemcachedLock<K, V> implements AutoCloseable {
      * @see SpyMemcached#disconnect(long)
      */
     public void close(final long timeout) throws IllegalArgumentException, RuntimeException {
-        N.checkArgNotNegative(timeout, cs.timeout);
+        CommonUtil.checkArgNotNegative(timeout, cs.timeout);
 
         synchronized (closeLock) {
             if (isClosed) {

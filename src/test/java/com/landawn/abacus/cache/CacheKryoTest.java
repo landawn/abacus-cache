@@ -30,6 +30,7 @@ import java.util.concurrent.atomic.AtomicInteger;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.ValueSource;
+import org.mockito.ArgumentMatchers;
 import org.mockito.Mockito;
 
 import com.esotericsoftware.kryo.Kryo;
@@ -430,15 +431,15 @@ class CacheKryoTest {
             probe.write(kryo, new Output(16));
             assertThrows(KryoException.class, () -> probe.read(kryo, new Input(new byte[0])));
             return null;
-        }).when(parser).serialize(Mockito.any(KryoSerializable.class), Mockito.isNull(), Mockito.any(OutputStream.class));
+        }).when(parser).serialize(ArgumentMatchers.any(KryoSerializable.class), ArgumentMatchers.isNull(), ArgumentMatchers.any(OutputStream.class));
 
         try (var factory = Mockito.mockStatic(ParserFactory.class)) {
             factory.when(ParserFactory::createKryoParser).thenReturn(parser);
             assertSame(parser, CacheKryo.createParser());
         }
-        Mockito.verify(parser).register(Mockito.eq(Timestamp.class), Mockito.any(Serializer.class), Mockito.eq(16_381));
-        Mockito.verify(parser).register(Mockito.eq(UUID.class), Mockito.any(Serializer.class), Mockito.eq(16_382));
-        Mockito.verify(parser).register(Mockito.eq(ZonedDateTime.class), Mockito.any(Serializer.class), Mockito.eq(16_383));
+        Mockito.verify(parser).register(ArgumentMatchers.eq(Timestamp.class), ArgumentMatchers.any(Serializer.class), ArgumentMatchers.eq(16_381));
+        Mockito.verify(parser).register(ArgumentMatchers.eq(UUID.class), ArgumentMatchers.any(Serializer.class), ArgumentMatchers.eq(16_382));
+        Mockito.verify(parser).register(ArgumentMatchers.eq(ZonedDateTime.class), ArgumentMatchers.any(Serializer.class), ArgumentMatchers.eq(16_383));
 
         // Neither an absent nor an implicit registration gives a fixed byte-array header.
         assertEquals(0, CacheKryo.fixedArrayPayloadSize(parser, new byte[128], 128));

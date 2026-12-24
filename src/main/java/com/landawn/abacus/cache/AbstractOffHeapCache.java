@@ -89,9 +89,9 @@ import com.landawn.abacus.util.MutableChar;
 import com.landawn.abacus.util.N;
 import com.landawn.abacus.util.Numbers;
 import com.landawn.abacus.util.Objectory;
+import com.landawn.abacus.util.u;
 import com.landawn.abacus.util.function.TriFunction;
 import com.landawn.abacus.util.function.TriPredicate;
-import com.landawn.abacus.util.u;
 
 /**
  * Abstract base class for off-heap caches that store serialized values in native memory outside
@@ -1449,13 +1449,9 @@ abstract class AbstractOffHeapCache<K, V> extends AbstractCache<K, V> {
             return;
         }
 
-        if (diskEntry.isExpired()) {
-            return;
-        }
-
         // Single-flight per disk entry: prevent concurrent readers of a hot disk key from each
         // allocating and copying duplicate off-heap slots only to discard all but one.
-        if (!diskEntry.tryStartPromotion()) {
+        if (diskEntry.isExpired() || !diskEntry.tryStartPromotion()) {
             return;
         }
 
@@ -4549,7 +4545,7 @@ abstract class AbstractOffHeapCache<K, V> extends AbstractCache<K, V> {
             // Non-atomic LongAdder/AtomicLong sampling under concurrent writes can observe sum/count
             // slightly outside [sampledMin, sampledMax]; clamp to preserve MinMaxAvg's ordering invariant.
             final double rawAvg = Numbers.round((double) s / c, 2);
-            final double clampedAvg = Math.clamp(rawAvg, (double) sampledMin, (double) sampledMax);
+            final double clampedAvg = Math.clamp(rawAvg, sampledMin, sampledMax);
             return new MinMaxAvg(sampledMin, sampledMax, clampedAvg);
         }
     }

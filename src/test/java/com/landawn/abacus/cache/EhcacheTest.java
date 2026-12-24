@@ -45,6 +45,7 @@ import org.ehcache.spi.loaderwriter.CacheWritingException;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.ValueSource;
+import org.mockito.ArgumentMatchers;
 
 class EhcacheTest {
 
@@ -590,7 +591,7 @@ class EhcacheTest {
         final IllegalArgumentException nullValueError = assertThrows(IllegalArgumentException.class, () -> wrapper.putAll(nullValueMap));
         assertTrue(nullValueError.getMessage().contains("null value"));
 
-        org.mockito.Mockito.verify(delegate, org.mockito.Mockito.never()).putAll(org.mockito.Mockito.any());
+        org.mockito.Mockito.verify(delegate, org.mockito.Mockito.never()).putAll(ArgumentMatchers.any());
 
         wrapper.putAll(Map.of());
         org.mockito.Mockito.verify(delegate).putAll(Map.of());

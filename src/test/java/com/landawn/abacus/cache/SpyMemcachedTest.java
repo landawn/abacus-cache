@@ -60,6 +60,7 @@ import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.NullAndEmptySource;
 import org.junit.jupiter.params.provider.ValueSource;
 import org.mockito.ArgumentCaptor;
+import org.mockito.ArgumentMatchers;
 import org.mockito.InOrder;
 import org.mockito.MockedConstruction;
 import org.mockito.MockedStatic;
@@ -1525,7 +1526,7 @@ class SpyMemcachedTest {
         final SpyMemcached<Object> client = clientWithDelegate(delegate);
         final BulkFuture<Map<String, Object>> future = mock(BulkFuture.class);
         when(future.get(25L, TimeUnit.MILLISECONDS)).thenReturn(Map.of());
-        when(delegate.asyncGetBulk(Mockito.<Collection<String>> any())).thenReturn(future);
+        when(delegate.asyncGetBulk(ArgumentMatchers.<Collection<String>> any())).thenReturn(future);
         final List<String> keys = java.util.stream.IntStream.range(0, 4096).mapToObj(Integer::toString).toList();
         client.getBulk(java.util.Collections.nCopies(100_000, "one"));
         client.getBulk(keys);
@@ -1542,7 +1543,7 @@ class SpyMemcachedTest {
         final SpyMemcached<Object> client = clientWithDelegate(delegate);
         final BulkFuture<Map<String, Object>> future = mock(BulkFuture.class);
         when(future.get(25L, TimeUnit.MILLISECONDS)).thenReturn(Map.of("a", "va", "b", "vb"));
-        when(delegate.asyncGetBulk(Mockito.<Collection<String>> any())).thenReturn(future);
+        when(delegate.asyncGetBulk(ArgumentMatchers.<Collection<String>> any())).thenReturn(future);
         when(delegate.asyncGetBulk(any(String[].class))).thenReturn(future);
 
         assertEquals(Map.of("a", "va", "b", "vb"), client.asyncGetBulk("a", "b", "a", "b").get());
@@ -1575,7 +1576,7 @@ class SpyMemcachedTest {
         final SpyMemcached<Object> client = clientWithDelegate(delegate);
         final BulkFuture<Map<String, Object>> future = mock(BulkFuture.class);
         when(future.get(25L, TimeUnit.MILLISECONDS)).thenReturn(Map.of());
-        when(delegate.asyncGetBulk(Mockito.<Collection<String>> any())).thenReturn(future);
+        when(delegate.asyncGetBulk(ArgumentMatchers.<Collection<String>> any())).thenReturn(future);
         when(delegate.asyncGetBulk(any(String[].class))).thenReturn(future);
 
         final String[] array = { "a", "b", "a", "c", "b", "b", "d", "a" };
@@ -1601,7 +1602,7 @@ class SpyMemcachedTest {
     void bulkReadsSendEqualStringsOnlyOnceEvenForIdentitySets() throws Exception {
         final MemcachedClient delegate = construction.constructed().get(0);
         final BulkFuture<Map<String, Object>> bulk = mock(BulkFuture.class);
-        when(delegate.asyncGetBulk(Mockito.<Collection<String>> any())).thenReturn(bulk);
+        when(delegate.asyncGetBulk(ArgumentMatchers.<Collection<String>> any())).thenReturn(bulk);
         when(bulk.get(anyLong(), any(TimeUnit.class))).thenReturn(Map.of("key", 1));
         final Set<String> keys = Collections.newSetFromMap(new IdentityHashMap<>());
         keys.add(new String("key"));
@@ -1620,7 +1621,7 @@ class SpyMemcachedTest {
         final SpyMemcached<Object> client = clientWithDelegate(delegate);
         final BulkFuture<Map<String, Object>> future = mock(BulkFuture.class);
         when(future.get(25L, TimeUnit.MILLISECONDS)).thenReturn(Map.of("a", "va", "b", "vb"));
-        when(delegate.asyncGetBulk(Mockito.<Collection<String>> any())).thenReturn(future);
+        when(delegate.asyncGetBulk(ArgumentMatchers.<Collection<String>> any())).thenReturn(future);
 
         assertEquals(Map.of("a", "va", "b", "vb"), client.getBulk(new java.util.LinkedHashSet<>(List.of("b", "a"))));
         final ArgumentCaptor<Collection<String>> captor = ArgumentCaptor.forClass(Collection.class);

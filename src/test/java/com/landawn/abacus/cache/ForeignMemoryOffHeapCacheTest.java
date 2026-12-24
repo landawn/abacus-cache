@@ -24,6 +24,7 @@ import java.util.concurrent.atomic.AtomicInteger;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.ValueSource;
+import org.mockito.ArgumentMatchers;
 import org.mockito.MockedStatic;
 import org.mockito.Mockito;
 
@@ -297,7 +298,7 @@ class ForeignMemoryOffHeapCacheTest {
 
         final Runtime runtime = Mockito.mock(Runtime.class);
         final IllegalStateException shutdownFailure = new IllegalStateException("JVM shutting down");
-        Mockito.doThrow(shutdownFailure).when(runtime).addShutdownHook(Mockito.any(Thread.class));
+        Mockito.doThrow(shutdownFailure).when(runtime).addShutdownHook(ArgumentMatchers.any(Thread.class));
 
         final AtomicBoolean storeClosed = new AtomicBoolean();
         final OffHeapStore<String> store = new OffHeapStore<>() {
