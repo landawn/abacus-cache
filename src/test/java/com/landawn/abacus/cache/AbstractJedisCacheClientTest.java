@@ -35,11 +35,15 @@ import java.util.HashMap;
 import java.util.Iterator;
 import java.util.List;
 import java.util.Map;
+import java.util.concurrent.CountDownLatch;
+import java.util.concurrent.FutureTask;
+import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.stream.Stream;
 
 import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.BeforeEach;
+import org.junit.jupiter.api.Nested;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.CsvSource;
@@ -78,23 +82,7 @@ class AbstractJedisCacheClientTest {
     @BeforeEach
     void setUpClient() {
         mockJedis = Mockito.mock(UnifiedJedis.class);
-        cache = new AbstractJedisCacheClient<>("unit.test:6379") {
-            @Override
-            protected UnifiedJedis clientFor(final byte[] keyBytes) {
-                return mockJedis;
-            }
-
-            @Override
-            protected void closeClients() {
-                mockJedis.close();
-            }
-
-            @Override
-            public void flushAll() {
-                assertNotShutdown();
-                mockJedis.flushAll();
-            }
-        };
+        cache = new TestJedisClient(mockJedis);
     }
 
     @AfterEach
@@ -102,626 +90,998 @@ class AbstractJedisCacheClientTest {
         cache.disconnect();
     }
 
-    // Construction
+    @Nested
+    class ConfigurationAndServerAddresses {
 
-    @Test
-    void emptyResolvedAddressListIsRejected() {
-        try (MockedStatic<AddrUtil> addresses = Mockito.mockStatic(AddrUtil.class)) {
-            addresses.when(() -> AddrUtil.getServerList("127.0.0.1:6379")).thenReturn(List.of());
-            assertTrue(assertThrows(IllegalArgumentException.class, () -> AbstractJedisCacheClient.resolveServerAddresses("127.0.0.1:6379")).getMessage()
-                    .contains("No valid server addresses"));
+        @Test
+        void missingKryoIsReportedBeforeAnyClientIsCreated() {
+            try (MockedStatic<ParserFactory> parsers = Mockito.mockStatic(ParserFactory.class)) {
+                parsers.when(ParserFactory::isKryoParserAvailable).thenReturn(false);
+                final IllegalStateException failure = assertThrows(IllegalStateException.class, () -> new JRedis<>("127.0.0.1:6379"));
+                assertTrue(failure.getMessage().contains("Kryo is required"));
+                Mockito.verifyNoInteractions(mockJedis);
+            }
         }
-    }
 
-    @Test
-    void resolveServerAddressesRejectsPortZero() {
-        final IllegalArgumentException ex = assertThrows(IllegalArgumentException.class, () -> AbstractJedisCacheClient.resolveServerAddresses("127.0.0.1:0"));
-        assertTrue(ex.getMessage().contains("Invalid port"), ex.getMessage());
-    }
-
-    @Test
-    void resolveServerAddressesParsesIpv6AndUnresolvableHostsSyntactically() {
-        final List<java.net.InetSocketAddress> addrs = AbstractJedisCacheClient
-                .resolveServerAddresses("[::1]:6379, [fe80::1%eth0]:6381, nonexistent.invalid:6380, 127.0.0.1:65535");
-        assertEquals(4, addrs.size());
-        assertEquals("::1", addrs.get(0).getHostString());
-        assertEquals(6379, addrs.get(0).getPort());
-        assertTrue(addrs.get(0).isUnresolved());
-        assertEquals("fe80::1%eth0", addrs.get(1).getHostString());
-        assertEquals(6381, addrs.get(1).getPort());
-        assertEquals("nonexistent.invalid", addrs.get(2).getHostString());
-        assertEquals(6380, addrs.get(2).getPort());
-        assertTrue(addrs.get(2).isUnresolved());
-        assertEquals(65535, addrs.get(3).getPort());
-
-        for (final String bad : List.of("127.0.0.1:0", "127.0.0.1:06379", "127.0.0.1:006379", "127.0.0.1:65536", "127.0.0.1:+6379", "127.0.0.1:-1",
-                "127.0.0.1:", ":6379", "[::1]", "[::1]:", "::1", "2001:db8::6379", "redis://localhost:6379", "a:b:6379", "[localhost]:6379", "[127.0.0.1]:6379",
-                "[fe80::1%]:6379", "[::1%a/b]:6379", "[]:6379", "[::1]6379", "host:63x9", "[::ffff:127.0.0.-1]:6379")) {
-            assertThrows(IllegalArgumentException.class, () -> AbstractJedisCacheClient.resolveServerAddresses(bad), bad);
+        @ParameterizedTest
+        @ValueSource(longs = { 0, -5 })
+        void buildPoolConfigRejectsNonPositiveTimeout(final long timeout) {
+            assertThrows(IllegalArgumentException.class, () -> AbstractJedisCacheClient.buildPoolConfig(timeout));
         }
-    }
 
-    @Test
-    void resolveServerAddressesValidatesUntrimmedInputAndRejectsUriComponents() {
-        for (final String invalid : List.of("\u0000host:6379", "host:6379\u001b", "host\u0000name:6379", "host\u3000name:6379", "host:6379,\u00A0other:6380",
+        @Test
+        void emptyResolvedAddressListIsRejected() {
+            try (MockedStatic<AddrUtil> addresses = Mockito.mockStatic(AddrUtil.class)) {
+                addresses.when(() -> AddrUtil.getServerList("127.0.0.1:6379")).thenReturn(List.of());
+                assertTrue(assertThrows(IllegalArgumentException.class, () -> AbstractJedisCacheClient.resolveServerAddresses("127.0.0.1:6379")).getMessage()
+                        .contains("No valid server addresses"));
+            }
+        }
+
+        @Test
+        void resolveServerAddressesParsesIpv6AndUnresolvableHostsSyntactically() {
+            final List<java.net.InetSocketAddress> addrs = AbstractJedisCacheClient
+                    .resolveServerAddresses("[::1]:6379, [fe80::1%eth0]:6381, nonexistent.invalid:6380, 127.0.0.1:65535");
+            assertEquals(4, addrs.size());
+            assertEquals("::1", addrs.get(0).getHostString());
+            assertEquals(6379, addrs.get(0).getPort());
+            assertTrue(addrs.get(0).isUnresolved());
+            assertEquals("fe80::1%eth0", addrs.get(1).getHostString());
+            assertEquals(6381, addrs.get(1).getPort());
+            assertEquals("nonexistent.invalid", addrs.get(2).getHostString());
+            assertEquals(6380, addrs.get(2).getPort());
+            assertTrue(addrs.get(2).isUnresolved());
+            assertEquals(65535, addrs.get(3).getPort());
+        }
+
+        @Test
+        void resolveServerAddressesAcceptsWhitespaceBetweenEntries() {
+            final var addresses = AbstractJedisCacheClient.resolveServerAddresses("\thost_1:6379,\r\n[::1]:6380\f");
+            assertEquals(List.of("host_1", "::1"), addresses.stream().map(java.net.InetSocketAddress::getHostString).toList());
+        }
+
+        @Test
+        void resolveServerAddressesRejectsPortZero() {
+            final IllegalArgumentException ex = assertThrows(IllegalArgumentException.class,
+                    () -> AbstractJedisCacheClient.resolveServerAddresses("127.0.0.1:0"));
+            assertTrue(ex.getMessage().contains("Invalid port"), ex.getMessage());
+        }
+
+        @ParameterizedTest(name = "invalid endpoint {index}")
+        @ValueSource(strings = { "127.0.0.1:0", "127.0.0.1:06379", "127.0.0.1:006379", "127.0.0.1:65536", "127.0.0.1:+6379", "127.0.0.1:-1", "127.0.0.1:",
+                ":6379", "[::1]", "[::1]:", "::1", "2001:db8::6379", "redis://localhost:6379", "a:b:6379", "[localhost]:6379", "[127.0.0.1]:6379",
+                "[fe80::1%]:6379", "[::1%a/b]:6379", "[]:6379", "[::1]6379", "host:63x9", "[::ffff:127.0.0.-1]:6379" })
+        void resolveServerAddressesRejectsMalformedHostsAndPorts(final String address) {
+            assertThrows(IllegalArgumentException.class, () -> AbstractJedisCacheClient.resolveServerAddresses(address), address);
+        }
+
+        @ParameterizedTest(name = "invalid character or URI component {index}")
+        @ValueSource(strings = { "\u0000host:6379", "host:6379\u001b", "host\u0000name:6379", "host\u3000name:6379", "host:6379,\u00A0other:6380",
                 "host\uD800:6379", "user@host:6379", "host/path:6379", "host\\path:6379", "host?query:6379", "host#fragment:6379", "host%20name:6379",
-                "[fe80::1%eth0?query]:6379", "[fe80::1%eth0#tag]:6379", "[fe80::1%a@b]:6379", "[fe80::1%a\\b]:6379")) {
-            assertThrows(IllegalArgumentException.class, () -> AbstractJedisCacheClient.resolveServerAddresses(invalid), invalid);
+                "[fe80::1%eth0?query]:6379", "[fe80::1%eth0#tag]:6379", "[fe80::1%a@b]:6379", "[fe80::1%a\\b]:6379" })
+        void resolveServerAddressesRejectsUnsafeCharactersBeforeTrimming(final String address) {
+            assertThrows(IllegalArgumentException.class, () -> AbstractJedisCacheClient.resolveServerAddresses(address), address);
         }
-        final var addresses = AbstractJedisCacheClient.resolveServerAddresses("\thost_1:6379,\r\n[::1]:6380\f");
-        assertEquals(List.of("host_1", "::1"), addresses.stream().map(java.net.InetSocketAddress::getHostString).toList());
     }
 
-    @Test
-    void buildPoolConfigRejectsNonPositiveTimeout() {
-        assertThrows(IllegalArgumentException.class, () -> AbstractJedisCacheClient.buildPoolConfig(0L));
-        assertThrows(IllegalArgumentException.class, () -> AbstractJedisCacheClient.buildPoolConfig(-5L));
+    @Nested
+    class GetAndContainsKey {
+
+        @ParameterizedTest
+        @MethodSource("com.landawn.abacus.cache.AbstractJedisCacheClientTest#encodedValues")
+        void getDecodesStringsAndObjects(final Object expected) {
+            when(mockJedis.get(utf8("key"))).thenReturn(KRYO.encode(expected));
+
+            assertEquals(expected, cache.get("key"));
+            verify(mockJedis).get(utf8("key"));
+        }
+
+        @ParameterizedTest
+        @NullAndEmptySource
+        void getTreatsMissingAndEmptyPayloadsAsAbsent(final byte[] payload) {
+            when(mockJedis.get(utf8("key"))).thenReturn(payload);
+
+            assertNull(cache.get("key"));
+            verify(mockJedis).get(utf8("key"));
+        }
+
+        @Test
+        void decodeWrapsNoClassDefFoundErrorInKryoException() {
+            when(mockJedis.get(utf8("missing-dep"))).thenReturn(KRYO.encode(new LinkageFailingValue(true)));
+
+            final KryoException thrown = assertThrows(KryoException.class, () -> cache.get("missing-dep"));
+            assertSame(LinkageFailingValue.MISSING_CLASS, thrown.getCause());
+        }
+
+        /**
+         * A NoSuchMethodError (or another IncompatibleClassChangeError subclass) raised while decoding means
+         * the application's own classes are binary-incompatible, not that the payload is foreign: it must
+         * propagate unchanged rather than be reported as "not written by this client's Kryo encoding".
+         */
+        @Test
+        void getPropagatesABinaryIncompatibilityOfTheApplicationsOwnClasses() {
+            when(mockJedis.get(utf8("linkage"))).thenReturn(KRYO.encode(new LinkageFailingValue(false)));
+
+            assertSame(LinkageFailingValue.MISSING_METHOD, assertThrows(NoSuchMethodError.class, () -> cache.get("linkage")));
+        }
+
+        @Test
+        void containsKeyDistinguishesPresenceAndRejectsANullKey() {
+            when(mockJedis.exists(utf8("k1"))).thenReturn(true);
+            when(mockJedis.exists(utf8("k2"))).thenReturn(false);
+            assertTrue(cache.containsKey("k1"));
+            assertFalse(cache.containsKey("k2"));
+            assertThrows(IllegalArgumentException.class, () -> cache.containsKey(null));
+        }
     }
 
-    @Test
-    void decodeWrapsNoClassDefFoundErrorInKryoException() {
-        when(mockJedis.get(utf8("missing-dep"))).thenReturn(KRYO.encode(new LinkageFailingValue(true)));
+    @Nested
+    class BulkReads {
 
-        final KryoException thrown = assertThrows(KryoException.class, () -> cache.get("missing-dep"));
-        assertSame(LinkageFailingValue.MISSING_CLASS, thrown.getCause());
+        /**
+         * The caller retains ownership of a varargs array. Mutating it after the first GET must not change
+         * the already-validated operation or inject an unvalidated null into the remaining requests.
+         */
+        @Test
+        void getBulkVarargsUsesPrivateSnapshot() {
+            final String[] keys = { "a", "b" };
+            when(mockJedis.get(utf8("a"))).thenAnswer(invocation -> {
+                keys[1] = null;
+                return null;
+            });
+            when(mockJedis.get(utf8("b"))).thenReturn(KRYO.encode("value-b"));
+
+            final Map<String, Object> result = cache.getBulk(keys);
+
+            assertEquals("value-b", result.get("b"));
+            verify(mockJedis).get(utf8("b"));
+        }
+
+        /**
+         * A collection is copied and validated in one pass. The old validate-then-fetch implementation
+         * iterated a live collection twice, so a changed second view could issue requests for keys that
+         * had never been validated.
+         */
+        @Test
+        void getBulkCollectionIsValidatedAndSnapshottedInOnePass() {
+            final AtomicInteger iteratorCalls = new AtomicInteger();
+            final Collection<String> changingView = new AbstractCollection<>() {
+                @Override
+                public Iterator<String> iterator() {
+                    return (iteratorCalls.getAndIncrement() == 0 ? List.of("a") : Arrays.asList("a", null)).iterator();
+                }
+
+                @Override
+                public int size() {
+                    return 1;
+                }
+            };
+            when(mockJedis.get(utf8("a"))).thenReturn(KRYO.encode("value-a"));
+
+            assertEquals("value-a", cache.getBulk(changingView).get("a"));
+            assertEquals(1, iteratorCalls.get(), "the caller's collection must be consumed exactly once");
+        }
+
+        @Test
+        void getBulkDoesNotRequestAnExtraTraversalToEstimateTheKeyCount() {
+            final AtomicInteger iteratorCalls = new AtomicInteger();
+            final Collection<String> view = new AbstractCollection<>() {
+                @Override
+                public Iterator<String> iterator() {
+                    iteratorCalls.incrementAndGet();
+                    return List.of("a", "b", "a").iterator();
+                }
+
+                @Override
+                public int size() {
+                    int size = 0;
+                    for (final String ignored : this) {
+                        size++;
+                    }
+                    return size;
+                }
+            };
+
+            assertTrue(cache.getBulk(view).isEmpty());
+            assertEquals(1, iteratorCalls.get());
+            verify(mockJedis).get(utf8("a"));
+            verify(mockJedis).get(utf8("b"));
+        }
+
+        @Test
+        void collectionMutationDuringFirstGetCannotChangeLaterKeys() {
+            final RecordingClient cache = new RecordingClient();
+            final List<String> keys = new ArrayList<>(List.of("a", "a", "b"));
+            cache.values.put("a", "value-a");
+            cache.values.put("b", "value-b");
+            cache.onRead = keys::clear;
+            try {
+                assertEquals(Map.of("a", "value-a", "b", "value-b"), cache.getBulk(keys));
+                assertEquals(List.of("a", "b"), cache.reads);
+            } finally {
+                cache.disconnect();
+            }
+        }
+
+        @Test
+        void getBulkRejectsDisconnectWhenAnEmptyIteratorIsCreated() {
+            final Collection<String> disconnectingEmpty = new java.util.AbstractCollection<>() {
+                @Override
+                public java.util.Iterator<String> iterator() {
+                    cache.disconnect();
+                    return java.util.Collections.emptyIterator();
+                }
+
+                @Override
+                public int size() {
+                    return 0;
+                }
+            };
+            assertThrows(IllegalStateException.class, () -> cache.getBulk(disconnectingEmpty));
+        }
+
+        @Test
+        void getBulkRejectsDisconnectWhileReadingTheFirstElement() {
+            final Collection<String> disconnectingMidIteration = new java.util.AbstractCollection<>() {
+                @Override
+                public java.util.Iterator<String> iterator() {
+                    return new java.util.Iterator<>() {
+                        private int index;
+
+                        @Override
+                        public boolean hasNext() {
+                            return index < 2;
+                        }
+
+                        @Override
+                        public String next() {
+                            if (index++ == 0) {
+                                cache.disconnect();
+                                return "first";
+                            }
+                            return "second";
+                        }
+                    };
+                }
+
+                @Override
+                public int size() {
+                    return 2;
+                }
+            };
+            assertThrows(IllegalStateException.class, () -> cache.getBulk(disconnectingMidIteration));
+        }
+
+        @Test
+        void getBulkRejectsNullKeys() {
+            assertThrows(IllegalArgumentException.class, () -> cache.getBulk((String[]) null));
+            assertThrows(IllegalArgumentException.class, () -> cache.getBulk((List<String>) null));
+        }
+
+        @Test
+        void getBulkRejectsNullElement() {
+            // Validation happens up-front, before any GET is issued.
+            assertThrows(IllegalArgumentException.class, () -> cache.getBulk("a", null, "c"));
+            assertThrows(IllegalArgumentException.class, () -> cache.getBulk(Arrays.asList("a", null)));
+            verify(mockJedis, never()).get(any(byte[].class));
+        }
+
+        @Test
+        void invalidKeyAfterManyDuplicatesIsRejectedBeforeAnyBackendRead() {
+            final RecordingClient cache = new RecordingClient();
+            final List<String> keys = new ArrayList<>(Collections.nCopies(1_000, "valid"));
+            keys.add("\uD800");
+            try {
+                assertThrows(IllegalArgumentException.class, () -> cache.getBulk(keys));
+                assertThrows(IllegalArgumentException.class, () -> cache.getBulk(keys.toArray(String[]::new)));
+                assertTrue(cache.reads.isEmpty(), "no GET may be issued before every key is validated: " + cache.reads);
+            } finally {
+                cache.disconnect();
+            }
+        }
+
+        @Test
+        void getBulkValidatesSubclassGetKeyBytesUpFrontAndEncodesDistinctKeysOnce() {
+            final AtomicInteger encodeCalls = new AtomicInteger();
+            final AbstractJedisCacheClient<String> customClient = new AbstractJedisCacheClient<>("unit.test:6379") {
+                @Override
+                protected byte[] getKeyBytes(final String key) {
+                    encodeCalls.incrementAndGet();
+                    if ("forbidden".equals(key)) {
+                        throw new IllegalArgumentException("forbidden key");
+                    }
+                    return super.getKeyBytes(key);
+                }
+
+                @Override
+                protected UnifiedJedis clientFor(final byte[] keyBytes) {
+                    return mockJedis;
+                }
+
+                @Override
+                protected void closeClients() {
+                    mockJedis.close();
+                }
+
+                @Override
+                public void flushAll() {
+                    assertNotShutdown();
+                    mockJedis.flushAll();
+                }
+            };
+
+            try {
+                assertThrows(IllegalArgumentException.class, () -> customClient.getBulk("first", "forbidden"));
+                verify(mockJedis, never()).get(any(byte[].class));
+
+                encodeCalls.set(0);
+                when(mockJedis.get(utf8("a"))).thenReturn(KRYO.encode("va"));
+                when(mockJedis.get(utf8("b"))).thenReturn(KRYO.encode("vb"));
+
+                assertEquals(Map.of("a", "va", "b", "vb"), customClient.getBulk("a", "b", "a", "b"));
+                assertEquals(2, encodeCalls.get(), "each distinct key must be encoded exactly once");
+            } finally {
+                customClient.disconnect();
+            }
+        }
+
+        /**
+         * Regression: the bulk snapshot retained getKeyBytes results, so an override that reuses one
+         * buffer (safe while each result was consumed immediately) made every snapshot entry alias the
+         * last key's bytes: single gets returned a and b, but getBulk("a", "b") returned {a=b, b=b}.
+         */
+        @Test
+        void getBulkIsCorrectWithAGetKeyBytesOverrideThatReusesItsBuffer() {
+            final byte[] sharedBuffer = new byte[1];
+            final AbstractJedisCacheClient<String> reusingClient = new AbstractJedisCacheClient<>("unit.test:6379") {
+                @Override
+                protected byte[] getKeyBytes(final String key) {
+                    final byte[] encoded = super.getKeyBytes(key);
+                    assertEquals(1, encoded.length, "this fixture only encodes one-byte keys");
+                    sharedBuffer[0] = encoded[0];
+                    return sharedBuffer;
+                }
+
+                @Override
+                protected UnifiedJedis clientFor(final byte[] keyBytes) {
+                    return mockJedis;
+                }
+
+                @Override
+                protected void closeClients() {
+                    mockJedis.close();
+                }
+
+                @Override
+                public void flushAll() {
+                    assertNotShutdown();
+                    mockJedis.flushAll();
+                }
+            };
+
+            try {
+                when(mockJedis.get(utf8("a"))).thenReturn(KRYO.encode("va"));
+                when(mockJedis.get(utf8("b"))).thenReturn(KRYO.encode("vb"));
+
+                assertEquals("va", reusingClient.get("a"));
+                assertEquals("vb", reusingClient.get("b"));
+                assertEquals(Map.of("a", "va", "b", "vb"), reusingClient.getBulk("a", "b"));
+                assertEquals(Map.of("a", "va", "b", "vb"), reusingClient.getBulk(List.of("a", "b", "a")));
+            } finally {
+                reusingClient.disconnect();
+            }
+        }
+
+        @ParameterizedTest(name = "collection overload: {0}")
+        @ValueSource(booleans = { false, true })
+        void validSupplementaryUnicodeKeysPreserveUtf8Bytes(final boolean collection) {
+            final String key = "user:\uD83D\uDE00:\uD800\uDC00";
+            when(mockJedis.get(utf8(key))).thenReturn(KRYO.encode("value"));
+
+            assertEquals("value", cache.get(key));
+            assertEquals(Map.of(key, "value"), collection ? cache.getBulk(List.of("missing", key)) : cache.getBulk("missing", key));
+            verify(mockJedis, times(2)).get(utf8(key));
+        }
+
+        @ParameterizedTest(name = "collection overload: {0}")
+        @ValueSource(booleans = { false, true })
+        void getBulkEmptyRequestsDoNotContactTheBackend(final boolean collection) {
+            assertTrue((collection ? cache.getBulk(List.of()) : cache.getBulk()).isEmpty());
+            Mockito.verifyNoInteractions(mockJedis);
+        }
+
+        @ParameterizedTest(name = "collection overload: {0}")
+        @ValueSource(booleans = { false, true })
+        void getBulkReturnsOnlyFoundKeys(final boolean collection) {
+            final String[] keys = { "present", "missing", "empty" };
+            when(mockJedis.get(utf8("present"))).thenReturn(KRYO.encode("value"));
+            when(mockJedis.get(utf8("empty"))).thenReturn(new byte[0]);
+
+            assertEquals(Map.of("present", "value"), collection ? cache.getBulk(List.of(keys)) : cache.getBulk(keys));
+            for (final String key : keys) {
+                verify(mockJedis).get(utf8(key));
+            }
+        }
+
+        /**
+         * A bulk result is keyed by the requested key, so duplicate requests must not trigger repeated
+         * network reads (which could observe different values or expiry states for the same map entry).
+         */
+        @Test
+        void getBulkDuplicateKeysAreFetchedOnce() {
+            when(mockJedis.get(utf8("same"))).thenReturn(KRYO.encode("value"));
+
+            final Map<String, Object> result = cache.getBulk("same", "same", "same");
+
+            assertEquals(Map.of("same", "value"), result);
+            verify(mockJedis, times(1)).get(utf8("same"));
+        }
+
+        @Test
+        void duplicateKeysKeepFirstLookupOrderAndMissingEntriesStayAbsent() {
+            final RecordingClient cache = new RecordingClient();
+            cache.values.put("a", "value-a");
+            cache.values.put("b", "value-b");
+            try {
+                assertEquals(Map.of("a", "value-a", "b", "value-b"), cache.getBulk("a", "missing", "a", "b", "missing", "b"));
+                assertEquals(List.of("a", "missing", "b"), cache.reads);
+            } finally {
+                cache.disconnect();
+            }
+        }
+
+        @Test
+        void duplicateArrayDoesNotAllocateStorageForEveryOccurrence() {
+            final RecordingClient cache = new RecordingClient();
+            final String[] keys = new String[200_000];
+            Arrays.fill(keys, "present");
+            try {
+                assertDuplicateAllocationBound(cache, null, keys);
+            } finally {
+                cache.disconnect();
+            }
+        }
+
+        //    @Test
+        //    void duplicateCollectionDoesNotAllocateStorageForEveryOccurrence() {
+        //        final RecordingClient cache = new RecordingClient();
+        //        try {
+        //            assertDuplicateAllocationBound(cache, Collections.nCopies(200_000, "present"), null);
+        //        } finally {
+        //            cache.disconnect();
+        //        }
+        //    }
     }
 
-    @Test
-    void missingKryoIsReportedBeforeAnyClientIsCreated() {
-        try (MockedStatic<ParserFactory> parsers = Mockito.mockStatic(ParserFactory.class)) {
-            parsers.when(ParserFactory::isKryoParserAvailable).thenReturn(false);
-            final IllegalStateException failure = assertThrows(IllegalStateException.class, () -> new JRedis<>("127.0.0.1:6379"));
-            assertTrue(failure.getMessage().contains("Kryo is required"));
+    @Nested
+    class PutAddAndReplace {
+
+        @ParameterizedTest
+        @MethodSource("com.landawn.abacus.cache.AbstractJedisCacheClientTest#encodedValues")
+        void putEncodesStringsAndObjects(final Object expected) {
+            when(mockJedis.set(any(byte[].class), any(byte[].class), any(SetParams.class))).thenReturn("OK");
+
+            assertTrue(cache.put("key", expected, 30_000));
+
+            final ArgumentCaptor<byte[]> payload = ArgumentCaptor.forClass(byte[].class);
+            verify(mockJedis).set(eq(utf8("key")), payload.capture(), eq(SetParams.setParams().px(30_000L)));
+            assertEquals(expected, KRYO.decode(payload.getValue()));
+        }
+
+        @Test
+        void putNullValueEncodesAsEmptyByteArray() {
+            when(mockJedis.set(any(byte[].class), any(byte[].class), any(SetParams.class))).thenReturn("OK");
+
+            cache.put("k", null, 60_000);
+
+            verify(mockJedis).set(eq(utf8("k")), eq(new byte[0]), any(SetParams.class));
+        }
+
+        /** Preserve millisecond precision, including sub-second and long-valued TTLs. */
+        @ParameterizedTest
+        @ValueSource(longs = { 300, 30_000, 60_000, Long.MAX_VALUE })
+        void putPassesTheExactTtlInMilliseconds(final long liveTime) {
+            when(mockJedis.set(any(byte[].class), any(byte[].class), any(SetParams.class))).thenReturn("OK");
+
+            assertTrue(cache.put("key", "value", liveTime));
+            verify(mockJedis).set(eq(utf8("key")), any(byte[].class), eq(SetParams.setParams().px(liveTime)));
+            verify(mockJedis, never()).set(any(byte[].class), any(byte[].class));
+        }
+
+        @ParameterizedTest
+        @ValueSource(longs = { 0, -1, Long.MIN_VALUE })
+        void putWithoutExpirationUsesPlainSet(final long liveTime) {
+            when(mockJedis.set(any(byte[].class), any(byte[].class))).thenReturn("OK");
+
+            assertTrue(cache.put("key", "value", liveTime));
+            verify(mockJedis).set(eq(utf8("key")), any(byte[].class));
+            verify(mockJedis, never()).set(any(byte[].class), any(byte[].class), any(SetParams.class));
+        }
+
+        @Test
+        void putReturnsFalseWhenServerDoesNotSayOK() {
+            when(mockJedis.set(any(byte[].class), any(byte[].class), any(SetParams.class))).thenReturn("NOT_OK");
+
+            assertFalse(cache.put("k", "v", 60_000));
+        }
+
+        @Test
+        void serializerCannotOverwriteAnEntryWithTheRedisNullMarker() {
+            final KryoSerializable broken = new KryoSerializable() {
+                @Override
+                public void write(final Kryo kryo, final Output output) {
+                    output.setPosition(0);
+                }
+
+                @Override
+                public void read(final Kryo kryo, final Input input) {
+                    throw new AssertionError("No entry should have been written");
+                }
+            };
+            final KryoException error = assertThrows(KryoException.class, () -> cache.put("key", broken, 30_000));
+            assertTrue(error.getMessage().contains("empty payload"));
+            Mockito.verifyNoInteractions(mockJedis);
+        }
+
+        @Test
+        void addUsesNxAndAppliesOnlyPositiveTtls() {
+            when(mockJedis.set(eq(utf8("add-ttl")), any(byte[].class), eq(SetParams.setParams().nx().px(5_000L)))).thenReturn("OK");
+            when(mockJedis.set(eq(utf8("add-exists")), any(byte[].class), eq(SetParams.setParams().nx()))).thenReturn(null);
+            assertTrue(cache.add("add-ttl", "v1", 5_000L));
+            assertFalse(cache.add("add-exists", "v1", 0L));
+        }
+
+        @Test
+        void replaceUsesXxAndAppliesOnlyPositiveTtls() {
+            when(mockJedis.set(eq(utf8("rep-ttl")), any(byte[].class), eq(SetParams.setParams().xx().px(3_000L)))).thenReturn("OK");
+            when(mockJedis.set(eq(utf8("rep-miss")), any(byte[].class), eq(SetParams.setParams().xx()))).thenReturn(null);
+            assertTrue(cache.replace("rep-ttl", "v2", 3_000L));
+            assertFalse(cache.replace("rep-miss", "v2", -1L));
+        }
+    }
+
+    @Nested
+    class RemovalAndCounters {
+
+        @ParameterizedTest
+        @CsvSource({ "0,false", "1,true", "2,true" })
+        void removeReportsWhetherRedisDeletedAnyKeys(final long deleted, final boolean expected) {
+            when(mockJedis.del(utf8("key"))).thenReturn(deleted);
+
+            assertEquals(expected, cache.remove("key"));
+            verify(mockJedis).del(utf8("key"));
+        }
+
+        @Test
+        void incrReturnsTheServerValue() {
+            when(mockJedis.incr(utf8("counter"))).thenReturn(12L);
+
+            assertEquals(12L, cache.incr("counter"));
+            verify(mockJedis).incr(utf8("counter"));
+        }
+
+        @Test
+        void incrWithDeltaCallsIncrBy() {
+            when(mockJedis.incrBy(utf8("counter"), 5L)).thenReturn(5L);
+
+            assertEquals(5L, cache.incr("counter", 5));
+            verify(mockJedis).incrBy(utf8("counter"), 5L);
+        }
+
+        @Test
+        void incrWithDeltaRejectsNegativeDelta() {
+            assertThrows(IllegalArgumentException.class, () -> cache.incr("counter", -1));
+            verify(mockJedis, never()).incrBy(any(byte[].class), eq(-1L));
+        }
+
+        @Test
+        void decrReturnsNegativeWhenRedisDoes() {
+            when(mockJedis.decr(utf8("counter"))).thenReturn(-1L);
+
+            assertEquals(-1L, cache.decr("counter"));
+        }
+
+        @Test
+        void decrWithDeltaCallsDecrBy() {
+            when(mockJedis.decrBy(utf8("counter"), 3L)).thenReturn(-3L);
+
+            assertEquals(-3L, cache.decr("counter", 3));
+            verify(mockJedis).decrBy(utf8("counter"), 3L);
+        }
+
+        @Test
+        void decrWithDeltaRejectsNegativeDelta() {
+            assertThrows(IllegalArgumentException.class, () -> cache.decr("counter", -1));
+            verify(mockJedis, never()).decrBy(any(byte[].class), eq(-1L));
+        }
+
+        /** The key is validated before the delta, so an invalid key is reported even with a negative delta. */
+        @Test
+        void counterKeyIsValidatedBeforeDelta() {
+            assertTrue(assertThrows(IllegalArgumentException.class, () -> cache.incr(null, -1)).getMessage().contains("key"));
+            assertTrue(assertThrows(IllegalArgumentException.class, () -> cache.decr(null, -1)).getMessage().contains("key"));
+            assertTrue(assertThrows(IllegalArgumentException.class, () -> cache.incr("\uD800", -1)).getMessage().contains("surrogate"));
+            assertTrue(assertThrows(IllegalArgumentException.class, () -> cache.decr("\uD800", -1)).getMessage().contains("surrogate"));
+            assertTrue(assertThrows(IllegalArgumentException.class, () -> cache.incr("counter", -1)).getMessage().contains("delta"));
             Mockito.verifyNoInteractions(mockJedis);
         }
     }
 
-    // Reads
+    @Nested
+    class Disconnect {
 
-    /**
-     * These counter values fail to decode with the default registrations.
-     * Values starting with '6' or '9' made Kryo's generated
-     * constructor accessor instantiate an abstract class, so {@code get}/{@code getBulk} leaked a
-     * {@link InstantiationError} instead of the documented runtime (Kryo) exception — escaping
-     * {@code catch (Exception)} handlers.
-     */
-    @ParameterizedTest
-    @ValueSource(strings = { "6", "9", "64", "99", "9223372036854775807", "1", "-5", "42" })
-    void getCounterPayloadFailsWithKryoExceptionNotError(final String counter) {
-
-        when(mockJedis.get(utf8("jredis-review:counter"))).thenReturn(counter.getBytes(StandardCharsets.US_ASCII));
-
-        assertThrows(com.esotericsoftware.kryo.KryoException.class, () -> cache.get("jredis-review:counter"), counter);
-        assertThrows(com.esotericsoftware.kryo.KryoException.class, () -> cache.getBulk("jredis-review:counter"), counter);
-
-    }
-
-    /**
-     * Regression test: plain text written by another Redis client is not a Kryo payload either.
-     * Under abacus-common's built-in Kryo registrations these strings decode into collections of
-     * {@code Multimap}s whose backing-map field holds a non-{@code Map} object; hashing one throws a
-     * bare {@link IncompatibleClassChangeError} (the parent of the {@link InstantiationError} that
-     * counter payloads raise), which escaped {@code get}/{@code getBulk} as an {@link Error}.
-     */
-    @ParameterizedTest
-    @ValueSource(strings = { "{F1ZFa[8zgaGr[^+u FC[IWd1,Nay+", "-z*D50XyWEb1{E\"ZDm HfYx Y-N$N,ntYozv", "-*x^c3|X(vF FT#fy}Cibd" })
-    void getForeignTextPayloadFailsWithKryoExceptionNotError(final String text) {
-        when(mockJedis.get(utf8("foreign"))).thenReturn(text.getBytes(StandardCharsets.US_ASCII));
-
-        assertThrows(com.esotericsoftware.kryo.KryoException.class, () -> cache.get("foreign"), text);
-        assertThrows(com.esotericsoftware.kryo.KryoException.class, () -> cache.getBulk("foreign"), text);
-    }
-
-    /**
-     * A NoSuchMethodError (or another IncompatibleClassChangeError subclass) raised while decoding means
-     * the application's own classes are binary-incompatible, not that the payload is foreign: it must
-     * propagate unchanged rather than be reported as "not written by this client's Kryo encoding".
-     */
-    @Test
-    void getPropagatesABinaryIncompatibilityOfTheApplicationsOwnClasses() {
-        when(mockJedis.get(utf8("linkage"))).thenReturn(KRYO.encode(new LinkageFailingValue(false)));
-
-        assertSame(LinkageFailingValue.MISSING_METHOD, assertThrows(NoSuchMethodError.class, () -> cache.get("linkage")));
-    }
-
-    // Exercise failures during a real decode without mutating a shared parser's registrations.
-    private static final class LinkageFailingValue implements KryoSerializable {
-        static final NoClassDefFoundError MISSING_CLASS = new NoClassDefFoundError("missing/CachedValue");
-        static final NoSuchMethodError MISSING_METHOD = new NoSuchMethodError("'void LinkageFailingValue.migrate()'");
-        private final boolean missingClass;
-
-        private LinkageFailingValue() {
-            this(false);
-        }
-
-        LinkageFailingValue(final boolean missingClass) {
-            this.missingClass = missingClass;
-        }
-
-        @Override
-        public void write(final Kryo kryo, final Output output) {
-            output.writeBoolean(missingClass);
-        }
-
-        @Override
-        public void read(final Kryo kryo, final Input input) {
-            throw input.readBoolean() ? MISSING_CLASS : MISSING_METHOD;
-        }
-    }
-
-    @ParameterizedTest
-    @MethodSource("encodedValues")
-    void getDecodesStringsAndObjects(final Object expected) {
-        when(mockJedis.get(utf8("key"))).thenReturn(KRYO.encode(expected));
-
-        assertEquals(expected, cache.get("key"));
-        verify(mockJedis).get(utf8("key"));
-    }
-
-    @ParameterizedTest
-    @NullAndEmptySource
-    void getTreatsMissingAndEmptyPayloadsAsAbsent(final byte[] payload) {
-        when(mockJedis.get(utf8("key"))).thenReturn(payload);
-
-        assertNull(cache.get("key"));
-        verify(mockJedis).get(utf8("key"));
-    }
-
-    // Bulk reads
-
-    @Test
-    void collectionMutationDuringFirstGetCannotChangeLaterKeys() {
-        final RecordingClient cache = new RecordingClient();
-        final List<String> keys = new ArrayList<>(List.of("a", "a", "b"));
-        cache.values.put("a", "value-a");
-        cache.values.put("b", "value-b");
-        cache.onRead = keys::clear;
-        try {
-            assertEquals(Map.of("a", "value-a", "b", "value-b"), cache.getBulk(keys));
-            assertEquals(List.of("a", "b"), cache.reads);
-        } finally {
+        @Test
+        void disconnectRejectsExistenceChecksAndConditionalWrites() {
             cache.disconnect();
+            assertThrows(IllegalStateException.class, () -> cache.containsKey("k1"));
+            assertThrows(IllegalStateException.class, () -> cache.add("k1", "v", 1_000L));
+            assertThrows(IllegalStateException.class, () -> cache.replace("k1", "v", 1_000L));
         }
-    }
 
-    @Test
-    void duplicateArrayDoesNotAllocateStorageForEveryOccurrence() {
-        final RecordingClient cache = new RecordingClient();
-        final String[] keys = new String[200_000];
-        Arrays.fill(keys, "present");
-        try {
-            assertDuplicateAllocationBound(cache, null, keys);
-        } finally {
-            cache.disconnect();
-        }
-    }
+        @Test
+        void lastInFlightCommandClosesTheClientsExactlyOnceAfterRepeatedDisconnects() throws Exception {
+            final CountDownLatch entered = new CountDownLatch(1);
+            final CountDownLatch release = new CountDownLatch(1);
+            final AtomicInteger closeCount = new AtomicInteger();
+            final UnifiedJedis blockingJedis = mock(UnifiedJedis.class);
+            when(blockingJedis.get(utf8("slow"))).thenAnswer(inv -> {
+                entered.countDown();
+                release.await(5, TimeUnit.SECONDS);
+                return null;
+            });
 
-    //    @Test
-    //    void duplicateCollectionDoesNotAllocateStorageForEveryOccurrence() {
-    //        final RecordingClient cache = new RecordingClient();
-    //        try {
-    //            assertDuplicateAllocationBound(cache, Collections.nCopies(200_000, "present"), null);
-    //        } finally {
-    //            cache.disconnect();
-    //        }
-    //    }
-
-    @Test
-    void duplicateKeysKeepFirstLookupOrderAndMissingEntriesStayAbsent() {
-        final RecordingClient cache = new RecordingClient();
-        cache.values.put("a", "value-a");
-        cache.values.put("b", "value-b");
-        try {
-            assertEquals(Map.of("a", "value-a", "b", "value-b"), cache.getBulk("a", "missing", "a", "b", "missing", "b"));
-            assertEquals(List.of("a", "missing", "b"), cache.reads);
-        } finally {
-            cache.disconnect();
-        }
-    }
-
-    /**
-     * A collection is copied and validated in one pass. The old validate-then-fetch implementation
-     * iterated a live collection twice, so a changed second view could issue requests for keys that
-     * had never been validated.
-     */
-    @Test
-    void getBulkCollectionIsValidatedAndSnapshottedInOnePass() {
-        final AtomicInteger iteratorCalls = new AtomicInteger();
-        final Collection<String> changingView = new AbstractCollection<>() {
-            @Override
-            public Iterator<String> iterator() {
-                return (iteratorCalls.getAndIncrement() == 0 ? List.of("a") : Arrays.asList("a", null)).iterator();
-            }
-
-            @Override
-            public int size() {
-                return 1;
-            }
-        };
-        when(mockJedis.get(utf8("a"))).thenReturn(KRYO.encode("value-a"));
-
-        assertEquals("value-a", cache.getBulk(changingView).get("a"));
-        assertEquals(1, iteratorCalls.get(), "the caller's collection must be consumed exactly once");
-    }
-
-    @Test
-    void getBulkDoesNotRequestAnExtraTraversalToEstimateTheKeyCount() {
-        final AtomicInteger iteratorCalls = new AtomicInteger();
-        final Collection<String> view = new AbstractCollection<>() {
-            @Override
-            public Iterator<String> iterator() {
-                iteratorCalls.incrementAndGet();
-                return List.of("a", "b", "a").iterator();
-            }
-
-            @Override
-            public int size() {
-                int size = 0;
-                for (final String ignored : this) {
-                    size++;
+            final AbstractJedisCacheClient<Object> client = new AbstractJedisCacheClient<>("unit.test:6379") {
+                @Override
+                protected UnifiedJedis clientFor(final byte[] keyBytes) {
+                    return blockingJedis;
                 }
-                return size;
-            }
-        };
 
-        assertTrue(cache.getBulk(view).isEmpty());
-        assertEquals(1, iteratorCalls.get());
-        verify(mockJedis).get(utf8("a"));
-        verify(mockJedis).get(utf8("b"));
-    }
-
-    @Test
-    void getBulkValidatesSubclassGetKeyBytesUpFrontAndEncodesDistinctKeysOnce() {
-        final AtomicInteger encodeCalls = new AtomicInteger();
-        final AbstractJedisCacheClient<String> customClient = new AbstractJedisCacheClient<>("unit.test:6379") {
-            @Override
-            protected byte[] getKeyBytes(final String key) {
-                encodeCalls.incrementAndGet();
-                if ("forbidden".equals(key)) {
-                    throw new IllegalArgumentException("forbidden key");
+                @Override
+                protected void closeClients() {
+                    closeCount.incrementAndGet();
                 }
-                return super.getKeyBytes(key);
+
+                @Override
+                public void flushAll() {
+                }
+            };
+
+            final FutureTask<Object> read = new FutureTask<>(() -> client.get("slow"));
+            final Thread worker = new Thread(read);
+            worker.start();
+            try {
+                assertTrue(entered.await(5, TimeUnit.SECONDS));
+                client.disconnect();
+                client.disconnect();
+                assertEquals(0, closeCount.get(), "closeClients must wait for the in-flight command to finish");
+                assertThrows(IllegalStateException.class, () -> client.get("after-disconnect"));
+
+                release.countDown();
+                worker.join(5_000);
+                assertFalse(worker.isAlive());
+                assertNull(read.get()); // Propagate any failure on the worker.
+                assertEquals(1, closeCount.get(), "last exiting command must close clients exactly once");
+            } finally {
+                release.countDown();
+                client.disconnect();
+            }
+        }
+
+        /**
+         * Regression, with real Jedis clients and pools (nothing listens on the port, so each client's
+         * construction probe fails at once): closing the JVM's last commons-pool2 pool cancels the shared
+         * evictor, and {@code EvictionTimer.cancel} swallows the {@link InterruptedException} its
+         * termination wait throws on an interrupted thread, so {@code disconnect()} returned with the
+         * caller's interrupt status cleared. That reproduces only while no other pool with an evictor is
+         * open in the JVM (as when this class runs on its own); the assertion must hold either way.
+         */
+        @Test
+        void disconnectOnAnInterruptedThreadKeepsTheStatusWhenClosingARealPool() throws Exception {
+            final int unusedPort;
+
+            try (ServerSocket reserved = new ServerSocket(0, 1, InetAddress.getByName("127.0.0.1"))) {
+                unusedPort = reserved.getLocalPort();
             }
 
-            @Override
-            protected UnifiedJedis clientFor(final byte[] keyBytes) {
-                return mockJedis;
-            }
+            for (int round = 0; round < 3; round++) {
+                final JRedis<Object> real = new JRedis<>("127.0.0.1:" + unusedPort, 1_000);
+                Thread.interrupted();
 
-            @Override
-            protected void closeClients() {
-                mockJedis.close();
+                try {
+                    Thread.currentThread().interrupt();
+                    real.disconnect();
+                    assertTrue(Thread.currentThread().isInterrupted(), "disconnect() must not clear the caller's interrupt status, round " + round);
+                } finally {
+                    Thread.interrupted();
+                }
             }
+        }
+    }
 
-            @Override
-            public void flushAll() {
-                assertNotShutdown();
-                mockJedis.flushAll();
+    @Nested
+    class CommandFailuresAndInterrupts {
+
+        @ParameterizedTest
+        @ValueSource(strings = { "get", "incr" })
+        void directInterruptionsAreReportedThroughTheJedisApi(final String operation) {
+            final InterruptedException interrupted = new InterruptedException("pool wait");
+            final org.mockito.stubbing.Answer<?> answer = _ -> {
+                throw interrupted;
+            };
+            when(mockJedis.get(any(byte[].class))).thenAnswer(answer);
+            when(mockJedis.incr(any(byte[].class))).thenAnswer(answer);
+
+            try {
+                assertSame(interrupted, assertThrows(JedisException.class, () -> invokeCommand(operation)).getCause());
+                assertTrue(Thread.currentThread().isInterrupted());
+            } finally {
+                Thread.interrupted();
             }
+        }
+
+        @ParameterizedTest
+        @ValueSource(strings = { "get", "incr" })
+        void commandFailurePreservesAnExistingInterrupt(final String operation) {
+            final JedisException failure = new JedisConnectionException("connection refused");
+            stubCommandFailure(operation, failure);
+
+            try {
+                Thread.currentThread().interrupt();
+                assertSame(failure, assertThrows(JedisException.class, () -> invokeCommand(operation)));
+                assertTrue(Thread.currentThread().isInterrupted());
+            } finally {
+                Thread.interrupted();
+            }
+        }
+
+        /**
+         * Jedis wraps an interrupted connection-pool wait in a JedisException and leaves the interrupt
+         * status cleared. Every command must re-assert it, and rethrow the same exception unchanged.
+         */
+        @ParameterizedTest
+        @ValueSource(strings = { "get", "getBulk", "put", "putWithTtl", "remove", "incr", "incrBy", "decr", "decrBy" })
+        void commandRestoresTheInterruptStatusThatThePoolWaitConsumed(final String operation) {
+            final JedisException failure = new JedisException("Could not get a resource from the pool", new InterruptedException());
+            stubCommandFailure(operation, failure);
+            Thread.interrupted();
+
+            try {
+                assertSame(failure, assertThrows(JedisException.class, () -> invokeCommand(operation)));
+                assertTrue(Thread.currentThread().isInterrupted(), "the consumed interrupt must be restored by " + operation);
+            } finally {
+                Thread.interrupted();
+            }
+        }
+
+        /** A backend failure that carries no interrupt evidence must never set the interrupt status. */
+        @ParameterizedTest
+        @ValueSource(strings = { "get", "getBulk", "put", "putWithTtl", "remove", "incr", "incrBy", "decr", "decrBy" })
+        void commandFailureWithoutInterruptLeavesTheStatusClear(final String operation) {
+            final JedisException failure = new JedisConnectionException("connection refused", new java.net.ConnectException("refused"));
+            stubCommandFailure(operation, failure);
+            Thread.interrupted();
+
+            try {
+                assertSame(failure, assertThrows(JedisException.class, () -> invokeCommand(operation)));
+                assertFalse(Thread.currentThread().isInterrupted());
+            } finally {
+                Thread.interrupted();
+            }
+        }
+
+        /** A cluster broadcast reports per-node failures as replies, not causes; those are inspected too. */
+        @Test
+        void interruptInABroadcastReplyIsRestored() {
+            final JedisBroadcastException interrupted = new JedisBroadcastException();
+            interrupted.addReply(new HostAndPort("10.0.0.1", 7000), "OK");
+            interrupted.addReply(new HostAndPort("10.0.0.2", 7000),
+                    new JedisClusterOperationException(new JedisException("Could not get a resource from the pool", new InterruptedException())));
+
+            final JedisBroadcastException failed = new JedisBroadcastException();
+            failed.addReply(new HostAndPort("10.0.0.1", 7000), new JedisConnectionException("connection refused"));
+
+            Thread.interrupted();
+
+            try {
+                AbstractJedisCacheClient.restoreInterruptIfConsumed(failed);
+                assertFalse(Thread.currentThread().isInterrupted());
+
+                AbstractJedisCacheClient.restoreInterruptIfConsumed(interrupted);
+                assertTrue(Thread.currentThread().isInterrupted());
+            } finally {
+                Thread.interrupted();
+            }
+        }
+
+        /**
+         * Jedis's cluster random-primary fallback reports a node's failed pool wait only as a suppressed
+         * exception ("No reachable node in cluster."), also when that failure is a broadcast reply.
+         */
+        @Test
+        void interruptReportedOnlyAsASuppressedExceptionIsRestored() {
+            final JedisClusterOperationException noReachableNode = new JedisClusterOperationException("No reachable node in cluster.");
+            noReachableNode.addSuppressed(new JedisException("Could not get a resource from the pool", new InterruptedException()));
+            final JedisBroadcastException broadcast = new JedisBroadcastException();
+            broadcast.addReply(new HostAndPort("10.0.0.1", 7000), noReachableNode);
+
+            for (final RuntimeException failure : List.of(noReachableNode, broadcast)) {
+                Thread.interrupted();
+
+                try {
+                    AbstractJedisCacheClient.restoreInterruptIfConsumed(failure);
+                    assertTrue(Thread.currentThread().isInterrupted(), String.valueOf(failure));
+                } finally {
+                    Thread.interrupted();
+                }
+            }
+        }
+
+        /** A failure graph that refers back to itself must be inspected once, not recursed into forever. */
+        @Test
+        void cyclicFailureGraphWithoutInterruptTerminates() {
+            final JedisBroadcastException broadcast = new JedisBroadcastException();
+            final JedisException reply = new JedisException("node failed", broadcast);
+            broadcast.addReply(new HostAndPort("10.0.0.1", 7000), reply);
+            broadcast.addSuppressed(reply);
+            reply.addSuppressed(broadcast);
+            Thread.interrupted();
+
+            try {
+                AbstractJedisCacheClient.restoreInterruptIfConsumed(broadcast);
+                AbstractJedisCacheClient.restoreInterruptIfConsumed(reply);
+                assertFalse(Thread.currentThread().isInterrupted());
+            } finally {
+                Thread.interrupted();
+            }
+        }
+    }
+
+    @Nested
+    class KeyAndEncoderContracts {
+
+        @Test
+        void nullKeyIsRejectedWithIllegalArgumentExceptionBeforeAnyCommand() {
+            assertThrows(IllegalArgumentException.class, () -> cache.getKeyBytes(null));
+            assertThrows(IllegalArgumentException.class, () -> cache.get(null));
+            assertThrows(IllegalArgumentException.class, () -> cache.put(null, "value", 0));
+            assertThrows(IllegalArgumentException.class, () -> cache.put(null, "value", 60000));
+            assertThrows(IllegalArgumentException.class, () -> cache.remove(null));
+            assertThrows(IllegalArgumentException.class, () -> cache.incr(null));
+            assertThrows(IllegalArgumentException.class, () -> cache.incr(null, 1));
+            assertThrows(IllegalArgumentException.class, () -> cache.decr(null));
+            assertThrows(IllegalArgumentException.class, () -> cache.decr(null, 1));
+
+            Mockito.verifyNoInteractions(mockJedis);
+        }
+
+        @ParameterizedTest
+        @ValueSource(strings = { "\uD800", "\uDC00", "prefix:\uD800suffix", "prefix:\uDC00suffix", "\uD800\uD800", "\uDC00\uD800" })
+        void malformedUnicodeKeysAreRejectedBeforeAnyCommand(final String key) {
+
+            assertThrows(IllegalArgumentException.class, () -> cache.get(key));
+            assertThrows(IllegalArgumentException.class, () -> cache.put(key, "value", 0));
+            assertThrows(IllegalArgumentException.class, () -> cache.remove(key));
+            assertThrows(IllegalArgumentException.class, () -> cache.incr(key));
+            assertThrows(IllegalArgumentException.class, () -> cache.incr(key, 1));
+            assertThrows(IllegalArgumentException.class, () -> cache.decr(key));
+            assertThrows(IllegalArgumentException.class, () -> cache.decr(key, 1));
+            assertThrows(IllegalArgumentException.class, () -> cache.getBulk("valid", key));
+            assertThrows(IllegalArgumentException.class, () -> cache.getBulk(List.of("valid", key)));
+
+            Mockito.verifyNoInteractions(mockJedis);
+        }
+
+        @Test
+        void nullReturningSubclassHooksFailFastWithIllegalStateException() {
+            final AbstractJedisCacheClient<String> nullClient = new AbstractJedisCacheClient<>("unit.test:6379") {
+                @Override
+                protected UnifiedJedis clientFor(final byte[] keyBytes) {
+                    return null;
+                }
+
+                @Override
+                protected void closeClients() {
+                }
+
+                @Override
+                public void flushAll() {
+                }
+            };
+            final AbstractJedisCacheClient<String> nullKeyBytes = new AbstractJedisCacheClient<>("unit.test:6379") {
+                @Override
+                protected UnifiedJedis clientFor(final byte[] keyBytes) {
+                    return mockJedis;
+                }
+
+                @Override
+                protected byte[] getKeyBytes(final String key) {
+                    return null;
+                }
+
+                @Override
+                protected void closeClients() {
+                }
+
+                @Override
+                public void flushAll() {
+                }
+            };
+            final AbstractJedisCacheClient<String> nullEncode = new AbstractJedisCacheClient<>("unit.test:6379") {
+                @Override
+                protected UnifiedJedis clientFor(final byte[] keyBytes) {
+                    return mockJedis;
+                }
+
+                @Override
+                protected byte[] encode(final Object value) {
+                    return null;
+                }
+
+                @Override
+                protected void closeClients() {
+                }
+
+                @Override
+                public void flushAll() {
+                }
+            };
+
+            try {
+                assertThrows(IllegalStateException.class, () -> nullClient.get("k"));
+                assertThrows(IllegalStateException.class, () -> nullKeyBytes.get("k"));
+                assertThrows(IllegalStateException.class, () -> nullKeyBytes.getBulk("k"));
+                assertThrows(IllegalStateException.class, () -> nullEncode.put("k", "v", 0L));
+            } finally {
+                nullClient.disconnect();
+                nullKeyBytes.disconnect();
+                nullEncode.disconnect();
+            }
+        }
+    }
+
+    private static Stream<Object> encodedValues() {
+        return Stream.of("hello",
+                Account.builder()
+                        .id(7)
+                        .gui("unit-test")
+                        .firstName("Ada")
+                        .lastName("Lovelace")
+                        .emailAddress("ada@example.test")
+                        .birthDate(Timestamp.valueOf("1815-12-10 00:00:00"))
+                        .build());
+    }
+
+    private static byte[] utf8(String s) {
+        return s.getBytes(StandardCharsets.UTF_8);
+    }
+
+    private void stubCommandFailure(final String operation, final RuntimeException failure) {
+        switch (operation) {
+            case "get", "getBulk" -> when(mockJedis.get(any(byte[].class))).thenThrow(failure);
+            case "put" -> when(mockJedis.set(any(byte[].class), any(byte[].class))).thenThrow(failure);
+            case "putWithTtl" -> when(mockJedis.set(any(byte[].class), any(byte[].class), any(SetParams.class))).thenThrow(failure);
+            case "remove" -> when(mockJedis.del(any(byte[].class))).thenThrow(failure);
+            case "incr" -> when(mockJedis.incr(any(byte[].class))).thenThrow(failure);
+            case "incrBy" -> when(mockJedis.incrBy(any(byte[].class), anyLong())).thenThrow(failure);
+            case "decr" -> when(mockJedis.decr(any(byte[].class))).thenThrow(failure);
+            case "decrBy" -> when(mockJedis.decrBy(any(byte[].class), anyLong())).thenThrow(failure);
+            default -> throw new IllegalArgumentException(operation);
+        }
+    }
+
+    private Object invokeCommand(final String operation) {
+        return switch (operation) {
+            case "get" -> cache.get("key");
+            case "getBulk" -> cache.getBulk("key", "other");
+            case "put" -> cache.put("key", "value", 0);
+            case "putWithTtl" -> cache.put("key", "value", 60_000L);
+            case "remove" -> cache.remove("key");
+            case "incr" -> cache.incr("key");
+            case "incrBy" -> cache.incr("key", 2);
+            case "decr" -> cache.decr("key");
+            case "decrBy" -> cache.decr("key", 2);
+            default -> throw new IllegalArgumentException(operation);
         };
-
-        try {
-            assertThrows(IllegalArgumentException.class, () -> customClient.getBulk("first", "forbidden"));
-            verify(mockJedis, never()).get(any(byte[].class));
-
-            encodeCalls.set(0);
-            when(mockJedis.get(utf8("a"))).thenReturn(KRYO.encode("va"));
-            when(mockJedis.get(utf8("b"))).thenReturn(KRYO.encode("vb"));
-
-            assertEquals(Map.of("a", "va", "b", "vb"), customClient.getBulk("a", "b", "a", "b"));
-            assertEquals(2, encodeCalls.get(), "each distinct key must be encoded exactly once");
-        } finally {
-            customClient.disconnect();
-        }
-    }
-
-    /**
-     * Regression: the bulk snapshot retained getKeyBytes results, so an override that reuses one
-     * buffer (safe while each result was consumed immediately) made every snapshot entry alias the
-     * last key's bytes: single gets returned a and b, but getBulk("a", "b") returned {a=b, b=b}.
-     */
-    @Test
-    void getBulkIsCorrectWithAGetKeyBytesOverrideThatReusesItsBuffer() {
-        final byte[] sharedBuffer = new byte[1];
-        final AbstractJedisCacheClient<String> reusingClient = new AbstractJedisCacheClient<>("unit.test:6379") {
-            @Override
-            protected byte[] getKeyBytes(final String key) {
-                final byte[] encoded = super.getKeyBytes(key);
-                assertEquals(1, encoded.length, "this fixture only encodes one-byte keys");
-                sharedBuffer[0] = encoded[0];
-                return sharedBuffer;
-            }
-
-            @Override
-            protected UnifiedJedis clientFor(final byte[] keyBytes) {
-                return mockJedis;
-            }
-
-            @Override
-            protected void closeClients() {
-                mockJedis.close();
-            }
-
-            @Override
-            public void flushAll() {
-                assertNotShutdown();
-                mockJedis.flushAll();
-            }
-        };
-
-        try {
-            when(mockJedis.get(utf8("a"))).thenReturn(KRYO.encode("va"));
-            when(mockJedis.get(utf8("b"))).thenReturn(KRYO.encode("vb"));
-
-            assertEquals("va", reusingClient.get("a"));
-            assertEquals("vb", reusingClient.get("b"));
-            assertEquals(Map.of("a", "va", "b", "vb"), reusingClient.getBulk("a", "b"));
-            assertEquals(Map.of("a", "va", "b", "vb"), reusingClient.getBulk(List.of("a", "b", "a")));
-        } finally {
-            reusingClient.disconnect();
-        }
-    }
-
-    /**
-     * A bulk result is keyed by the requested key, so duplicate requests must not trigger repeated
-     * network reads (which could observe different values or expiry states for the same map entry).
-     */
-    @Test
-    void getBulkDuplicateKeysAreFetchedOnce() {
-        when(mockJedis.get(utf8("same"))).thenReturn(KRYO.encode("value"));
-
-        final Map<String, Object> result = cache.getBulk("same", "same", "same");
-
-        assertEquals(Map.of("same", "value"), result);
-        verify(mockJedis, times(1)).get(utf8("same"));
-    }
-
-    @ParameterizedTest(name = "collection overload: {0}")
-    @ValueSource(booleans = { false, true })
-    void getBulkEmptyRequestsDoNotContactTheBackend(final boolean collection) {
-        assertTrue((collection ? cache.getBulk(List.of()) : cache.getBulk()).isEmpty());
-        Mockito.verifyNoInteractions(mockJedis);
-    }
-
-    @Test
-    void getBulkRejectsNullElement() {
-        // Validation happens up-front, before any GET is issued.
-        assertThrows(IllegalArgumentException.class, () -> cache.getBulk("a", null, "c"));
-        assertThrows(IllegalArgumentException.class, () -> cache.getBulk(Arrays.asList("a", null)));
-        verify(mockJedis, never()).get(any(byte[].class));
-    }
-
-    @Test
-    void getBulkRejectsNullKeys() {
-        assertThrows(IllegalArgumentException.class, () -> cache.getBulk((String[]) null));
-        assertThrows(IllegalArgumentException.class, () -> cache.getBulk((List<String>) null));
-    }
-
-    @ParameterizedTest(name = "collection overload: {0}")
-    @ValueSource(booleans = { false, true })
-    void getBulkReturnsOnlyFoundKeys(final boolean collection) {
-        final String[] keys = { "present", "missing", "empty" };
-        when(mockJedis.get(utf8("present"))).thenReturn(KRYO.encode("value"));
-        when(mockJedis.get(utf8("empty"))).thenReturn(new byte[0]);
-
-        assertEquals(Map.of("present", "value"), collection ? cache.getBulk(List.of(keys)) : cache.getBulk(keys));
-        for (final String key : keys) {
-            verify(mockJedis).get(utf8(key));
-        }
-    }
-
-    /**
-     * The caller retains ownership of a varargs array. Mutating it after the first GET must not change
-     * the already-validated operation or inject an unvalidated null into the remaining requests.
-     */
-    @Test
-    void getBulkVarargsUsesPrivateSnapshot() {
-        final String[] keys = { "a", "b" };
-        when(mockJedis.get(utf8("a"))).thenAnswer(invocation -> {
-            keys[1] = null;
-            return null;
-        });
-        when(mockJedis.get(utf8("b"))).thenReturn(KRYO.encode("value-b"));
-
-        final Map<String, Object> result = cache.getBulk(keys);
-
-        assertEquals("value-b", result.get("b"));
-        verify(mockJedis).get(utf8("b"));
-    }
-
-    @ParameterizedTest(name = "collection overload: {0}")
-    @ValueSource(booleans = { false, true })
-    void validSupplementaryUnicodeKeysPreserveUtf8Bytes(final boolean collection) {
-        final String key = "user:\uD83D\uDE00:\uD800\uDC00";
-        when(mockJedis.get(utf8(key))).thenReturn(KRYO.encode("value"));
-
-        assertEquals("value", cache.get(key));
-        assertEquals(Map.of(key, "value"), collection ? cache.getBulk(List.of("missing", key)) : cache.getBulk("missing", key));
-        verify(mockJedis, times(2)).get(utf8(key));
-    }
-
-    // Writes
-
-    @ParameterizedTest
-    @MethodSource("encodedValues")
-    void putEncodesStringsAndObjects(final Object expected) {
-        when(mockJedis.set(any(byte[].class), any(byte[].class), any(SetParams.class))).thenReturn("OK");
-
-        assertTrue(cache.put("key", expected, 30_000));
-
-        final ArgumentCaptor<byte[]> payload = ArgumentCaptor.forClass(byte[].class);
-        verify(mockJedis).set(eq(utf8("key")), payload.capture(), eq(SetParams.setParams().px(30_000L)));
-        assertEquals(expected, KRYO.decode(payload.getValue()));
-    }
-
-    @Test
-    void serializerCannotOverwriteAnEntryWithTheRedisNullMarker() {
-        final KryoSerializable broken = new KryoSerializable() {
-            @Override
-            public void write(final Kryo kryo, final Output output) {
-                output.setPosition(0);
-            }
-
-            @Override
-            public void read(final Kryo kryo, final Input input) {
-                throw new AssertionError("No entry should have been written");
-            }
-        };
-        final KryoException error = assertThrows(KryoException.class, () -> cache.put("key", broken, 30_000));
-        assertTrue(error.getMessage().contains("empty payload"));
-        Mockito.verifyNoInteractions(mockJedis);
-    }
-
-    @Test
-    void putNullValueEncodesAsEmptyByteArray() {
-        when(mockJedis.set(any(byte[].class), any(byte[].class), any(SetParams.class))).thenReturn("OK");
-
-        cache.put("k", null, 60_000);
-
-        verify(mockJedis).set(eq(utf8("k")), eq(new byte[0]), any(SetParams.class));
-    }
-
-    /** Preserve millisecond precision, including sub-second and long-valued TTLs. */
-    @ParameterizedTest
-    @ValueSource(longs = { 300, 30_000, 60_000, Long.MAX_VALUE })
-    void putPassesTheExactTtlInMilliseconds(final long liveTime) {
-        when(mockJedis.set(any(byte[].class), any(byte[].class), any(SetParams.class))).thenReturn("OK");
-
-        assertTrue(cache.put("key", "value", liveTime));
-        verify(mockJedis).set(eq(utf8("key")), any(byte[].class), eq(SetParams.setParams().px(liveTime)));
-        verify(mockJedis, never()).set(any(byte[].class), any(byte[].class));
-    }
-
-    @Test
-    void putReturnsFalseWhenServerDoesNotSayOK() {
-        when(mockJedis.set(any(byte[].class), any(byte[].class), any(SetParams.class))).thenReturn("NOT_OK");
-
-        assertFalse(cache.put("k", "v", 60_000));
-    }
-
-    @ParameterizedTest
-    @ValueSource(longs = { 0, -1, Long.MIN_VALUE })
-    void putWithoutExpirationUsesPlainSet(final long liveTime) {
-        when(mockJedis.set(any(byte[].class), any(byte[].class))).thenReturn("OK");
-
-        assertTrue(cache.put("key", "value", liveTime));
-        verify(mockJedis).set(eq(utf8("key")), any(byte[].class));
-        verify(mockJedis, never()).set(any(byte[].class), any(byte[].class), any(SetParams.class));
-    }
-
-    // Counters
-
-    @Test
-    void decrReturnsNegativeWhenRedisDoes() {
-        when(mockJedis.decr(utf8("counter"))).thenReturn(-1L);
-
-        assertEquals(-1L, cache.decr("counter"));
-    }
-
-    @Test
-    void decrWithDeltaCallsDecrBy() {
-        when(mockJedis.decrBy(utf8("counter"), 3L)).thenReturn(-3L);
-
-        assertEquals(-3L, cache.decr("counter", 3));
-        verify(mockJedis).decrBy(utf8("counter"), 3L);
-    }
-
-    @Test
-    void decrWithDeltaRejectsNegativeDelta() {
-        assertThrows(IllegalArgumentException.class, () -> cache.decr("counter", -1));
-        verify(mockJedis, never()).decrBy(any(byte[].class), eq(-1L));
-    }
-
-    @Test
-    void incrReturnsTheServerValue() {
-        when(mockJedis.incr(utf8("counter"))).thenReturn(12L);
-
-        assertEquals(12L, cache.incr("counter"));
-        verify(mockJedis).incr(utf8("counter"));
-    }
-
-    @Test
-    void incrWithDeltaCallsIncrBy() {
-        when(mockJedis.incrBy(utf8("counter"), 5L)).thenReturn(5L);
-
-        assertEquals(5L, cache.incr("counter", 5));
-        verify(mockJedis).incrBy(utf8("counter"), 5L);
-    }
-
-    /** The key is validated before the delta, so an invalid key is reported even with a negative delta. */
-    @Test
-    void counterKeyIsValidatedBeforeDelta() {
-        assertTrue(assertThrows(IllegalArgumentException.class, () -> cache.incr(null, -1)).getMessage().contains("key"));
-        assertTrue(assertThrows(IllegalArgumentException.class, () -> cache.decr(null, -1)).getMessage().contains("key"));
-        assertTrue(assertThrows(IllegalArgumentException.class, () -> cache.incr("\uD800", -1)).getMessage().contains("surrogate"));
-        assertTrue(assertThrows(IllegalArgumentException.class, () -> cache.decr("\uD800", -1)).getMessage().contains("surrogate"));
-        assertTrue(assertThrows(IllegalArgumentException.class, () -> cache.incr("counter", -1)).getMessage().contains("delta"));
-        Mockito.verifyNoInteractions(mockJedis);
-    }
-
-    @Test
-    void incrWithDeltaRejectsNegativeDelta() {
-        assertThrows(IllegalArgumentException.class, () -> cache.incr("counter", -1));
-        verify(mockJedis, never()).incrBy(any(byte[].class), eq(-1L));
-    }
-
-    // Removals
-
-    @ParameterizedTest
-    @CsvSource({ "0,false", "1,true", "2,true" })
-    void removeReportsWhetherRedisDeletedAnyKeys(final long deleted, final boolean expected) {
-        when(mockJedis.del(utf8("key"))).thenReturn(deleted);
-
-        assertEquals(expected, cache.remove("key"));
-        verify(mockJedis).del(utf8("key"));
-    }
-
-    // Key validation
-
-    @Test
-    void invalidKeyAfterManyDuplicatesIsRejectedBeforeAnyBackendRead() {
-        final RecordingClient cache = new RecordingClient();
-        final List<String> keys = new ArrayList<>(Collections.nCopies(1_000, "valid"));
-        keys.add("\uD800");
-        try {
-            assertThrows(IllegalArgumentException.class, () -> cache.getBulk(keys));
-            assertThrows(IllegalArgumentException.class, () -> cache.getBulk(keys.toArray(String[]::new)));
-            assertTrue(cache.reads.isEmpty(), "no GET may be issued before every key is validated: " + cache.reads);
-        } finally {
-            cache.disconnect();
-        }
-    }
-
-    @ParameterizedTest
-    @ValueSource(strings = { "\uD800", "\uDC00", "prefix:\uD800suffix", "prefix:\uDC00suffix", "\uD800\uD800", "\uDC00\uD800" })
-    void malformedUnicodeKeysAreRejectedBeforeAnyCommand(final String key) {
-
-        assertThrows(IllegalArgumentException.class, () -> cache.get(key));
-        assertThrows(IllegalArgumentException.class, () -> cache.put(key, "value", 0));
-        assertThrows(IllegalArgumentException.class, () -> cache.remove(key));
-        assertThrows(IllegalArgumentException.class, () -> cache.incr(key));
-        assertThrows(IllegalArgumentException.class, () -> cache.incr(key, 1));
-        assertThrows(IllegalArgumentException.class, () -> cache.decr(key));
-        assertThrows(IllegalArgumentException.class, () -> cache.decr(key, 1));
-        assertThrows(IllegalArgumentException.class, () -> cache.getBulk("valid", key));
-        assertThrows(IllegalArgumentException.class, () -> cache.getBulk(List.of("valid", key)));
-
-        Mockito.verifyNoInteractions(mockJedis);
-    }
-
-    @Test
-    void nullKeyIsRejectedWithIllegalArgumentExceptionBeforeAnyCommand() {
-        assertThrows(IllegalArgumentException.class, () -> cache.getKeyBytes(null));
-        assertThrows(IllegalArgumentException.class, () -> cache.get(null));
-        assertThrows(IllegalArgumentException.class, () -> cache.put(null, "value", 0));
-        assertThrows(IllegalArgumentException.class, () -> cache.put(null, "value", 60000));
-        assertThrows(IllegalArgumentException.class, () -> cache.remove(null));
-        assertThrows(IllegalArgumentException.class, () -> cache.incr(null));
-        assertThrows(IllegalArgumentException.class, () -> cache.incr(null, 1));
-        assertThrows(IllegalArgumentException.class, () -> cache.decr(null));
-        assertThrows(IllegalArgumentException.class, () -> cache.decr(null, 1));
-
-        Mockito.verifyNoInteractions(mockJedis);
     }
 
     private static void assertDuplicateAllocationBound(final RecordingClient cache, final Collection<String> collection, final String[] array) {
@@ -753,201 +1113,6 @@ class AbstractJedisCacheClientTest {
         }
 
         assertTrue(allocated < 256_000L, "A bulk request containing one distinct key allocated " + allocated + " bytes");
-    }
-
-    // Interruption
-
-    @ParameterizedTest
-    @ValueSource(strings = { "get", "incr" })
-    void directInterruptionsAreReportedThroughTheJedisApi(final String operation) {
-        final InterruptedException interrupted = new InterruptedException("pool wait");
-        final org.mockito.stubbing.Answer<?> answer = _ -> {
-            throw interrupted;
-        };
-        when(mockJedis.get(any(byte[].class))).thenAnswer(answer);
-        when(mockJedis.incr(any(byte[].class))).thenAnswer(answer);
-
-        try {
-            assertSame(interrupted, assertThrows(JedisException.class, () -> invokeCommand(operation)).getCause());
-            assertTrue(Thread.currentThread().isInterrupted());
-        } finally {
-            Thread.interrupted();
-        }
-    }
-
-    @ParameterizedTest
-    @ValueSource(strings = { "get", "incr" })
-    void commandFailurePreservesAnExistingInterrupt(final String operation) {
-        final JedisException failure = new JedisConnectionException("connection refused");
-        stubCommandFailure(operation, failure);
-
-        try {
-            Thread.currentThread().interrupt();
-            assertSame(failure, assertThrows(JedisException.class, () -> invokeCommand(operation)));
-            assertTrue(Thread.currentThread().isInterrupted());
-        } finally {
-            Thread.interrupted();
-        }
-    }
-
-    /**
-     * Jedis wraps an interrupted connection-pool wait in a JedisException and leaves the interrupt
-     * status cleared. Every command must re-assert it, and rethrow the same exception unchanged.
-     */
-    @ParameterizedTest
-    @ValueSource(strings = { "get", "getBulk", "put", "putWithTtl", "remove", "incr", "incrBy", "decr", "decrBy" })
-    void commandRestoresTheInterruptStatusThatThePoolWaitConsumed(final String operation) {
-        final JedisException failure = new JedisException("Could not get a resource from the pool", new InterruptedException());
-        stubCommandFailure(operation, failure);
-        Thread.interrupted();
-
-        try {
-            assertSame(failure, assertThrows(JedisException.class, () -> invokeCommand(operation)));
-            assertTrue(Thread.currentThread().isInterrupted(), "the consumed interrupt must be restored by " + operation);
-        } finally {
-            Thread.interrupted();
-        }
-    }
-
-    /** A backend failure that carries no interrupt evidence must never set the interrupt status. */
-    @ParameterizedTest
-    @ValueSource(strings = { "get", "getBulk", "put", "putWithTtl", "remove", "incr", "incrBy", "decr", "decrBy" })
-    void commandFailureWithoutInterruptLeavesTheStatusClear(final String operation) {
-        final JedisException failure = new JedisConnectionException("connection refused", new java.net.ConnectException("refused"));
-        stubCommandFailure(operation, failure);
-        Thread.interrupted();
-
-        try {
-            assertSame(failure, assertThrows(JedisException.class, () -> invokeCommand(operation)));
-            assertFalse(Thread.currentThread().isInterrupted());
-        } finally {
-            Thread.interrupted();
-        }
-    }
-
-    /**
-     * Regression, with real Jedis clients and pools (nothing listens on the port, so each client's
-     * construction probe fails at once): closing the JVM's last commons-pool2 pool cancels the shared
-     * evictor, and {@code EvictionTimer.cancel} swallows the {@link InterruptedException} its
-     * termination wait throws on an interrupted thread, so {@code disconnect()} returned with the
-     * caller's interrupt status cleared. That reproduces only while no other pool with an evictor is
-     * open in the JVM (as when this class runs on its own); the assertion must hold either way.
-     */
-    @Test
-    void disconnectOnAnInterruptedThreadKeepsTheStatusWhenClosingARealPool() throws Exception {
-        final int unusedPort;
-
-        try (ServerSocket reserved = new ServerSocket(0, 1, InetAddress.getByName("127.0.0.1"))) {
-            unusedPort = reserved.getLocalPort();
-        }
-
-        for (int round = 0; round < 3; round++) {
-            final JRedis<Object> real = new JRedis<>("127.0.0.1:" + unusedPort, 1_000);
-            Thread.interrupted();
-
-            try {
-                Thread.currentThread().interrupt();
-                real.disconnect();
-                assertTrue(Thread.currentThread().isInterrupted(), "disconnect() must not clear the caller's interrupt status, round " + round);
-            } finally {
-                Thread.interrupted();
-            }
-        }
-    }
-
-    /** A cluster broadcast reports per-node failures as replies, not causes; those are inspected too. */
-    @Test
-    void interruptInABroadcastReplyIsRestored() {
-        final JedisBroadcastException interrupted = new JedisBroadcastException();
-        interrupted.addReply(new HostAndPort("10.0.0.1", 7000), "OK");
-        interrupted.addReply(new HostAndPort("10.0.0.2", 7000),
-                new JedisClusterOperationException(new JedisException("Could not get a resource from the pool", new InterruptedException())));
-
-        final JedisBroadcastException failed = new JedisBroadcastException();
-        failed.addReply(new HostAndPort("10.0.0.1", 7000), new JedisConnectionException("connection refused"));
-
-        Thread.interrupted();
-
-        try {
-            AbstractJedisCacheClient.restoreInterruptIfConsumed(failed);
-            assertFalse(Thread.currentThread().isInterrupted());
-
-            AbstractJedisCacheClient.restoreInterruptIfConsumed(interrupted);
-            assertTrue(Thread.currentThread().isInterrupted());
-        } finally {
-            Thread.interrupted();
-        }
-    }
-
-    /**
-     * Jedis's cluster random-primary fallback reports a node's failed pool wait only as a suppressed
-     * exception ("No reachable node in cluster."), also when that failure is a broadcast reply.
-     */
-    @Test
-    void interruptReportedOnlyAsASuppressedExceptionIsRestored() {
-        final JedisClusterOperationException noReachableNode = new JedisClusterOperationException("No reachable node in cluster.");
-        noReachableNode.addSuppressed(new JedisException("Could not get a resource from the pool", new InterruptedException()));
-        final JedisBroadcastException broadcast = new JedisBroadcastException();
-        broadcast.addReply(new HostAndPort("10.0.0.1", 7000), noReachableNode);
-
-        for (final RuntimeException failure : List.of(noReachableNode, broadcast)) {
-            Thread.interrupted();
-
-            try {
-                AbstractJedisCacheClient.restoreInterruptIfConsumed(failure);
-                assertTrue(Thread.currentThread().isInterrupted(), String.valueOf(failure));
-            } finally {
-                Thread.interrupted();
-            }
-        }
-    }
-
-    /** A failure graph that refers back to itself must be inspected once, not recursed into forever. */
-    @Test
-    void cyclicFailureGraphWithoutInterruptTerminates() {
-        final JedisBroadcastException broadcast = new JedisBroadcastException();
-        final JedisException reply = new JedisException("node failed", broadcast);
-        broadcast.addReply(new HostAndPort("10.0.0.1", 7000), reply);
-        broadcast.addSuppressed(reply);
-        reply.addSuppressed(broadcast);
-        Thread.interrupted();
-
-        try {
-            AbstractJedisCacheClient.restoreInterruptIfConsumed(broadcast);
-            AbstractJedisCacheClient.restoreInterruptIfConsumed(reply);
-            assertFalse(Thread.currentThread().isInterrupted());
-        } finally {
-            Thread.interrupted();
-        }
-    }
-
-    private void stubCommandFailure(final String operation, final RuntimeException failure) {
-        switch (operation) {
-            case "get", "getBulk" -> when(mockJedis.get(any(byte[].class))).thenThrow(failure);
-            case "put" -> when(mockJedis.set(any(byte[].class), any(byte[].class))).thenThrow(failure);
-            case "putWithTtl" -> when(mockJedis.set(any(byte[].class), any(byte[].class), any(SetParams.class))).thenThrow(failure);
-            case "remove" -> when(mockJedis.del(any(byte[].class))).thenThrow(failure);
-            case "incr" -> when(mockJedis.incr(any(byte[].class))).thenThrow(failure);
-            case "incrBy" -> when(mockJedis.incrBy(any(byte[].class), anyLong())).thenThrow(failure);
-            case "decr" -> when(mockJedis.decr(any(byte[].class))).thenThrow(failure);
-            case "decrBy" -> when(mockJedis.decrBy(any(byte[].class), anyLong())).thenThrow(failure);
-            default -> throw new IllegalArgumentException(operation);
-        }
-    }
-
-    private Object invokeCommand(final String operation) {
-        return switch (operation) {
-            case "get" -> cache.get("key");
-            case "getBulk" -> cache.getBulk("key", "other");
-            case "put" -> cache.put("key", "value", 0);
-            case "putWithTtl" -> cache.put("key", "value", 60_000L);
-            case "remove" -> cache.remove("key");
-            case "incr" -> cache.incr("key");
-            case "incrBy" -> cache.incr("key", 2);
-            case "decr" -> cache.decr("key");
-            case "decrBy" -> cache.decr("key", 2);
-            default -> throw new IllegalArgumentException(operation);
-        };
     }
 
     private static Map<String, String> bulkGet(final RecordingClient cache, final Collection<String> collection, final String[] array) {
@@ -995,215 +1160,28 @@ class AbstractJedisCacheClientTest {
         }
     }
 
-    private static Stream<Object> encodedValues() {
-        return Stream.of("hello",
-                Account.builder()
-                        .id(7)
-                        .gui("unit-test")
-                        .firstName("Ada")
-                        .lastName("Lovelace")
-                        .emailAddress("ada@example.test")
-                        .birthDate(Timestamp.valueOf("1815-12-10 00:00:00"))
-                        .build());
-    }
+    // Exercise failures during a real decode without mutating a shared parser's registrations.
+    private static final class LinkageFailingValue implements KryoSerializable {
+        static final NoClassDefFoundError MISSING_CLASS = new NoClassDefFoundError("missing/CachedValue");
+        static final NoSuchMethodError MISSING_METHOD = new NoSuchMethodError("'void LinkageFailingValue.migrate()'");
+        private final boolean missingClass;
 
-    private static byte[] utf8(String s) {
-        return s.getBytes(StandardCharsets.UTF_8);
-    }
-
-    @Test
-    void containsKeyAddAndReplaceDelegateWithExpectedRedisSemantics() {
-        when(mockJedis.exists(utf8("k1"))).thenReturn(true);
-        when(mockJedis.exists(utf8("k2"))).thenReturn(false);
-        assertTrue(cache.containsKey("k1"));
-        assertFalse(cache.containsKey("k2"));
-        assertThrows(IllegalArgumentException.class, () -> cache.containsKey(null));
-
-        when(mockJedis.set(eq(utf8("add-ttl")), any(byte[].class), eq(SetParams.setParams().nx().px(5_000L)))).thenReturn("OK");
-        when(mockJedis.set(eq(utf8("add-exists")), any(byte[].class), eq(SetParams.setParams().nx()))).thenReturn(null);
-        assertTrue(cache.add("add-ttl", "v1", 5_000L));
-        assertFalse(cache.add("add-exists", "v1", 0L));
-
-        when(mockJedis.set(eq(utf8("rep-ttl")), any(byte[].class), eq(SetParams.setParams().xx().px(3_000L)))).thenReturn("OK");
-        when(mockJedis.set(eq(utf8("rep-miss")), any(byte[].class), eq(SetParams.setParams().xx()))).thenReturn(null);
-        assertTrue(cache.replace("rep-ttl", "v2", 3_000L));
-        assertFalse(cache.replace("rep-miss", "v2", -1L));
-
-        cache.disconnect();
-        assertThrows(IllegalStateException.class, () -> cache.containsKey("k1"));
-        assertThrows(IllegalStateException.class, () -> cache.add("k1", "v", 1_000L));
-        assertThrows(IllegalStateException.class, () -> cache.replace("k1", "v", 1_000L));
-    }
-
-    @Test
-    void getBulkCollectionRejectsDisconnectTriggeredDuringIteration() {
-        final Collection<String> disconnectingEmpty = new java.util.AbstractCollection<>() {
-            @Override
-            public java.util.Iterator<String> iterator() {
-                cache.disconnect();
-                return java.util.Collections.emptyIterator();
-            }
-
-            @Override
-            public int size() {
-                return 0;
-            }
-        };
-        assertThrows(IllegalStateException.class, () -> cache.getBulk(disconnectingEmpty));
-
-        final AbstractJedisCacheClient<Object> second = new AbstractJedisCacheClient<>("unit.test:6379") {
-            @Override
-            protected UnifiedJedis clientFor(final byte[] keyBytes) {
-                return mockJedis;
-            }
-
-            @Override
-            protected void closeClients() {
-                mockJedis.close();
-            }
-
-            @Override
-            public void flushAll() {
-                assertNotShutdown();
-            }
-        };
-        final Collection<String> disconnectingMidIteration = new java.util.AbstractCollection<>() {
-            @Override
-            public java.util.Iterator<String> iterator() {
-                return new java.util.Iterator<>() {
-                    private int index;
-
-                    @Override
-                    public boolean hasNext() {
-                        return index < 2;
-                    }
-
-                    @Override
-                    public String next() {
-                        if (index++ == 0) {
-                            second.disconnect();
-                            return "first";
-                        }
-                        return "second";
-                    }
-                };
-            }
-
-            @Override
-            public int size() {
-                return 2;
-            }
-        };
-        assertThrows(IllegalStateException.class, () -> second.getBulk(disconnectingMidIteration));
-    }
-
-    @Test
-    void nullReturningSubclassHooksFailFastWithIllegalStateException() {
-        final AbstractJedisCacheClient<String> nullClient = new AbstractJedisCacheClient<>("unit.test:6379") {
-            @Override
-            protected UnifiedJedis clientFor(final byte[] keyBytes) {
-                return null;
-            }
-
-            @Override
-            protected void closeClients() {
-            }
-
-            @Override
-            public void flushAll() {
-            }
-        };
-        final AbstractJedisCacheClient<String> nullKeyBytes = new AbstractJedisCacheClient<>("unit.test:6379") {
-            @Override
-            protected UnifiedJedis clientFor(final byte[] keyBytes) {
-                return mockJedis;
-            }
-
-            @Override
-            protected byte[] getKeyBytes(final String key) {
-                return null;
-            }
-
-            @Override
-            protected void closeClients() {
-            }
-
-            @Override
-            public void flushAll() {
-            }
-        };
-        final AbstractJedisCacheClient<String> nullEncode = new AbstractJedisCacheClient<>("unit.test:6379") {
-            @Override
-            protected UnifiedJedis clientFor(final byte[] keyBytes) {
-                return mockJedis;
-            }
-
-            @Override
-            protected byte[] encode(final Object value) {
-                return null;
-            }
-
-            @Override
-            protected void closeClients() {
-            }
-
-            @Override
-            public void flushAll() {
-            }
-        };
-
-        try {
-            assertThrows(IllegalStateException.class, () -> nullClient.get("k"));
-            assertThrows(IllegalStateException.class, () -> nullKeyBytes.get("k"));
-            assertThrows(IllegalStateException.class, () -> nullKeyBytes.getBulk("k"));
-            assertThrows(IllegalStateException.class, () -> nullEncode.put("k", "v", 0L));
-        } finally {
-            nullClient.disconnect();
-            nullKeyBytes.disconnect();
-            nullEncode.disconnect();
+        private LinkageFailingValue() {
+            this(false);
         }
-    }
 
-    @Test
-    void lockFreeActiveCommandsClosesClientsExactlyOnceAfterInFlightCommandFinishes() throws Exception {
-        final java.util.concurrent.CountDownLatch entered = new java.util.concurrent.CountDownLatch(1);
-        final java.util.concurrent.CountDownLatch release = new java.util.concurrent.CountDownLatch(1);
-        final java.util.concurrent.atomic.AtomicInteger closeCount = new java.util.concurrent.atomic.AtomicInteger();
-        final UnifiedJedis blockingJedis = mock(UnifiedJedis.class);
-        when(blockingJedis.get(utf8("slow"))).thenAnswer(inv -> {
-            entered.countDown();
-            release.await(5, java.util.concurrent.TimeUnit.SECONDS);
-            return null;
-        });
+        LinkageFailingValue(final boolean missingClass) {
+            this.missingClass = missingClass;
+        }
 
-        final AbstractJedisCacheClient<Object> client = new AbstractJedisCacheClient<>("unit.test:6379") {
-            @Override
-            protected UnifiedJedis clientFor(final byte[] keyBytes) {
-                return blockingJedis;
-            }
+        @Override
+        public void write(final Kryo kryo, final Output output) {
+            output.writeBoolean(missingClass);
+        }
 
-            @Override
-            protected void closeClients() {
-                closeCount.incrementAndGet();
-            }
-
-            @Override
-            public void flushAll() {
-            }
-        };
-
-        final Thread worker = new Thread(() -> client.get("slow"));
-        worker.start();
-        assertTrue(entered.await(5, java.util.concurrent.TimeUnit.SECONDS));
-
-        client.disconnect();
-        client.disconnect();
-        assertEquals(0, closeCount.get(), "closeClients must wait for the in-flight command to finish");
-        assertThrows(IllegalStateException.class, () -> client.get("after-disconnect"));
-
-        release.countDown();
-        worker.join(5_000);
-        assertFalse(worker.isAlive());
-        assertEquals(1, closeCount.get(), "last exiting command must close clients exactly once");
+        @Override
+        public void read(final Kryo kryo, final Input input) {
+            throw input.readBoolean() ? MISSING_CLASS : MISSING_METHOD;
+        }
     }
 }

@@ -1,5 +1,5 @@
 /*
- * Copyright (c) 2015, Haiyang Li. All rights reserved.
+ * Copyright (c) 2026, Haiyang Li. All rights reserved.
  */
 
 package com.landawn.abacus.cache;
@@ -13,56 +13,15 @@ import java.util.LinkedHashMap;
 import java.util.Map;
 
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.CsvSource;
 
 import com.landawn.abacus.cache.OffHeapCacheStats.MinMaxAvg;
 
+/** Validation and derived metrics of the immutable off-heap statistics record. */
 class OffHeapCacheStatsTest {
 
-    // Construction and validation
-
-    @Test
-    void minMaxAvgRejectsInconsistentOrdering() {
-        assertThrows(IllegalArgumentException.class, () -> new MinMaxAvg(2, 1, 1.5));
-        assertThrows(IllegalArgumentException.class, () -> new MinMaxAvg(1, 3, 0.5));
-        assertThrows(IllegalArgumentException.class, () -> new MinMaxAvg(1, 3, 3.5));
-    }
-
-    /**
-     * {@link MinMaxAvg} tracks disk-I/O timings (milliseconds), which can never be negative, so the
-     * record rejects a negative {@code min}, {@code max}, or {@code avg} with
-     * {@link IllegalArgumentException}.
-     */
-    @Test
-    void minMaxAvgRejectsNegativeValues() {
-        assertThrows(IllegalArgumentException.class, () -> new MinMaxAvg(-1, 0, 0));
-        assertThrows(IllegalArgumentException.class, () -> new MinMaxAvg(0, -1, 0));
-        assertThrows(IllegalArgumentException.class, () -> new MinMaxAvg(0, 0, -1));
-    }
-
-    @Test
-    void minMaxAvgNormalizesNegativeZeroToPositiveZero() {
-        final MinMaxAvg negZero = new MinMaxAvg(-0.0, -0.0, -0.0);
-        final MinMaxAvg posZero = new MinMaxAvg(0.0, 0.0, 0.0);
-
-        assertEquals(posZero, negZero);
-        assertEquals(posZero.hashCode(), negZero.hashCode());
-        assertEquals("{min: 0.0, max: 0.0, avg: 0.0}", negZero.toString());
-    }
-
-    /**
-     * {@link MinMaxAvg} values are non-negative, finite milliseconds: {@code NaN} and
-     * {@code +Infinity} are rejected with {@link IllegalArgumentException} too, although a plain
-     * {@code value < 0} test lets both through (every comparison with {@code NaN} is {@code false}).
-     */
-    @Test
-    void minMaxAvgRejectsNonFiniteValues() {
-        assertThrows(IllegalArgumentException.class, () -> new MinMaxAvg(Double.NaN, 0, 0));
-        assertThrows(IllegalArgumentException.class, () -> new MinMaxAvg(0, Double.NaN, 0));
-        assertThrows(IllegalArgumentException.class, () -> new MinMaxAvg(0, 0, Double.NaN));
-        assertThrows(IllegalArgumentException.class, () -> new MinMaxAvg(Double.POSITIVE_INFINITY, 0, 0));
-        assertThrows(IllegalArgumentException.class, () -> new MinMaxAvg(0, Double.POSITIVE_INFINITY, 0));
-        assertThrows(IllegalArgumentException.class, () -> new MinMaxAvg(0, 0, Double.POSITIVE_INFINITY));
-    }
+    // Record construction and validation
 
     @Test
     void recordAllZerosOk() {
@@ -75,42 +34,26 @@ class OffHeapCacheStatsTest {
         assertTrue(stats.occupiedSlots().isEmpty());
     }
 
-    /** Every numeric component of {@link OffHeapCacheStats} must be non-negative; each one is checked. */
+    @ParameterizedTest(name = "negative {0}")
+    @CsvSource({ "capacity, 0", "size, 1", "sizeOnDisk, 2", "putCount, 3", "putCountToDisk, 4", "getCount, 5", "hitCount, 6", "hitCountFromDisk, 7",
+            "missCount, 8", "evictionCount, 9", "evictionCountFromDisk, 10", "allocatedMemory, 11", "occupiedMemory, 12", "dataSize, 13",
+            "dataSizeOnDisk, 14" })
+    void negativeCounterNamesTheRejectedComponent(final String component, final int index) {
+        final int[] fields = new int[15];
+        fields[index] = -1;
+        final MinMaxAvg zero = new MinMaxAvg(0, 0, 0);
+        final IllegalArgumentException failure = assertThrows(IllegalArgumentException.class,
+                () -> new OffHeapCacheStats(fields[0], fields[1], fields[2], fields[3], fields[4], fields[5], fields[6], fields[7], fields[8], fields[9],
+                        fields[10], fields[11], fields[12], fields[13], fields[14], zero, zero, 0, Map.of()));
+        assertTrue(failure.getMessage().contains(component + "=-1"), failure::getMessage);
+    }
+
     @Test
-    void recordNegativeComponentRejected() {
-        final MinMaxAvg z = new MinMaxAvg(0, 0, 0);
-        // capacity negative
-        assertThrows(IllegalArgumentException.class, () -> new OffHeapCacheStats(-1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, z, z, 0, Map.of()));
-        // size negative
-        assertThrows(IllegalArgumentException.class, () -> new OffHeapCacheStats(0, -1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, z, z, 0, Map.of()));
-        // sizeOnDisk negative
-        assertThrows(IllegalArgumentException.class, () -> new OffHeapCacheStats(0, 0, -1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, z, z, 0, Map.of()));
-        // putCount negative
-        assertThrows(IllegalArgumentException.class, () -> new OffHeapCacheStats(0, 0, 0, -1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, z, z, 0, Map.of()));
-        // putCountToDisk negative
-        assertThrows(IllegalArgumentException.class, () -> new OffHeapCacheStats(0, 0, 0, 0, -1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, z, z, 0, Map.of()));
-        // getCount negative
-        assertThrows(IllegalArgumentException.class, () -> new OffHeapCacheStats(0, 0, 0, 0, 0, -1, 0, 0, 0, 0, 0, 0, 0, 0, 0, z, z, 0, Map.of()));
-        // hitCount negative
-        assertThrows(IllegalArgumentException.class, () -> new OffHeapCacheStats(0, 0, 0, 0, 0, 0, -1, 0, 0, 0, 0, 0, 0, 0, 0, z, z, 0, Map.of()));
-        // hitCountFromDisk negative
-        assertThrows(IllegalArgumentException.class, () -> new OffHeapCacheStats(0, 0, 0, 0, 0, 0, 0, -1, 0, 0, 0, 0, 0, 0, 0, z, z, 0, Map.of()));
-        // missCount negative
-        assertThrows(IllegalArgumentException.class, () -> new OffHeapCacheStats(0, 0, 0, 0, 0, 0, 0, 0, -1, 0, 0, 0, 0, 0, 0, z, z, 0, Map.of()));
-        // evictionCount negative
-        assertThrows(IllegalArgumentException.class, () -> new OffHeapCacheStats(0, 0, 0, 0, 0, 0, 0, 0, 0, -1, 0, 0, 0, 0, 0, z, z, 0, Map.of()));
-        // evictionCountFromDisk negative
-        assertThrows(IllegalArgumentException.class, () -> new OffHeapCacheStats(0, 0, 0, 0, 0, 0, 0, 0, 0, 0, -1, 0, 0, 0, 0, z, z, 0, Map.of()));
-        // allocatedMemory negative
-        assertThrows(IllegalArgumentException.class, () -> new OffHeapCacheStats(0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, -1, 0, 0, 0, z, z, 0, Map.of()));
-        // occupiedMemory negative
-        assertThrows(IllegalArgumentException.class, () -> new OffHeapCacheStats(0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, -1, 0, 0, z, z, 0, Map.of()));
-        // dataSize negative
-        assertThrows(IllegalArgumentException.class, () -> new OffHeapCacheStats(0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, -1, 0, z, z, 0, Map.of()));
-        // segmentSize negative
-        assertThrows(IllegalArgumentException.class, () -> new OffHeapCacheStats(0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, z, z, -1, Map.of()));
-        // dataSizeOnDisk negative
-        assertThrows(IllegalArgumentException.class, () -> new OffHeapCacheStats(0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, -1, z, z, 0, Map.of()));
+    void segmentSizeIsValidatedSeparatelyFromTheCounters() {
+        final MinMaxAvg zero = new MinMaxAvg(0, 0, 0);
+        final IllegalArgumentException failure = assertThrows(IllegalArgumentException.class,
+                () -> new OffHeapCacheStats(0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, zero, zero, -1, Map.of()));
+        assertEquals("OffHeapCacheStats segmentSize must be non-negative, but was: -1", failure.getMessage());
     }
 
     /**
@@ -177,6 +120,44 @@ class OffHeapCacheStatsTest {
         assertEquals("occupiedSlots contains a null occupied count for slot size: 64, segment: 0", missingCount.getMessage());
     }
 
+    @Test
+    void recordValidatesComponentsInSignatureOrder() {
+        final MinMaxAvg z = new MinMaxAvg(0, 0, 0);
+
+        assertThrows(IllegalArgumentException.class, () -> new OffHeapCacheStats(-1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, null, null, -1, null));
+        final NullPointerException missingWriteStats = assertThrows(NullPointerException.class,
+                () -> new OffHeapCacheStats(0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, null, null, -1, null));
+        assertEquals("writeToDiskTimeStats cannot be null", missingWriteStats.getMessage());
+        final NullPointerException missingReadStats = assertThrows(NullPointerException.class,
+                () -> new OffHeapCacheStats(0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, z, null, -1, null));
+        assertEquals("readFromDiskTimeStats cannot be null", missingReadStats.getMessage());
+        assertThrows(IllegalArgumentException.class, () -> new OffHeapCacheStats(0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, z, z, -1, null));
+    }
+
+    // Hit rate, miss rate and memory utilization
+
+    @Test
+    void ratesCounterSumDoesNotOverflow() {
+        final MinMaxAvg z = new MinMaxAvg(0, 0, 0);
+        final OffHeapCacheStats stats = new OffHeapCacheStats(0, 0, 0, 0, 0, Long.MAX_VALUE, Long.MAX_VALUE, 0, Long.MAX_VALUE, 0, 0, 0, 0, 0, 0, z, z, 0,
+                Map.of());
+
+        assertEquals(0.5D, stats.hitRate());
+        assertEquals(0.5D, stats.missRate());
+    }
+
+    @Test
+    void memoryUtilizationIsZeroSafeAndAccurate() {
+        final MinMaxAvg z = new MinMaxAvg(0, 0, 0);
+        final OffHeapCacheStats zeroAllocated = new OffHeapCacheStats(0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, z, z, 0, Map.of());
+        assertEquals(0.0D, zeroAllocated.memoryUtilization());
+
+        final OffHeapCacheStats halfUsed = new OffHeapCacheStats(16, 8, 0, 8, 0, 0, 0, 0, 0, 0, 0, 1024, 512, 400, 0, z, z, 1024, Map.of());
+        assertEquals(0.5D, halfUsed.memoryUtilization());
+    }
+
+    // Occupied slots
+
     /**
      * Statistics produced by a cache take the canonical constructor's copy-free path for the
      * occupied-slots map the cache already built. That map must be just as deeply unmodifiable, must
@@ -242,49 +223,6 @@ class OffHeapCacheStatsTest {
     }
 
     @Test
-    void recordValidatesComponentsInSignatureOrder() {
-        final MinMaxAvg z = new MinMaxAvg(0, 0, 0);
-
-        assertThrows(IllegalArgumentException.class, () -> new OffHeapCacheStats(-1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, null, null, -1, null));
-        final NullPointerException missingWriteStats = assertThrows(NullPointerException.class,
-                () -> new OffHeapCacheStats(0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, null, null, -1, null));
-        assertEquals("writeToDiskTimeStats cannot be null", missingWriteStats.getMessage());
-        final NullPointerException missingReadStats = assertThrows(NullPointerException.class,
-                () -> new OffHeapCacheStats(0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, z, null, -1, null));
-        assertEquals("readFromDiskTimeStats cannot be null", missingReadStats.getMessage());
-        assertThrows(IllegalArgumentException.class, () -> new OffHeapCacheStats(0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, z, z, -1, null));
-    }
-
-    // Statistics
-
-    /** Pins the documented {@code MinMaxAvg.toString()} format, including the no-observation case. */
-    @Test
-    void minMaxAvgToStringUsesTheDocumentedFormat() {
-        assertEquals("{min: 5.2, max: 150.8, avg: 45.3}", new MinMaxAvg(5.2, 150.8, 45.3).toString());
-        assertEquals("{min: 0.0, max: 0.0, avg: 0.0}", new MinMaxAvg(0, 0, 0).toString());
-    }
-
-    @Test
-    void ratesCounterSumDoesNotOverflow() {
-        final MinMaxAvg z = new MinMaxAvg(0, 0, 0);
-        final OffHeapCacheStats stats = new OffHeapCacheStats(0, 0, 0, 0, 0, Long.MAX_VALUE, Long.MAX_VALUE, 0, Long.MAX_VALUE, 0, 0, 0, 0, 0, 0, z, z, 0,
-                Map.of());
-
-        assertEquals(0.5D, stats.hitRate());
-        assertEquals(0.5D, stats.missRate());
-    }
-
-    @Test
-    void memoryUtilizationIsZeroSafeAndAccurate() {
-        final MinMaxAvg z = new MinMaxAvg(0, 0, 0);
-        final OffHeapCacheStats zeroAllocated = new OffHeapCacheStats(0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, z, z, 0, Map.of());
-        assertEquals(0.0D, zeroAllocated.memoryUtilization());
-
-        final OffHeapCacheStats halfUsed = new OffHeapCacheStats(16, 8, 0, 8, 0, 0, 0, 0, 0, 0, 0, 1024, 512, 400, 0, z, z, 1024, Map.of());
-        assertEquals(0.5D, halfUsed.memoryUtilization());
-    }
-
-    @Test
     void emptyNestedOccupiedSlotsMapIsUnmodifiableAndTrustedWrapperDelegatesDirectLookups() {
         final MinMaxAvg z = new MinMaxAvg(0, 0, 0);
         final OffHeapCacheStats stats = new OffHeapCacheStats(1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 64, 0, 0, 0, z, z, 64, Map.of(64, new HashMap<>()));
@@ -302,4 +240,50 @@ class OffHeapCacheStatsTest {
         assertEquals(Map.of(0, 2), marked.get(64));
     }
 
+    // MinMaxAvg
+
+    @ParameterizedTest
+    @CsvSource({ "2, 1, 1.5", "1, 3, 0.5", "1, 3, 3.5" })
+    void minMaxAvgRejectsInconsistentOrdering(final double min, final double max, final double avg) {
+        assertThrows(IllegalArgumentException.class, () -> new MinMaxAvg(min, max, avg));
+    }
+
+    /**
+     * {@link MinMaxAvg} tracks disk-I/O timings (milliseconds), which can never be negative, so the
+     * record rejects a negative {@code min}, {@code max}, or {@code avg} with
+     * {@link IllegalArgumentException}.
+     */
+    @ParameterizedTest
+    @CsvSource({ "-1, 0, 0", "0, -1, 0", "0, 0, -1" })
+    void minMaxAvgRejectsNegativeValues(final double min, final double max, final double avg) {
+        assertThrows(IllegalArgumentException.class, () -> new MinMaxAvg(min, max, avg));
+    }
+
+    @Test
+    void minMaxAvgNormalizesNegativeZeroToPositiveZero() {
+        final MinMaxAvg negZero = new MinMaxAvg(-0.0, -0.0, -0.0);
+        final MinMaxAvg posZero = new MinMaxAvg(0.0, 0.0, 0.0);
+
+        assertEquals(posZero, negZero);
+        assertEquals(posZero.hashCode(), negZero.hashCode());
+        assertEquals("{min: 0.0, max: 0.0, avg: 0.0}", negZero.toString());
+    }
+
+    /**
+     * {@link MinMaxAvg} values are non-negative, finite milliseconds: {@code NaN} and
+     * {@code +Infinity} are rejected with {@link IllegalArgumentException} too, although a plain
+     * {@code value < 0} test lets both through (every comparison with {@code NaN} is {@code false}).
+     */
+    @ParameterizedTest
+    @CsvSource({ "NaN, 0, 0", "0, NaN, 0", "0, 0, NaN", "Infinity, 0, 0", "0, Infinity, 0", "0, 0, Infinity" })
+    void minMaxAvgRejectsNonFiniteValues(final double min, final double max, final double avg) {
+        assertThrows(IllegalArgumentException.class, () -> new MinMaxAvg(min, max, avg));
+    }
+
+    /** Pins the documented {@code MinMaxAvg.toString()} format, including the no-observation case. */
+    @Test
+    void minMaxAvgToStringUsesTheDocumentedFormat() {
+        assertEquals("{min: 5.2, max: 150.8, avg: 45.3}", new MinMaxAvg(5.2, 150.8, 45.3).toString());
+        assertEquals("{min: 0.0, max: 0.0, avg: 0.0}", new MinMaxAvg(0, 0, 0).toString());
+    }
 }

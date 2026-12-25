@@ -17,7 +17,6 @@ import java.lang.foreign.Arena;
 import java.lang.reflect.Field;
 import java.nio.ByteBuffer;
 import java.nio.charset.StandardCharsets;
-import java.util.Map;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicInteger;
 
@@ -28,98 +27,27 @@ import org.mockito.ArgumentMatchers;
 import org.mockito.MockedStatic;
 import org.mockito.Mockito;
 
+/** Foreign memory allocation, arena ownership, buffer copies and builder configuration. */
 class ForeignMemoryOffHeapCacheTest {
 
-    // Construction
-
-    @Test
-    void builderFunctionalArgumentsNullRejected() {
-        final ForeignMemoryOffHeapCache.Builder<String, Account> builder = ForeignMemoryOffHeapCache.builder();
-
-        assertThrows(IllegalArgumentException.class, () -> builder.serializer(null));
-        assertThrows(IllegalArgumentException.class, () -> builder.deserializer(null));
-        assertThrows(IllegalArgumentException.class, () -> builder.testerForLoadingItemFromDiskToMemory(null));
-        assertThrows(IllegalArgumentException.class, () -> builder.storeSelector(null));
-    }
-
-    @Test
-    void builderUsesTheConfiguredSerializationCallbacks() {
-        final AtomicInteger writes = new AtomicInteger();
-        final AtomicInteger reads = new AtomicInteger();
-        final ForeignMemoryOffHeapCache<String, String> cache = ForeignMemoryOffHeapCache.<String, String> builder()
-                .capacityInMB(1)
-                .serializer((value, output) -> {
-                    writes.incrementAndGet();
-                    final byte[] bytes = value.getBytes(StandardCharsets.UTF_8);
-                    output.write(bytes, 0, bytes.length);
-                })
-                .deserializer((bytes, type) -> {
-                    reads.incrementAndGet();
-                    return new String(bytes, StandardCharsets.UTF_8);
-                })
-                .build();
-        try {
-            assertTrue(cache.put("key", "custom payload"));
-            assertEquals("custom payload", cache.getOrNull("key"));
-            assertEquals(1, writes.get());
-            assertEquals(1, reads.get());
-        } finally {
-            cache.close();
-        }
-    }
-
-    /** {@code ForeignMemoryOffHeapCache(capacityInMB, evictDelay)} delegates to the default-TTL constructor. */
-    @Test
-    void constructorCapacityAndEvictDelay() {
-        final ForeignMemoryOffHeapCache<String, byte[]> cache = new ForeignMemoryOffHeapCache<>(1, 0L);
-
-        try {
-            final byte[] value = { 5, 6, 7 };
-            assertTrue(cache.put("k", value));
-            assertArrayEquals(value, cache.getOrNull("k"));
-            assertNotNull(cache.stats());
-        } finally {
-            cache.close();
-        }
-    }
-
-    /** {@code ForeignMemoryOffHeapCache(capacityInMB, evictDelay, defaultLiveTime, defaultMaxIdleTime)} full basic form. */
-    @Test
-    void constructorCapacityEvictDelayLiveTimeIdleTime() {
-        final ForeignMemoryOffHeapCache<String, byte[]> cache = new ForeignMemoryOffHeapCache<>(1, 0L, 60_000L, 60_000L);
-
-        try {
-            final byte[] value = { 8, 9 };
-            assertTrue(cache.put("k", value));
-            assertArrayEquals(value, cache.getOrNull("k"));
-        } finally {
-            cache.close();
-        }
-    }
-
-    /** {@code ForeignMemoryOffHeapCache(capacityInMB)} delegates to the (capacity, evictDelay=3000) constructor. */
-    @Test
-    void constructorCapacityOnly() {
-        final ForeignMemoryOffHeapCache<String, byte[]> cache = new ForeignMemoryOffHeapCache<>(1);
-
-        try {
-            assertFalse(cache.isClosed());
-            final byte[] value = { 1, 2, 3, 4 };
-            assertTrue(cache.put("k", value));
-            assertArrayEquals(value, cache.getOrNull("k"));
-        } finally {
-            cache.close();
-        }
-    }
+    // Construction and arena ownership
 
     /**
-     * Documented full-constructor contract: unlike {@code Builder.build()}, the constructor performs no
-     * {@code 0}-to-default substitution for {@code maxBlockSize}, so {@code 0} is rejected. The
-     * invalid argument is detected before the arena is created, so the supplied store stays open
-     * and owned by the caller.
+     * A construction step after the native allocation fails (here: registering the shutdown hook
+     * while the JVM is shutting down). The constructor's cleanup must close the freshly created
+     * arena (no native leak), close the store it took ownership of, and rethrow the original failure
+     * unchanged, mirroring OffHeapCache.
      */
     @Test
-    void fullConstructorZeroMaxBlockSizeRejectedWithoutClosingStore() {
+    void constructorFailureAfterAllocateClosesTheArenaAndTheStore() {
+        // Initialize the shared scheduler before Runtime is mocked: its static initializer registers
+        // a shutdown hook through Runtime too.
+        assertNotNull(AbstractOffHeapCache.SCHEDULED_EXECUTOR);
+
+        final Runtime runtime = Mockito.mock(Runtime.class);
+        final IllegalStateException shutdownFailure = new IllegalStateException("JVM shutting down");
+        Mockito.doThrow(shutdownFailure).when(runtime).addShutdownHook(ArgumentMatchers.any(Thread.class));
+
         final AtomicBoolean storeClosed = new AtomicBoolean();
         final OffHeapStore<String> store = new OffHeapStore<>() {
             @Override
@@ -143,12 +71,28 @@ class ForeignMemoryOffHeapCacheTest {
             }
         };
 
-        assertThrows(IllegalArgumentException.class,
-                () -> new ForeignMemoryOffHeapCache<String, byte[]>(1, 0, 0, 0, 0, 0f, null, null, store, false, null, null));
-        assertFalse(storeClosed.get());
+        final Arena arena = Arena.ofShared();
+
+        try (MockedStatic<Runtime> runtimes = Mockito.mockStatic(Runtime.class);
+             MockedStatic<Arena> arenas = Mockito.mockStatic(Arena.class)) {
+            runtimes.when(Runtime::getRuntime).thenReturn(runtime);
+            arenas.when(Arena::ofShared).thenReturn(arena);
+
+            final IllegalStateException thrown = assertThrows(IllegalStateException.class, () -> new ForeignMemoryOffHeapCache<String, byte[]>(1,
+                    AbstractOffHeapCache.DEFAULT_MAX_BLOCK_SIZE, 0L, 60_000L, 60_000L, 0f, null, null, store, false, null, null));
+
+            assertSame(shutdownFailure, thrown);
+            assertEquals(0, thrown.getSuppressed().length);
+            assertFalse(arena.scope().isAlive(), "the arena allocated before the failure must be closed");
+            assertTrue(storeClosed.get());
+        } finally {
+            if (arena.scope().isAlive()) {
+                arena.close();
+            }
+        }
     }
 
-    // Allocation and cleanup
+    // Allocation
 
     /**
      * Direct {@link ForeignMemoryOffHeapCache#allocate(long)} failures on an uninitialized instance
@@ -220,6 +164,8 @@ class ForeignMemoryOffHeapCacheTest {
         }
     }
 
+    // Deallocation
+
     @Test
     void deallocationBeforeArenaInitializationIsHarmless() {
         final ForeignMemoryOffHeapCache<?, ?> uninitialized = Mockito.mock(ForeignMemoryOffHeapCache.class, Mockito.CALLS_REAL_METHODS);
@@ -245,6 +191,8 @@ class ForeignMemoryOffHeapCacheTest {
         // The documented hook contract, shared with OffHeapCache: a second deallocation is rejected.
         assertThrows(IllegalStateException.class, cache::deallocate);
     }
+
+    // Native copies
 
     /**
      * Documented copy-hook contract, shared with the {@code Unsafe} variant: every copy is bounds-checked
@@ -282,135 +230,6 @@ class ForeignMemoryOffHeapCacheTest {
         // Bounds are checked before the arena's liveness, the precedence OffHeapCache shares.
         assertThrows(IndexOutOfBoundsException.class, () -> cache.copyFromMemory(end, new byte[1], 0, 1));
         assertThrows(IndexOutOfBoundsException.class, () -> cache.copyToMemory(end, new byte[1], 0, 1));
-    }
-
-    /**
-     * A construction step after the native allocation fails (here: registering the shutdown hook
-     * while the JVM is shutting down). The constructor's cleanup must close the freshly created
-     * arena (no native leak), close the store it took ownership of, and rethrow the original failure
-     * unchanged, mirroring OffHeapCache.
-     */
-    @Test
-    void constructorFailureAfterAllocateClosesTheArenaAndTheStore() {
-        // Initialize the shared scheduler before Runtime is mocked: its static initializer registers
-        // a shutdown hook through Runtime too.
-        assertNotNull(AbstractOffHeapCache.SCHEDULED_EXECUTOR);
-
-        final Runtime runtime = Mockito.mock(Runtime.class);
-        final IllegalStateException shutdownFailure = new IllegalStateException("JVM shutting down");
-        Mockito.doThrow(shutdownFailure).when(runtime).addShutdownHook(ArgumentMatchers.any(Thread.class));
-
-        final AtomicBoolean storeClosed = new AtomicBoolean();
-        final OffHeapStore<String> store = new OffHeapStore<>() {
-            @Override
-            public byte[] get(final String key) {
-                return null;
-            }
-
-            @Override
-            public boolean put(final String key, final byte[] value) {
-                return false;
-            }
-
-            @Override
-            public boolean remove(final String key) {
-                return false;
-            }
-
-            @Override
-            public void close() {
-                storeClosed.set(true);
-            }
-        };
-
-        final Arena arena = Arena.ofShared();
-
-        try (MockedStatic<Runtime> runtimes = Mockito.mockStatic(Runtime.class);
-             MockedStatic<Arena> arenas = Mockito.mockStatic(Arena.class)) {
-            runtimes.when(Runtime::getRuntime).thenReturn(runtime);
-            arenas.when(Arena::ofShared).thenReturn(arena);
-
-            final IllegalStateException thrown = assertThrows(IllegalStateException.class, () -> new ForeignMemoryOffHeapCache<String, byte[]>(1,
-                    AbstractOffHeapCache.DEFAULT_MAX_BLOCK_SIZE, 0L, 60_000L, 60_000L, 0f, null, null, store, false, null, null));
-
-            assertSame(shutdownFailure, thrown);
-            assertEquals(0, thrown.getSuppressed().length);
-            assertFalse(arena.scope().isAlive(), "the arena allocated before the failure must be closed");
-            assertTrue(storeClosed.get());
-        } finally {
-            if (arena.scope().isAlive()) {
-                arena.close();
-            }
-        }
-    }
-
-    @Test
-    void builderExplicitSettersAndGettersConfigureCacheCleanly() {
-        final ForeignMemoryOffHeapCache.Builder<String, byte[]> builder = ForeignMemoryOffHeapCache.<String, byte[]> builder()
-                .capacityInMB(1)
-                .maxBlockSizeInBytes(4096)
-                .evictDelay(0)
-                .defaultLiveTime(120_000L)
-                .defaultMaxIdleTime(60_000L)
-                .vacatingFactor(0.25f)
-                .offHeapStore(null)
-                .statsTimeOnDisk(false);
-
-        assertEquals(1, builder.capacityInMB());
-        assertEquals(4096, builder.maxBlockSizeInBytes());
-        assertEquals(0L, builder.evictDelay());
-        assertEquals(120_000L, builder.defaultLiveTime());
-        assertEquals(60_000L, builder.defaultMaxIdleTime());
-        assertEquals(0.25f, builder.vacatingFactor());
-        assertEquals(null, builder.offHeapStore());
-        assertEquals(false, builder.statsTimeOnDisk());
-
-        final ForeignMemoryOffHeapCache<String, byte[]> cache = builder.build();
-        try {
-            assertTrue(cache.put("k", new byte[] { 1, 2, 3 }));
-            assertArrayEquals(new byte[] { 1, 2, 3 }, cache.getOrNull("k"));
-        } finally {
-            cache.close();
-        }
-    }
-
-    /**
-     * Fills a two-segment region up to its last 64-byte slot: 16384 slots per segment is the largest
-     * slot index the 14-bit slot handle encodes, and the final copy ends exactly at the end of the
-     * segment. The bounds-checked copy rejects any offset past the region, and distinct per-entry
-     * payloads expose any overlapping or misplaced slot.
-     */
-    @Test
-    void regionFilledToItsLastSlotRoundTripsEveryEntry() {
-        final ForeignMemoryOffHeapCache<String, byte[]> cache = ForeignMemoryOffHeapCache.<String, byte[]> builder().capacityInMB(2).build();
-        final int slotCount = 2 * AbstractOffHeapCache.SEGMENT_SIZE / AbstractOffHeapCache.MIN_BLOCK_SIZE;
-
-        try {
-            for (int i = 0; i < slotCount; i++) {
-                assertTrue(cache.put("k" + i, distinctSlotPayload(i)), "slot " + i);
-            }
-
-            final OffHeapCacheStats stats = cache.stats();
-            assertEquals(stats.allocatedMemory(), stats.occupiedMemory());
-            assertEquals(Map.of(64, Map.of(0, slotCount / 2, 1, slotCount / 2)), stats.occupiedSlots());
-
-            for (int i = 0; i < slotCount; i++) {
-                assertArrayEquals(distinctSlotPayload(i), cache.getOrNull("k" + i), "slot " + i);
-            }
-        } finally {
-            cache.close();
-        }
-    }
-
-    /** A 64-byte payload whose first four bytes encode {@code i}, so every entry's bytes differ. */
-    private static byte[] distinctSlotPayload(final int i) {
-        final byte[] bytes = new byte[AbstractOffHeapCache.MIN_BLOCK_SIZE];
-
-        for (int j = 0; j < bytes.length; j++) {
-            bytes[j] = (byte) ((i >>> (j % 4) * 8) ^ j);
-        }
-
-        return bytes;
     }
 
     @Test
@@ -495,4 +314,71 @@ class ForeignMemoryOffHeapCacheTest {
         }
     }
 
+    // Builder
+
+    @Test
+    void builderExplicitSettersAndGettersConfigureCacheCleanly() {
+        final ForeignMemoryOffHeapCache.Builder<String, byte[]> builder = ForeignMemoryOffHeapCache.<String, byte[]> builder()
+                .capacityInMB(1)
+                .maxBlockSizeInBytes(4096)
+                .evictDelay(0)
+                .defaultLiveTime(120_000L)
+                .defaultMaxIdleTime(60_000L)
+                .vacatingFactor(0.25f)
+                .offHeapStore(null)
+                .statsTimeOnDisk(false);
+
+        assertEquals(1, builder.capacityInMB());
+        assertEquals(4096, builder.maxBlockSizeInBytes());
+        assertEquals(0L, builder.evictDelay());
+        assertEquals(120_000L, builder.defaultLiveTime());
+        assertEquals(60_000L, builder.defaultMaxIdleTime());
+        assertEquals(0.25f, builder.vacatingFactor());
+        assertEquals(null, builder.offHeapStore());
+        assertEquals(false, builder.statsTimeOnDisk());
+
+        final ForeignMemoryOffHeapCache<String, byte[]> cache = builder.build();
+        try {
+            assertTrue(cache.put("k", new byte[] { 1, 2, 3 }));
+            assertArrayEquals(new byte[] { 1, 2, 3 }, cache.getOrNull("k"));
+        } finally {
+            cache.close();
+        }
+    }
+
+    @Test
+    void builderFunctionalArgumentsNullRejected() {
+        final ForeignMemoryOffHeapCache.Builder<String, Account> builder = ForeignMemoryOffHeapCache.builder();
+
+        assertThrows(IllegalArgumentException.class, () -> builder.serializer(null));
+        assertThrows(IllegalArgumentException.class, () -> builder.deserializer(null));
+        assertThrows(IllegalArgumentException.class, () -> builder.testerForLoadingItemFromDiskToMemory(null));
+        assertThrows(IllegalArgumentException.class, () -> builder.storeSelector(null));
+    }
+
+    @Test
+    void builderUsesTheConfiguredSerializationCallbacks() {
+        final AtomicInteger writes = new AtomicInteger();
+        final AtomicInteger reads = new AtomicInteger();
+        final ForeignMemoryOffHeapCache<String, String> cache = ForeignMemoryOffHeapCache.<String, String> builder()
+                .capacityInMB(1)
+                .serializer((value, output) -> {
+                    writes.incrementAndGet();
+                    final byte[] bytes = value.getBytes(StandardCharsets.UTF_8);
+                    output.write(bytes, 0, bytes.length);
+                })
+                .deserializer((bytes, type) -> {
+                    reads.incrementAndGet();
+                    return new String(bytes, StandardCharsets.UTF_8);
+                })
+                .build();
+        try {
+            assertTrue(cache.put("key", "custom payload"));
+            assertEquals("custom payload", cache.getOrNull("key"));
+            assertEquals(1, writes.get());
+            assertEquals(1, reads.get());
+        } finally {
+            cache.close();
+        }
+    }
 }

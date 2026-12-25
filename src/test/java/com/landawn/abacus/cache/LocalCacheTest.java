@@ -23,6 +23,7 @@ import java.util.concurrent.TimeUnit;
 
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.CsvSource;
 import org.junit.jupiter.params.provider.ValueSource;
 
 import com.landawn.abacus.pool.EvictionPolicy;
@@ -36,26 +37,51 @@ class LocalCacheTest {
     // Construction
 
     @Test
-    void constructorInvalidCapacity() {
-        assertThrows(IllegalArgumentException.class, () -> new LocalCache<String, String>(0, 0));
-        assertThrows(IllegalArgumentException.class, () -> new LocalCache<String, String>(-1, 0));
+    void capacityOnlyConstructorCreatesAUsablePoolOfTheRequestedSize() {
+        final LocalCache<String, String> capCache = new LocalCache<>(16);
+        try {
+            assertEquals(16, capCache.stats().capacity());
+            assertTrue(capCache.put("a", "1"));
+            assertEquals("1", capCache.getOrNull("a"));
+        } finally {
+            capCache.close();
+        }
+    }
+
+    @ParameterizedTest
+    @ValueSource(ints = { 0, -1 })
+    void constructorRejectsNonPositiveCapacity(final int capacity) {
+        assertThrows(IllegalArgumentException.class, () -> new LocalCache<String, String>(capacity, 0));
     }
 
     @Test
-    void constructorNegativeEvictDelay() {
+    void constructorRejectsNegativeEvictionDelay() {
         assertThrows(IllegalArgumentException.class, () -> new LocalCache<String, String>(100, -1));
     }
 
     @Test
-    void constructorNullPool() {
+    void constructorsRejectANullPool() {
         assertThrows(IllegalArgumentException.class, () -> new LocalCache<String, String>(null, 0L, 0L));
         assertThrows(IllegalArgumentException.class, () -> new LocalCache<String, String>(null));
     }
 
     @Test
-    void constructorWithCustomPool() {
-        final com.landawn.abacus.pool.KeyedObjectPool<String, com.landawn.abacus.pool.PoolableAdapter<String>> pool = com.landawn.abacus.pool.PoolFactory
-                .createKeyedObjectPool(50, 0);
+    void poolOnlyConstructorUsesTheDefaultExpirationLimits() {
+        final KeyedObjectPool<String, PoolableAdapter<String>> pool = PoolFactory.createKeyedObjectPool(8, 0);
+        final LocalCache<String, String> poolCache = new LocalCache<>(pool);
+        try {
+            assertEquals(Cache.DEFAULT_LIVE_TIME, poolCache.defaultLiveTime);
+            assertEquals(Cache.DEFAULT_MAX_IDLE_TIME, poolCache.defaultMaxIdleTime);
+            assertTrue(poolCache.put("b", "2"));
+            assertEquals("2", poolCache.getOrNull("b"));
+        } finally {
+            poolCache.close();
+        }
+    }
+
+    @Test
+    void customPoolStoresAndReturnsValuesWithExplicitDefaults() {
+        final KeyedObjectPool<String, PoolableAdapter<String>> pool = PoolFactory.createKeyedObjectPool(50, 0);
         final LocalCache<String, String> cache = new LocalCache<>(pool, 60_000L, 30_000L);
         try {
             assertTrue(cache.put("k", "v"));
@@ -86,54 +112,43 @@ class LocalCacheTest {
         }
     }
 
+    // put with explicit expiration limits
+
     @Test
-    void constructorSingleArgCapacityAndPoolConvenience() {
-        final LocalCache<String, String> capCache = new LocalCache<>(16);
-        try {
-            assertEquals(16, capCache.stats().capacity());
-            assertTrue(capCache.put("a", "1"));
-            assertEquals("1", capCache.getOrNull("a"));
-        } finally {
-            capCache.close();
-        }
-
-        final KeyedObjectPool<String, PoolableAdapter<String>> pool = PoolFactory.createKeyedObjectPool(8, 0);
-        final LocalCache<String, String> poolCache = new LocalCache<>(pool);
-        try {
-            assertEquals(Cache.DEFAULT_LIVE_TIME, poolCache.defaultLiveTime);
-            assertEquals(Cache.DEFAULT_MAX_IDLE_TIME, poolCache.defaultMaxIdleTime);
-            assertTrue(poolCache.put("b", "2"));
-            assertEquals("2", poolCache.getOrNull("b"));
-        } finally {
-            poolCache.close();
-        }
-    }
-
-    // Reads
-
-    /**
-     * Regression coverage for the asymmetric null-key handling defect.
-     *
-     * <p>Before the fix {@link LocalCache#put(Object, Object, long, long)} threw
-     * {@code IllegalArgumentException("Key cannot be null")} on a null key, but the read-side
-     * methods ({@link LocalCache#getOrNull(Object)},
-     * {@link LocalCache#remove(Object)}, and {@link LocalCache#containsKey(Object)})
-     * delegated straight to the pool, where a null key triggered a raw NPE from the underlying
-     * pool. Callers therefore got two different exception types depending on which method was
-     * called. The fix harmonizes the contract: all four reject null keys with
-     * {@code IllegalArgumentException} up front.
-     */
-    @Test
-    void getOrNullNullKeyThrowsIllegalArgumentException() {
+    void putRejectsANullKeyWithExplicitExpiration() {
         final LocalCache<String, String> cache = new LocalCache<>(100, 0);
         try {
-            assertThrows(IllegalArgumentException.class, () -> cache.getOrNull(null));
+            assertThrows(IllegalArgumentException.class, () -> cache.put(null, "v", 1000, 1000));
         } finally {
             cache.close();
         }
     }
 
-    // Writes
+    /** Null values are rejected up-front with IAE, as documented (settled validation policy). */
+    @Test
+    void putRejectsANullValueWithDefaultOrExplicitExpiration() {
+        final LocalCache<String, String> cache = new LocalCache<>(100, 0);
+        try {
+            assertThrows(IllegalArgumentException.class, () -> cache.put("k", null));
+            assertThrows(IllegalArgumentException.class, () -> cache.put("k", null, 1000, 1000));
+        } finally {
+            cache.close();
+        }
+    }
+
+    // Poolable.wrap requires positive durations even though the cache accepts disabled limits.
+    @ParameterizedTest(name = "{0}, liveTime = {2}, maxIdleTime = {3}")
+    @CsvSource({ "k, v, -1, -1", "user:123, John, 3600000, 1800000", "config:app, configData, 0, 0", "temp:data, data, 0, 5000" })
+    void putStoresValuesWithPositiveOrDisabledExpirationLimits(final String key, final String value, final long liveTime, final long maxIdleTime) {
+        final LocalCache<String, String> cache = new LocalCache<>(100, 0);
+        try {
+            assertTrue(cache.put(key, value, liveTime, maxIdleTime));
+            assertEquals(value, cache.getOrNull(key));
+            assertTrue(cache.containsKey(key));
+        } finally {
+            cache.close();
+        }
+    }
 
     /**
      * Pins the dependency's overflow-safe expiration arithmetic: createdTime + Long.MAX_VALUE must
@@ -168,27 +183,7 @@ class LocalCacheTest {
         }
     }
 
-    @Test
-    void putNullKey() {
-        final LocalCache<String, String> cache = new LocalCache<>(100, 0);
-        try {
-            assertThrows(IllegalArgumentException.class, () -> cache.put(null, "v", 1000, 1000));
-        } finally {
-            cache.close();
-        }
-    }
-
-    /** Null values are rejected up-front with IAE, as documented (settled validation policy). */
-    @Test
-    void putNullValue() {
-        final LocalCache<String, String> cache = new LocalCache<>(100, 0);
-        try {
-            assertThrows(IllegalArgumentException.class, () -> cache.put("k", null));
-            assertThrows(IllegalArgumentException.class, () -> cache.put("k", null, 1000, 1000));
-        } finally {
-            cache.close();
-        }
-    }
+    // put at capacity and replacement failures
 
     /**
      * Pins the documented replacement semantics against the default pool: replacing an existing key
@@ -196,7 +191,7 @@ class LocalCacheTest {
      * capacity rejection and without evicting an unrelated entry.
      */
     @Test
-    void putReplaceExistingKeyAtFullCapacitySucceedsWithoutEvictingOthers() {
+    void replacementInATwoEntryCacheCountsAWriteWithoutEviction() {
         final LocalCache<String, String> cache = new LocalCache<>(2, 0);
         try {
             assertTrue(cache.put("a", "1"));
@@ -209,6 +204,28 @@ class LocalCacheTest {
             assertEquals("2", cache.getOrNull("b"));
             assertEquals(0L, cache.stats().evictionCount());
             assertEquals(3L, cache.stats().putCount());
+        } finally {
+            cache.close();
+        }
+    }
+
+    /** Pins the documented rule that replacing an existing key in a full cache never evicts other entries. */
+    @Test
+    void replacementAtTheBatchEvictionThresholdRetainsEveryKey() {
+        final LocalCache<String, String> cache = new LocalCache<>(10, 0);
+        try {
+            for (int i = 0; i < 10; i++) {
+                assertTrue(cache.put("k" + i, "v" + i));
+            }
+
+            assertTrue(cache.put("k3", "replaced"));
+
+            assertEquals(10, cache.size());
+            assertEquals(0L, cache.stats().evictionCount());
+            assertEquals("replaced", cache.getOrNull("k3"));
+            for (int i = 0; i < 10; i++) {
+                assertTrue(cache.containsKey("k" + i));
+            }
         } finally {
             cache.close();
         }
@@ -247,23 +264,61 @@ class LocalCacheTest {
         }
     }
 
-    /** Pins the documented rule that replacing an existing key in a full cache never evicts other entries. */
+    /**
+     * Pins the replacement-failure semantics documented on {@link LocalCache#put(Object, Object, long, long)}
+     * and referenced by the {@link Cache#put(Object, Object)} contract: the pool detaches the previous
+     * mapping before admitting its replacement, so a replacement rejected by a memory limit leaves the
+     * key unmapped rather than keeping the old value. The detached entry is a replacement, not an eviction.
+     */
     @Test
-    void replacingAnExistingKeyInAFullCacheEvictsNothing() {
-        final LocalCache<String, String> cache = new LocalCache<>(10, 0);
+    void rejectedReplacementDropsThePreviousMapping() {
+        final KeyedObjectPool<String, PoolableAdapter<String>> pool = PoolFactory.createKeyedObjectPool(10, 0, EvictionPolicy.LAST_ACCESS_TIME, 100L,
+                (key, wrapper) -> wrapper.value().length());
+        final LocalCache<String, String> cache = new LocalCache<>(pool, 0L, 0L);
         try {
-            for (int i = 0; i < 10; i++) {
-                assertTrue(cache.put("k" + i, "v" + i));
-            }
+            assertTrue(cache.put("k", "small"));
+            assertFalse(cache.put("k", "x".repeat(101)), "a value larger than the whole memory limit is never admitted");
 
-            assertTrue(cache.put("k3", "replaced"));
+            assertNull(cache.getOrNull("k"));
+            assertFalse(cache.containsKey("k"));
+            assertEquals(0, cache.size());
 
-            assertEquals(10, cache.size());
-            assertEquals(0L, cache.stats().evictionCount());
-            assertEquals("replaced", cache.getOrNull("k3"));
-            for (int i = 0; i < 10; i++) {
-                assertTrue(cache.containsKey("k" + i));
-            }
+            final CacheStats stats = cache.stats();
+            assertEquals(1L, stats.putCount());
+            assertEquals(0L, stats.evictionCount());
+            assertEquals(100L, stats.maxMemory());
+            assertEquals(0L, stats.dataSize());
+        } finally {
+            cache.close();
+        }
+    }
+
+    // remove
+
+    @Test
+    void removeClearsTheDefaultMappingAndUpdatesSize() {
+        final LocalCache<String, String> cache = new LocalCache<>(100, 0);
+        try {
+            assertTrue(cache.put("a", "1"));
+            assertEquals("1", cache.getOrNull("a"));
+
+            cache.remove("a");
+            assertNull(cache.getOrNull("a"));
+            assertEquals(0, cache.size());
+        } finally {
+            cache.close();
+        }
+    }
+
+    // containsKey
+
+    @Test
+    void containsKeyReportsPresence() {
+        final LocalCache<String, String> cache = new LocalCache<>(100, 0);
+        try {
+            cache.put("a", "1");
+            assertTrue(cache.containsKey("a"));
+            assertFalse(cache.containsKey("missing"));
         } finally {
             cache.close();
         }
@@ -301,171 +356,6 @@ class LocalCacheTest {
             for (int i = 2; i < 10; i++) {
                 assertTrue(cache.containsKey("k" + i));
             }
-        } finally {
-            cache.close();
-        }
-    }
-
-    private static void awaitClockTick() {
-        final long now = System.currentTimeMillis();
-        com.landawn.abacus.TestSupport.awaitCondition("pool access timestamps to advance", () -> System.currentTimeMillis() > now);
-    }
-
-    /**
-     * Pins the replacement-failure semantics documented on {@link LocalCache#put(Object, Object, long, long)}
-     * and referenced by the {@link Cache#put(Object, Object)} contract: the pool detaches the previous
-     * mapping before admitting its replacement, so a replacement rejected by a memory limit leaves the
-     * key unmapped rather than keeping the old value. The detached entry is a replacement, not an eviction.
-     */
-    @Test
-    void rejectedReplacementDropsThePreviousMapping() {
-        final KeyedObjectPool<String, PoolableAdapter<String>> pool = PoolFactory.createKeyedObjectPool(10, 0, EvictionPolicy.LAST_ACCESS_TIME, 100L,
-                (key, wrapper) -> wrapper.value().length());
-        final LocalCache<String, String> cache = new LocalCache<>(pool, 0L, 0L);
-        try {
-            assertTrue(cache.put("k", "small"));
-            assertFalse(cache.put("k", "x".repeat(101)), "a value larger than the whole memory limit is never admitted");
-
-            assertNull(cache.getOrNull("k"));
-            assertFalse(cache.containsKey("k"));
-            assertEquals(0, cache.size());
-
-            final CacheStats stats = cache.stats();
-            assertEquals(1L, stats.putCount());
-            assertEquals(0L, stats.evictionCount());
-            assertEquals(100L, stats.maxMemory());
-            assertEquals(0L, stats.dataSize());
-        } finally {
-            cache.close();
-        }
-    }
-
-    @Test
-    void putWithNegativeTimesDoesNotThrow() {
-        final LocalCache<String, String> cache = new LocalCache<>(100, 0);
-        try {
-            final boolean stored = cache.put("k", "v", -1, -1);
-
-            assertTrue(stored);
-            assertEquals("v", cache.getOrNull("k"));
-        } finally {
-            cache.close();
-        }
-    }
-
-    @Test
-    void putWithPositiveTimesStillWorks() {
-        final LocalCache<String, String> cache = new LocalCache<>(100, 0);
-        try {
-            final boolean stored = cache.put("user:123", "John", 3600000, 1800000);
-
-            assertTrue(stored);
-            assertEquals("John", cache.getOrNull("user:123"));
-        } finally {
-            cache.close();
-        }
-    }
-
-    /**
-     * Regression test for the LocalCache.put(key, value, liveTime, maxIdleTime) bug.
-     *
-     * <p>The {@code Cache}/{@code LocalCache} contract explicitly documents that a {@code liveTime}
-     * or {@code maxIdleTime} of {@code 0} or negative means "no expiration" (see the Javadoc and
-     * the example {@code cache.put("config:app", configData, 0, 0)}).
-     *
-     * <p>Before the fix, {@code put} passed the raw values straight to
-     * {@code Poolable.wrap(value, liveTime, maxIdleTime)}, whose underlying {@code ActivityPrint}
-     * throws {@code IllegalArgumentException} when either value is not strictly positive. So the
-     * documented "permanent entry" use case threw instead of storing the entry.
-     */
-    @Test
-    void putWithZeroLiveTimeAndIdleTimeDoesNotThrow() {
-        final LocalCache<String, String> cache = new LocalCache<>(100, 0);
-        try {
-            // Documented "permanent entry" usage - must NOT throw and must store the value.
-            final boolean stored = cache.put("config:app", "configData", 0, 0);
-
-            assertTrue(stored);
-            assertEquals("configData", cache.getOrNull("config:app"));
-            assertTrue(cache.containsKey("config:app"));
-        } finally {
-            cache.close();
-        }
-    }
-
-    @Test
-    void putWithZeroLiveTimeButPositiveIdleTime() {
-        final LocalCache<String, String> cache = new LocalCache<>(100, 0);
-        try {
-            // No TTL, but a 5s idle timeout - must not throw.
-            final boolean stored = cache.put("temp:data", "data", 0, 5000);
-
-            assertTrue(stored);
-            assertEquals("data", cache.getOrNull("temp:data"));
-        } finally {
-            cache.close();
-        }
-    }
-
-    // Removals
-
-    @Test
-    void clearRemovesEntries() {
-        final LocalCache<String, String> cache = new LocalCache<>(100, 0);
-        try {
-            cache.put("a", "1");
-            cache.put("b", "2");
-            cache.clear();
-            assertEquals(0, cache.size());
-        } finally {
-            cache.close();
-        }
-    }
-
-    @Test
-    void defaultPutAndRemove() {
-        final LocalCache<String, String> cache = new LocalCache<>(100, 0);
-        try {
-            assertTrue(cache.put("a", "1"));
-            assertEquals("1", cache.getOrNull("a"));
-
-            cache.remove("a");
-            assertNull(cache.getOrNull("a"));
-            assertEquals(0, cache.size());
-        } finally {
-            cache.close();
-        }
-    }
-
-    @Test
-    void removeNullKeyThrowsIllegalArgumentException() {
-        final LocalCache<String, String> cache = new LocalCache<>(100, 0);
-        try {
-            assertThrows(IllegalArgumentException.class, () -> cache.remove(null));
-        } finally {
-            cache.close();
-        }
-    }
-
-    // Membership and views
-
-    @Test
-    void containsKeyNullKeyThrowsIllegalArgumentException() {
-        final LocalCache<String, String> cache = new LocalCache<>(100, 0);
-        try {
-            assertThrows(IllegalArgumentException.class, () -> cache.containsKey(null));
-        } finally {
-            cache.close();
-        }
-    }
-
-    @Test
-    void containsKeyReportsPresence() {
-        final LocalCache<String, String> cache = new LocalCache<>(100, 0);
-        try {
-            cache.put("a", "1");
-            assertTrue(cache.containsKey("a"));
-            assertFalse(cache.containsKey("missing"));
         } finally {
             cache.close();
         }
@@ -512,6 +402,24 @@ class LocalCacheTest {
         }
     }
 
+    // keySet and size
+
+    @Test
+    void keySetAndSizeReflectBothStoredEntries() {
+        final LocalCache<String, String> cache = new LocalCache<>(100, 0);
+        try {
+            cache.put("a", "1");
+            cache.put("b", "2");
+            assertEquals(2, cache.size());
+            final Set<String> keys = cache.keySet();
+            assertEquals(2, keys.size());
+            assertTrue(keys.contains("a"));
+            assertTrue(keys.contains("b"));
+        } finally {
+            cache.close();
+        }
+    }
+
     /** Pins the documented snapshot semantics of keySet() for the default pool, in both directions. */
     @Test
     void keySetIsADetachedSnapshot() {
@@ -535,23 +443,67 @@ class LocalCacheTest {
         }
     }
 
+    // clear
+
     @Test
-    void keySetAndSize() {
+    void clearRemovesEntries() {
         final LocalCache<String, String> cache = new LocalCache<>(100, 0);
         try {
             cache.put("a", "1");
             cache.put("b", "2");
-            assertEquals(2, cache.size());
-            final Set<String> keys = cache.keySet();
-            assertEquals(2, keys.size());
-            assertTrue(keys.contains("a"));
-            assertTrue(keys.contains("b"));
+            cache.clear();
+            assertEquals(0, cache.size());
         } finally {
             cache.close();
         }
     }
 
-    // Statistics
+    // stats
+
+    @Test
+    void statsReportsCounters() {
+        final LocalCache<String, String> cache = new LocalCache<>(100, 0);
+        try {
+            cache.put("a", "1");
+            cache.getOrNull("a");
+            cache.getOrNull("missing");
+            final CacheStats stats = cache.stats();
+            assertNotNull(stats);
+            assertEquals(100, stats.capacity());
+            assertEquals(1, stats.size());
+            assertEquals(1, stats.putCount());
+            assertEquals(2, stats.getCount());
+            assertEquals(1, stats.hitCount());
+            assertEquals(1, stats.missCount());
+            // Documented: the default pool tracks no memory, so both report the -1 sentinel.
+            assertEquals(-1L, stats.maxMemory());
+            assertEquals(-1L, stats.dataSize());
+        } finally {
+            cache.close();
+        }
+    }
+
+    @Test
+    void measuredPoolWithoutALimitReportsBytesAtAdmissionUntilTheNextPut() {
+        final KeyedObjectPool<String, PoolableAdapter<ByteBuffer>> pool = PoolFactory.createKeyedObjectPool(2, 0, EvictionPolicy.LAST_ACCESS_TIME, 0L,
+                (key, wrapper) -> wrapper.value().remaining());
+        final LocalCache<String, ByteBuffer> cache = new LocalCache<>(pool, 0L, 0L);
+        try {
+            final ByteBuffer value = ByteBuffer.allocate(8);
+            assertTrue(cache.put("k", value));
+            value.position(3);
+            assertSame(value, cache.getOrNull("k"));
+            assertEquals(-1, cache.stats().maxMemory());
+            assertEquals(8, cache.stats().dataSize());
+
+            assertTrue(cache.put("k", value));
+            assertEquals(5, cache.stats().dataSize());
+            cache.remove("k");
+            assertEquals(0, cache.stats().dataSize());
+        } finally {
+            cache.close();
+        }
+    }
 
     /**
      * Regression test for the stats() crash on drifted memory accounting.
@@ -590,103 +542,6 @@ class LocalCacheTest {
         }
     }
 
-    @Test
-    void measuredPoolWithoutALimitReportsBytesAtAdmissionUntilTheNextPut() {
-        final KeyedObjectPool<String, PoolableAdapter<ByteBuffer>> pool = PoolFactory.createKeyedObjectPool(2, 0, EvictionPolicy.LAST_ACCESS_TIME, 0L,
-                (key, wrapper) -> wrapper.value().remaining());
-        final LocalCache<String, ByteBuffer> cache = new LocalCache<>(pool, 0L, 0L);
-        try {
-            final ByteBuffer value = ByteBuffer.allocate(8);
-            assertTrue(cache.put("k", value));
-            value.position(3);
-            assertSame(value, cache.getOrNull("k"));
-            assertEquals(-1, cache.stats().maxMemory());
-            assertEquals(8, cache.stats().dataSize());
-
-            assertTrue(cache.put("k", value));
-            assertEquals(5, cache.stats().dataSize());
-            cache.remove("k");
-            assertEquals(0, cache.stats().dataSize());
-        } finally {
-            cache.close();
-        }
-    }
-
-    @Test
-    void statsReportsCounters() {
-        final LocalCache<String, String> cache = new LocalCache<>(100, 0);
-        try {
-            cache.put("a", "1");
-            cache.getOrNull("a");
-            cache.getOrNull("missing");
-            final com.landawn.abacus.cache.CacheStats stats = cache.stats();
-            assertNotNull(stats);
-            assertEquals(100, stats.capacity());
-            assertEquals(1, stats.size());
-            assertEquals(1, stats.putCount());
-            assertEquals(2, stats.getCount());
-            assertEquals(1, stats.hitCount());
-            assertEquals(1, stats.missCount());
-            // Documented: the default pool tracks no memory, so both report the -1 sentinel.
-            assertEquals(-1L, stats.maxMemory());
-            assertEquals(-1L, stats.dataSize());
-        } finally {
-            cache.close();
-        }
-    }
-
-    // Lifecycle
-
-    @Test
-    void isClosedReflectsLifecycle() {
-        final LocalCache<String, String> cache = new LocalCache<>(100, 0);
-        assertFalse(cache.isClosed());
-        cache.close();
-        assertTrue(cache.isClosed());
-        assertDoesNotThrow(cache::close, "close() is idempotent");
-        assertTrue(cache.isClosed());
-    }
-
-    /** Pins the documented ownership transfer: closing the cache closes the supplied pool. */
-    @Test
-    void closeClosesTheSuppliedPool() {
-        final KeyedObjectPool<String, PoolableAdapter<String>> pool = PoolFactory.createKeyedObjectPool(10, 0);
-        final LocalCache<String, String> cache = new LocalCache<>(pool, 0L, 0L);
-        cache.put("k", "v");
-
-        cache.close();
-
-        assertTrue(pool.isClosed());
-        assertThrows(IllegalStateException.class, pool::size);
-    }
-
-    /** Pins the documented rule that isClosed() also reports a supplied pool closed directly by its supplier. */
-    @Test
-    void closingTheSuppliedPoolDirectlyClosesTheCache() {
-        final KeyedObjectPool<String, PoolableAdapter<String>> pool = PoolFactory.createKeyedObjectPool(10, 0);
-        final LocalCache<String, String> cache = new LocalCache<>(pool, 0L, 0L);
-        cache.put("k", "v");
-
-        pool.close();
-
-        assertTrue(cache.isClosed());
-        assertThrows(IllegalStateException.class, () -> cache.getOrNull("k"));
-        assertThrows(IllegalStateException.class, () -> cache.setProperty("p", "v"));
-        assertDoesNotThrow(cache::close);
-    }
-
-    /** The state check runs before argument validation: a closed cache reports ISE even for a null key/value. */
-    @Test
-    void keyOperationsAfterCloseNullArgsThrowIllegalStateExceptionFirst() {
-        final LocalCache<String, String> cache = new LocalCache<>(100, 0);
-        cache.close();
-
-        assertThrows(IllegalStateException.class, () -> cache.getOrNull(null));
-        assertThrows(IllegalStateException.class, () -> cache.put(null, null, 1000, 1000));
-        assertThrows(IllegalStateException.class, () -> cache.remove(null));
-        assertThrows(IllegalStateException.class, () -> cache.containsKey(null));
-    }
-
     /**
      * stats() passes a valid pool snapshot through unchanged. Drifted memory accounting never reaches
      * it from a real pool, because PoolStats itself rejects it (the second half of this test pins that
@@ -712,6 +567,21 @@ class LocalCacheTest {
 
         assertThrows(IllegalArgumentException.class, () -> new PoolStats(100, 1, 2L, 3L, 2L, 1L, 0L, 1024L, -1L),
                 "a memory limit implies tracking, so -1 must be rejected");
+    }
+
+    // close and isClosed
+
+    /** Pins the documented ownership transfer: closing the cache closes the supplied pool. */
+    @Test
+    void closeClosesTheSuppliedPool() {
+        final KeyedObjectPool<String, PoolableAdapter<String>> pool = PoolFactory.createKeyedObjectPool(10, 0);
+        final LocalCache<String, String> cache = new LocalCache<>(pool, 0L, 0L);
+        cache.put("k", "v");
+
+        cache.close();
+
+        assertTrue(pool.isClosed());
+        assertThrows(IllegalStateException.class, pool::size);
     }
 
     @Test
@@ -904,40 +774,6 @@ class LocalCacheTest {
 
     @Test
     @SuppressWarnings("unchecked")
-    void allDataOperationsAfterCloseThrowEvenWithPermissiveCustomPool() {
-        final KeyedObjectPool<String, PoolableAdapter<String>> pool = mock(KeyedObjectPool.class);
-        final LocalCache<String, String> cache = new LocalCache<>(pool, 60_000L, 30_000L);
-        cache.close();
-
-        assertThrows(IllegalStateException.class, cache::keySet);
-        assertThrows(IllegalStateException.class, cache::size);
-        assertThrows(IllegalStateException.class, cache::clear);
-        assertThrows(IllegalStateException.class, cache::stats);
-        org.mockito.Mockito.verify(pool, org.mockito.Mockito.never()).keySet();
-        org.mockito.Mockito.verify(pool, org.mockito.Mockito.never()).size();
-        org.mockito.Mockito.verify(pool, org.mockito.Mockito.never()).clear();
-        org.mockito.Mockito.verify(pool, org.mockito.Mockito.never()).stats();
-    }
-
-    /** Every data operation documents and enforces {@code @throws IllegalStateException} after close. */
-    @Test
-    void operationsAfterCloseThrowIllegalStateException() {
-        final LocalCache<String, String> cache = new LocalCache<>(100, 0);
-        cache.put("k", "v");
-        cache.close();
-
-        assertThrows(IllegalStateException.class, () -> cache.getOrNull("k"));
-        assertThrows(IllegalStateException.class, () -> cache.put("k", "v2"));
-        assertThrows(IllegalStateException.class, () -> cache.remove("k"));
-        assertThrows(IllegalStateException.class, () -> cache.containsKey("k"));
-        assertThrows(IllegalStateException.class, cache::keySet);
-        assertThrows(IllegalStateException.class, cache::size);
-        assertThrows(IllegalStateException.class, cache::clear);
-        assertThrows(IllegalStateException.class, cache::stats);
-    }
-
-    @Test
-    @SuppressWarnings("unchecked")
     void operationsRejectedWhileCloseIsInProgress() throws Exception {
         final KeyedObjectPool<String, PoolableAdapter<String>> pool = mock(KeyedObjectPool.class);
         final java.util.concurrent.CountDownLatch closeEntered = new java.util.concurrent.CountDownLatch(1);
@@ -993,4 +829,81 @@ class LocalCacheTest {
         }
     }
 
+    /** The state check runs before argument validation: a closed cache reports ISE even for a null key/value. */
+    @Test
+    void keyOperationsAfterCloseNullArgsThrowIllegalStateExceptionFirst() {
+        final LocalCache<String, String> cache = new LocalCache<>(100, 0);
+        cache.close();
+
+        assertThrows(IllegalStateException.class, () -> cache.getOrNull(null));
+        assertThrows(IllegalStateException.class, () -> cache.put(null, null, 1000, 1000));
+        assertThrows(IllegalStateException.class, () -> cache.remove(null));
+        assertThrows(IllegalStateException.class, () -> cache.containsKey(null));
+    }
+
+    @Test
+    @SuppressWarnings("unchecked")
+    void allDataOperationsAfterCloseThrowEvenWithPermissiveCustomPool() {
+        final KeyedObjectPool<String, PoolableAdapter<String>> pool = mock(KeyedObjectPool.class);
+        final LocalCache<String, String> cache = new LocalCache<>(pool, 60_000L, 30_000L);
+        cache.close();
+
+        assertThrows(IllegalStateException.class, cache::keySet);
+        assertThrows(IllegalStateException.class, cache::size);
+        assertThrows(IllegalStateException.class, cache::clear);
+        assertThrows(IllegalStateException.class, cache::stats);
+        org.mockito.Mockito.verify(pool, org.mockito.Mockito.never()).keySet();
+        org.mockito.Mockito.verify(pool, org.mockito.Mockito.never()).size();
+        org.mockito.Mockito.verify(pool, org.mockito.Mockito.never()).clear();
+        org.mockito.Mockito.verify(pool, org.mockito.Mockito.never()).stats();
+    }
+
+    /** Every data operation documents and enforces {@code @throws IllegalStateException} after close. */
+    @Test
+    void operationsAfterCloseThrowIllegalStateException() {
+        final LocalCache<String, String> cache = new LocalCache<>(100, 0);
+        cache.put("k", "v");
+        cache.close();
+
+        assertThrows(IllegalStateException.class, () -> cache.getOrNull("k"));
+        assertThrows(IllegalStateException.class, () -> cache.put("k", "v2"));
+        assertThrows(IllegalStateException.class, () -> cache.remove("k"));
+        assertThrows(IllegalStateException.class, () -> cache.containsKey("k"));
+        assertThrows(IllegalStateException.class, cache::keySet);
+        assertThrows(IllegalStateException.class, cache::size);
+        assertThrows(IllegalStateException.class, cache::clear);
+        assertThrows(IllegalStateException.class, cache::stats);
+    }
+
+    @Test
+    void isClosedReflectsLifecycle() {
+        final LocalCache<String, String> cache = new LocalCache<>(100, 0);
+        assertFalse(cache.isClosed());
+        cache.close();
+        assertTrue(cache.isClosed());
+        assertDoesNotThrow(cache::close, "close() is idempotent");
+        assertTrue(cache.isClosed());
+    }
+
+    /** Pins the documented rule that isClosed() also reports a supplied pool closed directly by its supplier. */
+    @Test
+    void closingTheSuppliedPoolDirectlyClosesTheCache() {
+        final KeyedObjectPool<String, PoolableAdapter<String>> pool = PoolFactory.createKeyedObjectPool(10, 0);
+        final LocalCache<String, String> cache = new LocalCache<>(pool, 0L, 0L);
+        cache.put("k", "v");
+
+        pool.close();
+
+        assertTrue(cache.isClosed());
+        assertThrows(IllegalStateException.class, () -> cache.getOrNull("k"));
+        assertThrows(IllegalStateException.class, () -> cache.setProperty("p", "v"));
+        assertDoesNotThrow(cache::close);
+    }
+
+    // Timing helper
+
+    private static void awaitClockTick() {
+        final long now = System.currentTimeMillis();
+        com.landawn.abacus.TestSupport.awaitCondition("pool access timestamps to advance", () -> System.currentTimeMillis() > now);
+    }
 }

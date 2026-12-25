@@ -14,7 +14,7 @@ Surefire discovers unit tests by filename. No suite registration or base class i
 
 ## Unit tests and coverage
 
-See the [coverage results from the earlier suite cleanup](COVERAGE.md) for the historical comparison and the optional assertions-disabled allocator check. Generate a fresh report for the current checkout.
+See the [unit-test reorganization](TEST_REORGANIZATION.md) for the current scenario map and coverage comparison. The [earlier cleanup results](COVERAGE.md) also describe the optional assertions-disabled allocator check. Generate a fresh report for the current checkout.
 
 ```shell
 mvn test
@@ -104,7 +104,7 @@ Use `-Dcache.performance.capacityMb=64` to set each cache allocation. These valu
 ## Conventions for adding or changing tests
 
 - Match production packages. Use package-private test classes and methods, `*Test` for isolated unit tests, and lowerCamelCase method names describing behavior and conditions.
-- Keep fixture fields and lifecycle methods first, then named behavior groups in API order: construction/configuration, reads, writes/counters, removals, views/statistics, expiration/allocation, lifecycle/concurrency, compatibility, and validation, omitting groups that do not apply. Alphabetize test methods within each group and put helpers last. Use `@Nested` when a large suite needs named groups. Source ordering is for navigation; tests must not depend on execution order.
+- Keep fixtures and lifecycle methods together. Group tests by production class and follow the methods or behaviors in production source order. Keep related success, failure, and race cases together, with helpers at the end. Use `@Nested` for groups that share a fixture and descriptive `*ContractTest` classes for behavior shared across implementations. Tests must run independently of source order.
 - Keep assertions close to the operation they verify. Use `assertThrows`, exact outcomes and counters, and meaningful mock interaction checks. Avoid print-only checks and assertions that merely restate the setup.
 - Parameterize shared behavior and boundary values, with a separate reported invocation per case. Consolidate only genuinely equivalent scenarios; preserve backend-specific behavior and regression cases.
 - Give each case fresh mutable state. Close native caches, client mocks, managers, stores, and executors even after failure. Use `@TempDir` for disk state.
@@ -118,16 +118,19 @@ See [the implemented cleanup plan](TEST_CLEANUP_PLAN.md) for validation results 
 
 | Behavior | Owner |
 | --- | --- |
+| Shared cache lifecycle, worker reuse and in-memory entry operations | `CacheLifecycleContractTest`, `CacheWorkerPoolContractTest`, `InMemoryCacheContractTest` |
 | Common off-heap behavior and allocation boundaries | `OffHeapCacheContractTest`, parameterized over both backends |
-| Shared off-heap serialization, disk-store, promotion, expiry, and lifecycle regressions | Behavior groups in `AbstractOffHeapCacheTest` |
-| Optional-dependency startup, JSON fallback, one-sided callbacks, and background-task rejection | `OffHeapCacheInitializationTest`, with isolated static state |
+| Shared off-heap implementation | `AbstractOffHeapCacheTest` for construction, shutdown registration and native rollback. The [off-heap test map](TEST_REORGANIZATION.md#off-heap-tests) lists the focused suites. |
+| Optional dependencies, callbacks, background task rejection and fallback behavior | `OffHeapCacheInitializationTest`, `OffHeapCacheJsonFallbackTest`, `KryoFallbackTest` |
 | Native backend details and allocator regressions | `OffHeapCacheTest`, `ForeignMemoryOffHeapCacheTest`, `OffHeapAllocatorTest` |
-| Redis operations, batching, and routing | `AbstractJedisCacheClientTest`, `JRedisTest`, and `JRedisClusterTest`, plus live server checks in `JRedisIT` |
+| Redis construction, operations, batching and routing | `JedisClientConstructionContractTest`, `AbstractJedisCacheClientTest`, `JRedisTest`, and `JRedisClusterTest`, plus live server checks in `JRedisIT` |
+| Current and legacy write and removal methods | `DistributedCacheClientCompatibilityTest` |
 | Distributed cache operations and argument validation | `DistributedCacheTest`; breaker transitions and recovery races in `DistributedCacheCircuitBreakerTest` |
 | Provider-independent factory validation | `CacheFactoryTest.ProviderValidation`, with shared invalid-timeout and parameter-count matrices |
-| Memcached protocol, queueing, and futures | `SpyMemcachedTest`, `SpyMemcachedBatchTest`, and `SpyMemcachedFutureTest`, plus live server cases in `SpyMemcachedIT` |
+| Memcached protocol and queueing | `SpyMemcachedTest` and `SpyMemcachedBatchTest`, plus live server cases in `SpyMemcachedIT` |
+| Memcached waits, operation futures and flush futures | `SpyMemcachedFutureTest`, `SpyMemcachedOperationFutureContractTest` and `SpyMemcachedFlushFutureTest` |
 | Lock key validation, Unicode, and lifecycle | `com.landawn.abacus.util.MemcachedLockTest`; live leases in `MemcachedLockIT` |
-| Kryo registration compatibility, precision, and size limits | `CacheKryoTest` and `KryoTranscoderTest`. Tests that change application-wide registrations use `IsolatedCacheClassLoader` to keep other readers independent. |
+| Kryo registration compatibility, precision, size limits and foreign payloads | `CacheKryoTest`, `KryoTranscoderTest` and `KryoPayloadContractTest`. Tests that change application-wide registrations use `IsolatedCacheClassLoader` to keep other readers independent. |
 | Real disk persistence and promotion | `RocksDbIT` and `OffHeapCacheRocksDbIT` |
 
 The optional suite launcher selects unit classes by name, so tests do not need to extend `TestBase`. Duplicate `*UnitTest` classes and the print-only RocksDB example have been replaced by the consolidated suites and explicit integration tests above.
