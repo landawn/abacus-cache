@@ -48,8 +48,11 @@ import com.landawn.abacus.annotation.MayReturnNull;
  *     {@link #put(Object, byte[]) put} may return {@code false} for an ordinary, failure-atomic
  *     write rejection.</li>
  * <li>Interruption - if a store implemented in another JVM language throws an undeclared
- *     {@link InterruptedException} from {@code get} or {@code put}, the owning cache
- *     restores the caller's interrupt status and propagates the original exception.</li>
+ *     {@link InterruptedException} from {@code get}, {@code put}, or {@code close}, the owning cache
+ *     restores the caller's interrupt status and propagates the original exception (attaching it as
+ *     suppressed if an earlier {@code close} step already failed). An undeclared
+ *     {@link InterruptedException} from {@code remove} also restores the interrupt status while
+ *     following the normal removal-failure logging behavior.</li>
  * <li>Argument validation - the cache always passes non-null, already-validated keys and values, so
  *     implementations need not null-check arguments; behavior on a {@code null} key or value is left
  *     to the implementation.</li>

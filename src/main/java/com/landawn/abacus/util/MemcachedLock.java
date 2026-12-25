@@ -311,18 +311,20 @@ public class MemcachedLock<K, V> implements AutoCloseable {
      *                 absolute expiration exceeds Memcached's signed 32-bit field are rejected.
      * @return {@code true} if the lock was acquired or {@code false} if Memcached replied {@code NOT_STORED}.
      *         An unexpected reply raises an exception because the acquisition outcome is unknown.
-     * @throws IllegalStateException if this lock client has been closed or is being closed
+     * @throws IllegalStateException if this lock client has been closed or is being closed, or if the
+     *         underlying {@link SpyMemcached} client has been disconnected
      * @throws IllegalArgumentException if {@code target} is {@code null}; if the key derived from
-     *         {@code target} (via {@code toKey}) is {@code null}, contains an unpaired UTF-16 surrogate, or
+     *         {@code target} (via {@link #toKey(Object)}) is {@code null}, contains an unpaired UTF-16 surrogate, or
      *         is rejected by the memcached client — empty, longer than 250 bytes (UTF-8), or containing a
-     *         space, CR, LF, or NUL byte (the default {@code toKey} uses the target's string form verbatim,
+     *         space, CR, LF, or NUL byte (the default {@link #toKey(Object)} uses the target's string form verbatim,
      *         so composite targets whose string representation is JSON-like (maps, beans) typically need a
-     *         sanitizing {@code toKey} override); or if {@code liveTime} is not positive or cannot be
+     *         sanitizing {@link #toKey(Object)} override); or if {@code liveTime} is not positive or cannot be
      *         represented by Memcached's expiration field
-     * @throws RuntimeException if key conversion fails or the Memcached operation fails. A lost
-     *         reply leaves it unclear whether the server accepted the {@code add}. Skip the
-     *         protected work and allow any acquired lease to expire. An unconditional release
-     *         could delete another holder's lease.
+     * @throws RuntimeException if key conversion fails or the Memcached operation fails. Memcached
+     *         failures are wrapped in a {@code RuntimeException} whose cause is the exception raised
+     *         by the underlying client. A lost reply leaves it unclear whether the server accepted
+     *         the {@code add}. Skip the protected work and allow any acquired lease to expire. An
+     *         unconditional release could delete another holder's lease.
      * @see #tryLock(Object, Object, long)
      * @see #tryUnlock(Object)
      */
@@ -363,13 +365,14 @@ public class MemcachedLock<K, V> implements AutoCloseable {
      *                 rejected if its absolute expiration exceeds Memcached's signed 32-bit field)
      * @return {@code true} if the lock was acquired or {@code false} if Memcached replied {@code NOT_STORED}.
      *         An unexpected reply raises an exception because the acquisition outcome is unknown.
-     * @throws IllegalStateException if this lock client has been closed or is being closed
+     * @throws IllegalStateException if this lock client has been closed or is being closed, or if the
+     *         underlying {@link SpyMemcached} client has been disconnected
      * @throws IllegalArgumentException if {@code target} is {@code null}; if the key derived from
-     *         {@code target} (via {@code toKey}) is {@code null}, contains an unpaired UTF-16 surrogate, or
+     *         {@code target} (via {@link #toKey(Object)}) is {@code null}, contains an unpaired UTF-16 surrogate, or
      *         is rejected by the memcached client — empty, longer than 250 bytes (UTF-8), or containing a
-     *         space, CR, LF, or NUL byte (the default {@code toKey} uses the target's string form verbatim,
+     *         space, CR, LF, or NUL byte (the default {@link #toKey(Object)} uses the target's string form verbatim,
      *         so composite targets whose string representation is JSON-like (maps, beans) typically need a
-     *         sanitizing {@code toKey} override); if {@code liveTime} is not positive or cannot be
+     *         sanitizing {@link #toKey(Object)} override); if {@code liveTime} is not positive or cannot be
      *         represented by Memcached's expiration field; or if the client's transcoder rejects
      *         {@code value} before anything is sent (for example, spymemcached's default transcoder
      *         rejects a non-{@code Serializable} value, and either transcoder rejects an encoded form
@@ -446,11 +449,12 @@ public class MemcachedLock<K, V> implements AutoCloseable {
      * @param target the target resource whose lock status is to be checked (must not be null)
      * @return {@code true} if the server found the key, {@code false} if it reported a miss
      * @throws IllegalStateException if this lock client has been closed or is being closed, or if the
-     *         underlying {@link SpyMemcached} client refuses the read because its operation queue is
-     *         full or the calling thread is already interrupted on entry
+     *         underlying {@link SpyMemcached} client has been disconnected, refuses the read because its
+     *         operation queue remains full or the calling thread is interrupted before or while waiting
+     *         for queue space, or rejects an inconsistent server response
      * @throws IllegalArgumentException if {@code target} is {@code null}, or if the key derived from
-     *         {@code target} (via {@code toKey}) is {@code null}, contains an unpaired UTF-16 surrogate, or
-     *         is rejected by the memcached client (empty, longer than 250 bytes, or containing a space,
+     *         {@code target} (via {@link #toKey(Object)}) is {@code null}, contains an unpaired UTF-16 surrogate, or
+     *         is rejected by the memcached client (empty, longer than 250 bytes (UTF-8), or containing a space,
      *         CR, LF, or NUL byte)
      * @throws RuntimeException if key conversion or the Memcached read fails
      * @see #tryLock(Object, long)
@@ -488,11 +492,13 @@ public class MemcachedLock<K, V> implements AutoCloseable {
      * @return the value associated with the lock, or {@code null} for a missing lease,
      *         an empty byte array or metadata that the transcoder decodes as {@code null}
      * @throws IllegalStateException if this lock client has been closed or is being closed, or if the
-     *         underlying {@link SpyMemcached} client refuses the read because its operation queue is
-     *         full or the calling thread is already interrupted on entry
+     *         underlying {@link SpyMemcached} client has been disconnected, refuses the read because its
+     *         operation queue remains full or the calling thread is interrupted before or while waiting
+     *         for queue space, rejects an inconsistent server response, or rejects a stored payload
+     *         whose decoder threw {@link IllegalArgumentException}
      * @throws IllegalArgumentException if {@code target} is {@code null}, or if the key derived from
-     *         {@code target} (via {@code toKey}) is {@code null}, contains an unpaired UTF-16 surrogate, or
-     *         is rejected by the memcached client (empty, longer than 250 bytes, or containing a space,
+     *         {@code target} (via {@link #toKey(Object)}) is {@code null}, contains an unpaired UTF-16 surrogate, or
+     *         is rejected by the memcached client (empty, longer than 250 bytes (UTF-8), or containing a space,
      *         CR, LF, or NUL byte)
      * @throws RuntimeException if key conversion fails, or if the Memcached read or value decoding fails
      * @see #tryLock(Object, Object, long)
@@ -542,12 +548,15 @@ public class MemcachedLock<K, V> implements AutoCloseable {
      *         which client originally acquired the lock), {@code false} if no entry existed
      *         (e.g., the lock had already expired or was never acquired). Only a {@code NOT_FOUND} reply
      *         confirms absence. An unexpected reply raises an exception.
-     * @throws IllegalStateException if this lock client has been closed or is being closed
+     * @throws IllegalStateException if this lock client has been closed or is being closed, or if the
+     *         underlying {@link SpyMemcached} client has been disconnected
      * @throws IllegalArgumentException if {@code target} is {@code null}, or if the key derived from
-     *         {@code target} (via {@code toKey}) is {@code null}, contains an unpaired UTF-16 surrogate, or
-     *         is rejected by the memcached client (empty, longer than 250 bytes, or containing a space,
+     *         {@code target} (via {@link #toKey(Object)}) is {@code null}, contains an unpaired UTF-16 surrogate, or
+     *         is rejected by the memcached client (empty, longer than 250 bytes (UTF-8), or containing a space,
      *         CR, LF, or NUL byte)
-     * @throws RuntimeException if key conversion fails, or if the Memcached deletion fails
+     * @throws RuntimeException if key conversion fails, or if the Memcached deletion fails. Memcached
+     *         failures are wrapped in a {@code RuntimeException} whose cause is the exception raised
+     *         by the underlying client.
      * @see #unlockQuietly(Object)
      * @see #tryLock(Object, long)
      * @see #tryLock(Object, Object, long)
@@ -590,8 +599,8 @@ public class MemcachedLock<K, V> implements AutoCloseable {
      * @return {@code true} if the server confirmed deletion, {@code false} for an absent key,
      *         a closed client or an unconfirmed delete
      * @throws IllegalArgumentException if {@code target} is {@code null}, or if the key derived from
-     *         {@code target} (via {@code toKey}) is {@code null}, contains an unpaired UTF-16 surrogate, or
-     *         is rejected by the memcached client (empty, longer than 250 bytes, or containing a space,
+     *         {@code target} (via {@link #toKey(Object)}) is {@code null}, contains an unpaired UTF-16 surrogate, or
+     *         is rejected by the memcached client (empty, longer than 250 bytes (UTF-8), or containing a space,
      *         CR, LF, or NUL byte). The key is validated eagerly, so this is
      *         thrown even when the lock client has already been closed - a deterministic programming
      *         error is never downgraded to the quiet {@code false}
@@ -690,7 +699,10 @@ public class MemcachedLock<K, V> implements AutoCloseable {
     }
 
     private boolean isShutdownFailure(final Exception e) {
-        if (!isClosed || !(e instanceof IllegalStateException)) {
+        // Also recognize direct disconnection via client().disconnect(): isLocked() and get()
+        // propagate that IllegalStateException unwrapped, and tryLock() must not log an
+        // indeterminate-acquisition warning when the client rejected the call before dispatch.
+        if ((!isClosed && !mc.isDisconnected()) || !(e instanceof IllegalStateException)) {
             return false;
         }
         // Match only the two lifecycle refusals emitted by SpyMemcached and its driver.

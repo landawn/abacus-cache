@@ -332,7 +332,7 @@ public class CaffeineCache<K, V> extends AbstractCache<K, V> {
      * @return the previous value associated with {@code key}, or {@code null} if there was no mapping
      * @throws IllegalStateException if the cache has been closed, or (when {@code invalidateOnClose}
      *         is {@code true}) if the wrapper observes a concurrent {@link #close()} after inserting the value
-     * @throws IllegalArgumentException if {@code key} or {@code value} is {@code null}
+     * @throws IllegalArgumentException if {@code key} or {@code value} is {@code null}, or the configured weigher returns a negative weight
      * @throws RuntimeException if a configured ticker, weigher, or expiry callback fails
      */
     @MayReturnNull
@@ -438,7 +438,7 @@ public class CaffeineCache<K, V> extends AbstractCache<K, V> {
      * @return the previous value associated with {@code key}, or {@code null} if there was no mapping
      * @throws IllegalStateException if the cache has been closed, or (when {@code invalidateOnClose}
      *         is {@code true}) if the wrapper observes a concurrent {@link #close()} after replacing the value
-     * @throws IllegalArgumentException if {@code key} or {@code value} is {@code null}
+     * @throws IllegalArgumentException if {@code key} or {@code value} is {@code null}, or the configured weigher returns a negative weight
      * @throws RuntimeException if a configured ticker, weigher, or expiry callback fails
      */
     @MayReturnNull
@@ -480,7 +480,7 @@ public class CaffeineCache<K, V> extends AbstractCache<K, V> {
      * @return {@code true} if the value was replaced, {@code false} otherwise
      * @throws IllegalStateException if the cache has been closed, or (when {@code invalidateOnClose}
      *         is {@code true}) if the wrapper observes a concurrent {@link #close()} after replacing the value
-     * @throws IllegalArgumentException if {@code key}, {@code oldValue}, or {@code newValue} is {@code null}
+     * @throws IllegalArgumentException if {@code key}, {@code oldValue}, or {@code newValue} is {@code null}, or the configured weigher returns a negative weight
      * @throws RuntimeException if a configured ticker, weigher, or expiry callback fails
      */
     public boolean replace(final K key, final V oldValue, final V newValue) throws IllegalStateException, IllegalArgumentException, RuntimeException {
@@ -549,7 +549,7 @@ public class CaffeineCache<K, V> extends AbstractCache<K, V> {
      * @param entries the key-value pairs to store (must not be {@code null} and must not contain {@code null} keys or values)
      * @throws IllegalStateException if the cache has been closed, or (when {@code invalidateOnClose}
      *         is {@code true}) if the wrapper observes a concurrent {@link #close()} before or after an individual write
-     * @throws IllegalArgumentException if {@code entries} is {@code null} or contains a {@code null} key or value
+     * @throws IllegalArgumentException if {@code entries} is {@code null} or contains a {@code null} key or value, or the configured weigher returns a negative weight
      * @throws RuntimeException if a configured ticker, weigher, or expiry callback fails
      */
     public void putAll(final Map<? extends K, ? extends V> entries) throws IllegalStateException, IllegalArgumentException, RuntimeException {
@@ -804,7 +804,8 @@ public class CaffeineCache<K, V> extends AbstractCache<K, V> {
      * was built with {@code recordStats()} (otherwise they are zero). {@code putCount} is tracked by
      * this wrapper. Because the Caffeine counters (and {@code size}) belong to the supplied cache, they
      * also reflect activity performed directly on it or through other wrappers, whereas
-     * {@code putCount} counts only successful puts made through this wrapper.
+     * {@code putCount} counts only successful writes ({@code put}, {@code putAll}, and mutating
+     * {@code putIfAbsent}/{@code replace} calls) made through this wrapper.
      * {@code capacity} is the Caffeine eviction maximum when an eviction bound is configured
      * — the maximum entry count for a size-bounded cache, or the maximum total weight for a weight-bounded
      * cache (a weight, not an entry count) — clamped to {@link Integer#MAX_VALUE} when the configured
@@ -886,6 +887,9 @@ public class CaffeineCache<K, V> extends AbstractCache<K, V> {
      * ensure visibility across threads.
      *
      * <p><b>Thread Safety:</b> This method is thread-safe due to the {@code volatile} delegate reference.
+     *
+     * <p>Note: {@link #keySet()} does not call this method because it always throws
+     * {@link UnsupportedOperationException} regardless of whether the cache is open.
      *
      * @throws IllegalStateException if the cache has been closed via {@link #close()}
      */

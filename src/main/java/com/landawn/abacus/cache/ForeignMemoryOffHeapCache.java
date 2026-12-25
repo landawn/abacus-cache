@@ -175,7 +175,8 @@ import lombok.experimental.Accessors;
  * fails for a value that could fit in an empty cache and disk fallback is unavailable or
  * declines the write, the put normally returns {@code false}. It may also request asynchronous
  * eviction, even with periodic maintenance disabled. If the shared executor rejects that
- * request, the put throws {@link RejectedExecutionException}. A disk fallback write that throws
+ * request, the put throws {@link RejectedExecutionException} (or {@link IllegalStateException}
+ * if the shared async executor was shut down). A disk fallback write that throws
  * also requests eviction. Its exception stays primary and retains the first scheduling failure
  * of each type as a suppressed exception. Failures after a successful disk write do not request
  * eviction. A pass removes expired memory entries first, then selects the least recently accessed
@@ -358,7 +359,8 @@ public class ForeignMemoryOffHeapCache<K, V> extends AbstractOffHeapCache<K, V> 
      *                   complete serialized form to the provided {@link ByteArrayOutputStream}.
      * @param deserializer custom deserializer for converting bytes back to values, or {@code null} for default
      *                     deserialization (Kryo if available, otherwise JSON). The function receives the byte
-     *                     array and value {@link Type}, and must return the deserialized value.
+     *                     array and value {@link Type}, and must return a non-{@code null} deserialized value
+     *                     (returning {@code null} fails reads with {@link IllegalStateException}).
      * @param offHeapStore optional disk store for spillover when memory is full, or {@code null} for a memory-only
      *                     cache. When configured, values that don't fit in memory can be stored to disk instead
      *                     of being rejected.
@@ -403,14 +405,14 @@ public class ForeignMemoryOffHeapCache<K, V> extends AbstractOffHeapCache<K, V> 
      * This reduces GC pressure but requires explicit release via {@link #deallocate()} to avoid leaks.
      *
      * <p><b>Construction cost:</b> {@link Arena#allocate(long, long)} returns zero-initialized memory
-     * aligned to {@link #MIN_BLOCK_SIZE} (64 bytes): the JDK writes zeros over the entire region before
+     * aligned to {@code MIN_BLOCK_SIZE} (64 bytes): the JDK writes zeros over the entire region before
      * this method returns. Construction time therefore grows linearly with the capacity, and every page
      * of the region is touched up front, which normally makes the whole capacity resident in physical
      * memory immediately. {@link OffHeapCache} leaves its region uninitialized instead, so its untouched
      * pages typically become resident only as slots are first written.
      *
-     * @param capacityInBytes the number of bytes to allocate. Must be positive. Through normal
-     *                        construction this is always a multiple of {@code SEGMENT_SIZE} (1,048,576 bytes).
+     * @param capacityInBytes the number of bytes to allocate. Must be non-negative. Through normal
+     *                        construction this is always positive and a multiple of {@code SEGMENT_SIZE} (1,048,576 bytes).
      * @return the base address of the allocated {@link MemorySegment}, as reported by
      *         {@link MemorySegment#address()}. It is recorded as the base address from which
      *         {@link #copyToMemory} and {@link #copyFromMemory} derive a relative offset into the segment.
@@ -470,6 +472,7 @@ public class ForeignMemoryOffHeapCache<K, V> extends AbstractOffHeapCache<K, V> 
      * accessed. All cache operations should be stopped before calling this method. Closing the
      * arena releases all memory associated with it and makes the {@link MemorySegment} inaccessible;
      * any subsequent attempt to access the segment will result in an {@link IllegalStateException}.
+     * If the native region has never been allocated, this method is a harmless no-op.
      *
      * @throws IllegalStateException if the arena has already been closed or cannot be closed because
      *         its memory is currently acquired by another operation
@@ -636,7 +639,9 @@ public class ForeignMemoryOffHeapCache<K, V> extends AbstractOffHeapCache<K, V> 
      * Exposes all cache parameters, including capacity, eviction policies, serialization, and
      * disk spillover options. All setters return this builder instance to allow method chaining.
      *
-     * <p>Callback setters reject null immediately. Numeric options are validated by {@link #build()}. Lombok's
+     * <p>Functional callback setters ({@code serializer}, {@code deserializer},
+     * {@code testerForLoadingItemFromDiskToMemory}, and {@code storeSelector}) reject {@code null}
+     * immediately; {@link #offHeapStore(OffHeapStore)} accepts {@code null} for memory-only mode. Numeric options are validated by {@link #build()}. Lombok's
      * {@code @Data} and {@code @Accessors(chain = true, fluent = true)} generate the fluent getters (and
      * {@code equals}/{@code hashCode}/{@code toString}), while all fluent setters are declared explicitly.
      * All fields have sensible defaults (except {@code capacityInMB}) and can be overridden before calling
@@ -724,7 +729,6 @@ public class ForeignMemoryOffHeapCache<K, V> extends AbstractOffHeapCache<K, V> 
          *        .defaultLiveTime(3600000);                                  // mutates builder in place; result is the same builder reference
          * ForeignMemoryOffHeapCache<String, Data> cache = builder.build();   // allocates native memory for an application-scoped cache
          * }</pre>
-         *
          */
         public Builder() {
             // Default constructor with default values

@@ -7,6 +7,7 @@ package com.landawn.abacus.cache;
 import static com.landawn.abacus.TestSupport.awaitCondition;
 import static com.landawn.abacus.cache.OffHeapTestStores.newRemoveFailingStore;
 import static com.landawn.abacus.cache.OffHeapTestSupport.entriesOf;
+import static com.landawn.abacus.cache.OffHeapTestSupport.failNextWarningQueue;
 import static com.landawn.abacus.cache.OffHeapTestSupport.installFailingReclamation;
 import static com.landawn.abacus.cache.OffHeapTestSupport.lifecycleLockOf;
 import static com.landawn.abacus.cache.OffHeapTestSupport.putToDiskMethod;
@@ -48,6 +49,7 @@ import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.function.Executable;
 import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.ValueSource;
+import org.mockito.MockedStatic;
 import org.mockito.Mockito;
 import org.mockito.stubbing.Answer;
 
@@ -460,6 +462,158 @@ class OffHeapCacheCleanupWarningTest {
             assertFalse(cache.containsKey("k"));
             cache.clear();
             verify(store, times(2)).remove("k");
+        } finally {
+            cache.close();
+        }
+    }
+
+    @Test
+    @SuppressWarnings("unchecked")
+    void clearAttachesLoggerErrorToThrowableEscapingOutsideCollect() {
+        final Logger logger = mock(Logger.class);
+        final OffHeapStore<Object> store = mock(OffHeapStore.class);
+        when(store.put(any(), any(byte[].class))).thenReturn(true);
+        when(store.remove(any())).thenThrow(new IllegalStateException("offline")).thenReturn(true);
+        final AssertionError diagnostic = new AssertionError("appender failed");
+        doThrow(diagnostic).when(logger).warn(anyString(), any(Throwable.class));
+
+        final HeapOffHeapCache cache = new HeapOffHeapCache(logger, store);
+        try {
+            assertTrue(cache.put("k", new byte[] { 1 }));
+            final OutOfMemoryError escapedOom = new OutOfMemoryError("allocation failed between cleanup steps");
+            final AtomicInteger collectCalls = new AtomicInteger();
+            try (MockedStatic<CacheCleanup> cleanup = Mockito.mockStatic(CacheCleanup.class, Mockito.CALLS_REAL_METHODS)) {
+                cleanup.when(() -> CacheCleanup.collect(any(), any())).thenAnswer(invocation -> {
+                    if (collectCalls.incrementAndGet() == 2) {
+                        throw escapedOom;
+                    }
+                    return invocation.callRealMethod();
+                });
+
+                assertSame(escapedOom, assertThrows(OutOfMemoryError.class, cache::clear));
+                assertArrayEquals(new Throwable[] { diagnostic }, escapedOom.getSuppressed());
+            }
+        } finally {
+            cache.close();
+        }
+    }
+
+    /** Interruptible I/O fails while the thread's interrupt status is set, so restore the status only after the last removal. */
+    @ParameterizedTest
+    @ValueSource(strings = { "clear", "maintenance" })
+    @SuppressWarnings("unchecked")
+    void interruptedRemovalDoesNotFailTheRemainingRemovals(final String operation) throws Exception {
+        final OffHeapStore<Object> store = mock(OffHeapStore.class);
+        when(store.put(any(), any(byte[].class))).thenReturn(true);
+        final List<Object> interruptedKeys = new ArrayList<>();
+        final List<Object> removedKeys = new ArrayList<>();
+        when(store.remove(any())).thenAnswer(call -> {
+            assertFalse(Thread.currentThread().isInterrupted(), "a later removal ran with the interrupt status set");
+            if (interruptedKeys.isEmpty()) {
+                interruptedKeys.add(call.getArgument(0));
+                throw new InterruptedException("interrupted removal");
+            }
+            removedKeys.add(call.getArgument(0));
+            return true;
+        });
+        final HeapOffHeapCache cache = new HeapOffHeapCache(mock(Logger.class), store);
+        try {
+            for (int i = 0; i < 5; i++) {
+                assertTrue(cache.put("k" + i, new byte[] { 1 }, 60_000L, 0L));
+            }
+            Thread.interrupted();
+            if ("clear".equals(operation)) {
+                cache.clear();
+            } else {
+                entriesOf(cache).values().forEach(entry -> setActivityTime(entry.activityPrint, "createdTime", 0L));
+                runMaintenance(cache);
+            }
+            assertTrue(Thread.interrupted(), "the store's interruption must reach the caller");
+            assertEquals(0, cache.size());
+            assertEquals(4, removedKeys.size());
+
+            // Only the interrupted removal is left for the next clear().
+            cache.clear();
+            assertEquals(5, removedKeys.size());
+            assertEquals(interruptedKeys.getFirst(), removedKeys.getLast());
+        } finally {
+            Thread.interrupted();
+            cache.close();
+        }
+    }
+
+    @ParameterizedTest
+    @ValueSource(strings = { "remove", "clear", "replace" })
+    void interruptedRemovalSurvivesFailureToQueueWarning(final String operation) throws Exception {
+        final OffHeapStore<Object> store = mock(OffHeapStore.class);
+        when(store.put(any(), any(byte[].class))).thenReturn(true);
+        when(store.remove("k")).thenAnswer(_ -> {
+            throw new InterruptedException("interrupted removal");
+        }).thenReturn(true);
+        final HeapOffHeapCache cache = new HeapOffHeapCache(mock(Logger.class), store, (_, _, size) -> size == 1 ? 2 : 1);
+        try {
+            assertTrue(cache.put("k", new byte[] { 1 }));
+            final OutOfMemoryError warningOom = new OutOfMemoryError("cannot allocate warning");
+            Thread.interrupted();
+            failNextWarningQueue(cache, warningOom);
+            assertSame(warningOom, assertThrows(OutOfMemoryError.class, () -> {
+                switch (operation) {
+                    case "remove" -> cache.remove("k");
+                    case "clear" -> cache.clear();
+                    case "replace" -> cache.put("k", new byte[] { 2, 3 });
+                    default -> throw new AssertionError(operation);
+                }
+            }));
+            assertTrue(Thread.interrupted(), "the warning allocation failure must not swallow the store interruption");
+            cache.clear();
+            verify(store, times(2)).remove("k");
+        } finally {
+            Thread.interrupted();
+            cache.close();
+        }
+    }
+
+    @Test
+    void failedDiskOverwritePreservesDeferredFailureWhenQueueingWarningThrowsOutOfMemoryError() throws Exception {
+        final Logger logger = mock(Logger.class);
+        final Map<String, byte[]> backing = new ConcurrentHashMap<>();
+        final IllegalStateException removalFailure = new IllegalStateException("try again");
+        final AtomicInteger failingRemoves = new AtomicInteger(1);
+        final OffHeapStore<String> store = newRemoveFailingStore(backing, failingRemoves, removalFailure);
+        final OutOfMemoryError warningOom = new OutOfMemoryError("cannot allocate cleanupWarnings map");
+        final AtomicReference<Runnable> insidePut = new AtomicReference<>(() -> {
+        });
+        final PromotionCopyOffHeapCache cache = new PromotionCopyOffHeapCache(store, (key, value, size) -> {
+            insidePut.get().run();
+            return 2;
+        }, logger);
+        try {
+            assertTrue(cache.put("k", new byte[] { 1 }));
+            final Method putToDisk = putToDiskMethod();
+            insidePut.set(() -> {
+                try (MockedStatic<CacheCleanup> cleanup = Mockito.mockStatic(CacheCleanup.class, Mockito.CALLS_REAL_METHODS)) {
+                    // After free(), even allocating a capturing lambda for collect() could fail
+                    // before the collector starts. The warning must be guarded directly.
+                    cleanup.when(() -> CacheCleanup.collect(any(), any())).thenAnswer(invocation -> {
+                        if (failingRemoves.get() == 0) {
+                            throw new OutOfMemoryError("cannot create another cleanup step");
+                        }
+                        return invocation.callRealMethod();
+                    });
+                    try {
+                        failNextWarningQueue(cache, warningOom);
+                        putToDisk.invoke(cache, "k", Type.of(byte[].class), new byte[] { 2 }, 0L, 60_000L, true);
+                    } catch (final InvocationTargetException e) {
+                        throw (IllegalArgumentException) e.getCause();
+                    } catch (final ReflectiveOperationException e) {
+                        throw new AssertionError(e);
+                    }
+                }
+            });
+
+            final IllegalArgumentException primary = assertThrows(IllegalArgumentException.class, () -> cache.put("outer", new byte[] { 3 }));
+            assertArrayEquals(new Throwable[] { warningOom }, primary.getSuppressed());
+            assertNull(cache.getOrNull("k"));
         } finally {
             cache.close();
         }

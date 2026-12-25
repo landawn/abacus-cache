@@ -416,6 +416,32 @@ class MemcachedLockTest {
         }
     }
 
+    @ParameterizedTest
+    @ValueSource(strings = { "This Memcached client has been disconnected", "Shutting down" })
+    @ResourceLock(LogCapture.RESOURCE)
+    void directClientDisconnectPropagatesShutdownIllegalStateUnwrapped(final String message) {
+        try (LogCapture logs = new LogCapture(MemcachedLock.class, Level.WARN);
+             MemcachedLock<String, String> lock = new MemcachedLock<>(SERVER_URL)) {
+            final SpyMemcached<String> delegate = lock.client();
+            final IllegalStateException disconnected = new IllegalStateException(message);
+            when(delegate.isDisconnected()).thenReturn(true);
+            when(delegate.add("k", "holder", 1_000L)).thenThrow(disconnected);
+            when(delegate.remove("k")).thenThrow(disconnected);
+
+            assertSame(disconnected, assertThrows(IllegalStateException.class, () -> lock.tryLock("k", "holder", 1_000L)));
+            assertSame(disconnected, assertThrows(IllegalStateException.class, () -> lock.tryUnlock("k")));
+            assertTrue(logs.messages().isEmpty(), "direct disconnect must not log indeterminate-state warnings");
+            assertFalse(lock.unlockQuietly("k"));
+
+            // Operational IllegalStateExceptions still wrap even when the client is disconnected.
+            final IllegalStateException operational = new IllegalStateException("queue full");
+            doThrow(operational).when(delegate).add("k", "holder", 1_000L);
+            final RuntimeException wrapped = assertThrows(RuntimeException.class, () -> lock.tryLock("k", "holder", 1_000L));
+            assertEquals(RuntimeException.class, wrapped.getClass());
+            assertSame(operational, wrapped.getCause());
+        }
+    }
+
     // Acquisition and release diagnostics
 
     @ParameterizedTest

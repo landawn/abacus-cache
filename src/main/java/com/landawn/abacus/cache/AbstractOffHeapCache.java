@@ -133,7 +133,8 @@ import com.landawn.abacus.util.function.TriPredicate;
  * </ul>
  *
  * <p><b>Expiration.</b> Each entry carries an {@link ActivityPrint} with its TTL and idle timeout
- * ({@code <= 0} means "no limit" per the {@link Cache} contract). Expiry is enforced lazily on
+ * (non-positive put arguments mean "no limit" per the {@link Cache} contract and are stored as
+ * {@link Long#MAX_VALUE}). Expiry is enforced lazily on
  * access and, when {@code evictDelay > 0}, by a periodic maintenance pass that also reclaims
  * empty segments.
  *
@@ -158,8 +159,8 @@ import com.landawn.abacus.util.function.TriPredicate;
  * {@link OffHeapStore#put} contract guarantees the prior bytes are unchanged on failure). Reads
  * may optionally be promoted back into memory via the configured
  * {@code testerForLoadingItemFromDiskToMemory}, except values the {@code storeSelector} routed
- * disk-only ({@code 2}) when they were put: those always stay on disk (the routing decision is
- * recorded with the entry, so the selector is not called again on reads). Promotion preserves the entry's original TTL
+ * disk-only ({@code 2}) when they were put or values too large to fit in the native region: those
+ * always stay on disk (the routing decision is recorded with the entry, so the selector is not called again on reads). Promotion preserves the entry's original TTL
  * deadline, latest access time, idle limit, and access count. If either expiration limit is
  * exceeded while promotion is copying the bytes, the copy is discarded.
  * If deleting a retired entry's bytes fails, the cache retains its key for cleanup on
@@ -867,11 +868,10 @@ abstract class AbstractOffHeapCache<K, V> extends AbstractCache<K, V> {
     /** Size of {@link #orphanedStoreKeys} at which the next high-water warning is logged. */
     private int orphanedStoreKeysWarnAt = ORPHANED_STORE_KEYS_WARN_THRESHOLD;
     /**
-     * Keys drained by clear() retries that are still running, and so may yet be recorded again;
-     * concurrent clear() calls (they share the lifecycle read lock)
-     * must not take a momentarily empty set for "all removed".
+     * Count batches, as a retry may drop keys reclaimed by newer disk entries. Concurrent
+     * clear() calls share the lifecycle read lock and must not mistake a drained set for full recovery.
      */
-    private int orphanedStoreKeysInRetry;
+    private int orphanRetriesInProgress;
 
     /**
      * Close() takes the write side while operations touching native memory or the store hold the
@@ -1009,8 +1009,8 @@ abstract class AbstractOffHeapCache<K, V> extends AbstractCache<K, V> {
      * native region, prepares the segment allocator, schedules the periodic maintenance pass
      * (expiry sweep + empty-segment reclamation) when {@code evictDelay > 0}, and registers a JVM
      * shutdown hook that closes the cache. If any initialization step after the native allocation
-     * fails, everything acquired so far (native memory, scheduled task, the supplied store) is
-     * released before the failure propagates.
+     * fails, everything acquired so far (native memory, shutdown hook, scheduled task, the supplied
+     * store) is released before the failure propagates.
      *
      * @param capacityInMB the total off-heap capacity in megabytes; must be positive
      * @param maxBlockSize the maximum single-slot size in bytes, in {@code [1024, SEGMENT_SIZE]};
@@ -1032,7 +1032,8 @@ abstract class AbstractOffHeapCache<K, V> extends AbstractCache<K, V> {
      *                                             promoted back into memory; receives the entry's
      *                                             live {@link ActivityPrint}, its serialized size,
      *                                             and the store-read time in milliseconds; never
-     *                                             consulted for values routed disk-only
+     *                                             consulted for values routed disk-only or values
+     *                                             too large to fit in the native region
      * @param storeSelector optional per-put routing function returning 0 (memory, disk fallback),
      *                      1 (memory only), or 2 (disk only); a disk-only value is never promoted
      *                      into memory afterwards
@@ -1134,7 +1135,10 @@ abstract class AbstractOffHeapCache<K, V> extends AbstractCache<K, V> {
                 lifecycleLock.writeLock().lock();
                 try {
                     if (closed) {
-                        future.cancel(true);
+                        // Holding lifecycleLock.writeLock() with closed == true guarantees no pass
+                        // can enter the cache; match cancelMaintenance() by not interrupting the
+                        // shared scheduler worker if it is already exiting or logging.
+                        future.cancel(false);
                     } else {
                         maintenanceFuture = future;
                     }
@@ -1175,14 +1179,24 @@ abstract class AbstractOffHeapCache<K, V> extends AbstractCache<K, V> {
             lifecycleLock.readLock().lock();
             try {
                 if (!closed) {
-                    if (underPressure) {
-                        // Expired memory entries count toward the eviction target. Leave
-                        // expired disk entries for maintenance because they free no native memory.
-                        evictLeastRecentlyAccessed(sweepExpiredEntries(true));
-                    } else {
-                        sweepExpiredEntries(false);
+                    try {
+                        if (underPressure) {
+                            // Expired memory entries count toward the eviction target. Leave
+                            // expired disk entries for maintenance because they free no native memory.
+                            evictLeastRecentlyAccessed(sweepExpiredEntries(true));
+                        } else {
+                            sweepExpiredEntries(false);
+                        }
+                    } catch (final Throwable e) {
+                        failure = e;
                     }
-                    reclaimEmptySegments();
+                    // Still reclaim any segments emptied before a sweep/eviction failure (e.g. OOM
+                    // building eviction candidate arrays); reclamation is allocation-free.
+                    try {
+                        reclaimEmptySegments();
+                    } catch (final Throwable e) {
+                        failure = mergeFailure(failure, e);
+                    }
                 }
             } finally {
                 lifecycleLock.readLock().unlock();
@@ -1278,14 +1292,14 @@ abstract class AbstractOffHeapCache<K, V> extends AbstractCache<K, V> {
      * exists. An expired entry encountered here is removed (and counted as an eviction). For a
      * disk-backed entry, the serialized bytes are fetched from the {@link OffHeapStore} and the
      * entry may be promoted back into memory when the configured promotion predicate accepts it,
-     * unless the {@code storeSelector} routed it disk-only when it was put (such an entry always stays
-     * on disk). Fetching live bytes refreshes the idle timer even if deserialization subsequently
+     * unless the {@code storeSelector} routed it disk-only when it was put or it is too large to fit
+     * in the native region (such an entry always stays on disk). Fetching live bytes refreshes the idle timer even if deserialization subsequently
      * fails. Promotion preserves that access time and the original TTL deadline. A read that found live bytes can
      * still return its value if the entry expires while deserialization or promotion is running.
      * A read that races a same-key put or a promotion returns the value it finds before or after
      * the replacement when the key remains live and its backing bytes are available throughout.
      * An unchecked exception thrown by the {@link OffHeapStore} read (its contract for an
-     * operational read failure), by a custom deserializer, by the promotion predicate, or by the
+     * operational read failure), by value deserialization, by the promotion predicate, or by the
      * promotion's native-memory copy is propagated. A failed promotion leaves the disk-backed
      * entry in place. If the logger throws an {@link Error} while reporting a store cleanup
      * failure after promotion, the promoted value remains in memory.
@@ -1590,7 +1604,7 @@ abstract class AbstractOffHeapCache<K, V> extends AbstractCache<K, V> {
      * clock starts only after its serialized bytes have been copied to native memory or, for a
      * disk-routed value, after the store write has completed; map installation follows.
      *
-     * <p>An unchecked exception thrown by a custom serializer, by the {@code storeSelector}, or by
+     * <p>An unchecked exception thrown by serialization, by the {@code storeSelector}, or by
      * the {@link OffHeapStore} write is propagated, leaving any prior mapping unchanged. A failed store
      * write of a value that found no free memory also schedules a vacate pass, as a rejected one does.
      * If submission fails, the store exception remains primary. Failures installing a successfully
@@ -2199,10 +2213,13 @@ abstract class AbstractOffHeapCache<K, V> extends AbstractCache<K, V> {
         return currentEntryCount();
     }
 
-    /** The live-entry gauge (memory + disk), clamped to the int range. */
+    /** The live-entry gauge (memory + disk), clamped to the int range without long overflow. */
     private int currentEntryCount() {
-        final long total = Math.max(0L, sizeInMemory.get()) + Math.max(0L, sizeOnDisk.get());
-        return (int) Math.min(total, Integer.MAX_VALUE);
+        return saturatedEntryCount(Math.max(0L, sizeInMemory.get()), Math.max(0L, sizeOnDisk.get()));
+    }
+
+    private static int saturatedEntryCount(final long memEntries, final long diskEntries) {
+        return memEntries > Integer.MAX_VALUE - diskEntries ? Integer.MAX_VALUE : (int) (memEntries + diskEntries);
     }
 
     /**
@@ -2212,7 +2229,9 @@ abstract class AbstractOffHeapCache<K, V> extends AbstractCache<K, V> {
      * while an {@link Error} thrown by the store propagates and leaves that entry, and any not yet
      * visited, in place. Entries put concurrently with this call may survive it. A read that
      * promotes an entry to memory does not protect that entry from removal. This call also
-     * retries removing store bytes left behind by a failed disk put or a failed removal.
+     * retries removing store bytes left behind by a previous failed disk put or removal.
+     * A newer disk mapping takes over responsibility for its key, so the sweep attempts its
+     * removal once. New failures are deferred to a subsequent {@code clear()} or {@link #close()}.
      * A key whose retry fails again, in its lookup or in the store's {@code remove}, stays recorded
      * for the next {@code clear()} or {@link #close()}. Such failures are reported by one summary
      * warning per call, except that the first {@link Error} among them is rethrown once every
@@ -2238,15 +2257,55 @@ abstract class AbstractOffHeapCache<K, V> extends AbstractCache<K, V> {
         try {
             assertNotClosed();
 
-            // Run each cleanup step once in order, retaining the first failure and attaching later ones
-            // as suppressed so a reclaimEmptySegments() failure never runs reclamation a second time.
-            failure = CacheCleanup.collect(null, () -> entries.forEach(new MappingRemoval()));
-            failure = CacheCleanup.collect(failure, this::reclaimEmptySegments);
-            failure = CacheCleanup.collect(failure, this::retryOrphanedStoreKeys);
+            // Drain pre-existing orphaned keys before sweeping live entries so a disk removal that
+            // fails during this clear() is deferred to the next clear() or close() instead of being
+            // retried immediately during the same outage (which would double failing store I/O and warnings).
+            List<K> orphanedToRetry = Collections.emptyList();
+            try {
+                orphanedToRetry = drainOrphanedStoreKeysForRetry();
+            } catch (final Throwable e) {
+                failure = e;
+            }
+
+            boolean retriedOrphans = orphanedToRetry.isEmpty();
+            try {
+                // While the live mapping is still visible it owns the bytes, including for
+                // equal but distinct key objects. After the sweep we could no longer distinguish
+                // it from a stale orphan, and would delete twice or retain a spurious failed retry.
+                final Error lookupFailure = !retriedOrphans && sizeOnDisk.get() > 0 ? discardReownedStoreKeys(orphanedToRetry) : null;
+
+                // Run each cleanup step once in order, retaining the first failure and attaching later ones
+                // as suppressed so a reclaimEmptySegments() failure never runs reclamation a second time.
+                failure = CacheCleanup.collect(failure, () -> entries.forEach(new MappingRemoval()));
+                failure = CacheCleanup.collect(failure, this::reclaimEmptySegments);
+                if (!retriedOrphans) {
+                    failure = mergeFailure(failure, lookupFailure);
+                    retriedOrphans = true;
+                    // Retire the batch even if every key was reclaimed. Avoid allocating a
+                    // cleanup lambda here and preserve any pending interrupt from earlier steps.
+                    final boolean interrupted = Thread.currentThread().isInterrupted() || failure instanceof InterruptedException;
+                    try {
+                        retryOrphanedStoreKeys(orphanedToRetry);
+                    } catch (final Throwable e) {
+                        failure = mergeFailure(failure, e);
+                    } finally {
+                        if (interrupted && !Thread.currentThread().isInterrupted()) {
+                            Thread.currentThread().interrupt();
+                        }
+                    }
+                }
+            } finally {
+                if (!retriedOrphans) {
+                    restoreUnretriedOrphanedStoreKeys(orphanedToRetry);
+                }
+            }
 
             if (failure != null) {
                 rethrowUnchecked(failure);
             }
+        } catch (final Throwable e) {
+            failure = e;
+            throw e;
         } finally {
             finishOperation(failure);
         }
@@ -2308,10 +2367,11 @@ abstract class AbstractOffHeapCache<K, V> extends AbstractCache<K, V> {
      *
      * @throws IllegalStateException if the current thread attempts to close the cache while it is
      *                               executing a cache operation or callback
-     * @throws RuntimeException if canceling maintenance, removing the shutdown hook, releasing an
-     *         entry, deallocating native memory, closing the configured store, or logging the removal
-     *         warnings throws an unchecked exception. Later distinct cleanup failures are suppressed
-     *         on the first failure when enough heap is available
+     * @throws RuntimeException if canceling maintenance, removing the shutdown hook, deallocating
+     *         native memory, closing the configured store, or logging the removal warnings throws a
+     *         runtime exception. (Exceptions other than {@link Error} from removing disk entries' or
+     *         orphaned keys' backing bytes are logged rather than thrown.) Later distinct cleanup
+     *         failures are suppressed on the first failure when enough heap is available
      */
     @Override
     public void close() throws IllegalStateException, RuntimeException {
@@ -2365,6 +2425,10 @@ abstract class AbstractOffHeapCache<K, V> extends AbstractCache<K, V> {
             interrupted |= Thread.currentThread().isInterrupted();
         }
 
+        void rememberInterrupt(final Throwable failure) {
+            interrupted |= failure instanceof InterruptedException;
+        }
+
         void run(final Runnable step) {
             rememberInterrupt();
             try {
@@ -2382,11 +2446,14 @@ abstract class AbstractOffHeapCache<K, V> extends AbstractCache<K, V> {
                 try {
                     // A store can rethrow one instance for thousands of keys. Allocate only on a
                     // second distinct failure and avoid copying the growing suppressed list per key.
+                    // Populate locally before publishing so an OOM in getSuppressed()/put() cannot
+                    // leave the field non-null and missing earlier suppressed exceptions.
                     if (suppressed == null) {
-                        suppressed = new IdentityHashMap<>(4);
+                        final IdentityHashMap<Throwable, Boolean> map = new IdentityHashMap<>(4);
                         for (final Throwable previous : first.getSuppressed()) {
-                            suppressed.put(previous, Boolean.TRUE);
+                            map.put(previous, Boolean.TRUE);
                         }
+                        suppressed = map;
                     }
                     if (suppressed.put(failure, Boolean.TRUE) == null) {
                         first.addSuppressed(failure);
@@ -2525,7 +2592,7 @@ abstract class AbstractOffHeapCache<K, V> extends AbstractCache<K, V> {
 
         final long memEntries = Math.max(0L, sizeInMemory.get());
         final long diskEntries = Math.max(0L, sizeOnDisk.get());
-        final int currentSize = (int) Math.min(memEntries + diskEntries, Integer.MAX_VALUE);
+        final int currentSize = saturatedEntryCount(memEntries, diskEntries);
         final long memData = Math.max(0L, dataSizeInMemory.get());
         final long diskData = Math.max(0L, dataSizeOnDisk.get());
         final long totalData = memData > Long.MAX_VALUE - diskData ? Long.MAX_VALUE : memData + diskData;
@@ -2540,7 +2607,8 @@ abstract class AbstractOffHeapCache<K, V> extends AbstractCache<K, V> {
 
     /**
      * Single accounting site for an entry entering the cache. Called only inside the map's
-     * per-key compute, immediately before the entry is returned as the new mapping.
+     * per-key compute before the entry is returned as the new mapping (if retiring a prior
+     * entry or linking the node subsequently fails, {@link #discardIfUnlinked} reverses it).
      * Package-private so tests can simulate post-allocation failures without mutating final fields.
      */
     void install(final Entry<V> entry) {
@@ -2618,6 +2686,9 @@ abstract class AbstractOffHeapCache<K, V> extends AbstractCache<K, V> {
                         try {
                             offHeapStore.remove(key);
                         } catch (final Exception e) {
+                            // Do not restore an InterruptedException here. The interrupt would fail every
+                            // later removal of the same clear() or sweep in a store that uses interruptible
+                            // I/O. queueRemovalWarnings() carries it to the end of the operation.
                             cleanup.storeRemovalFailure = e;
                         } finally {
                             if (interrupted && !Thread.currentThread().isInterrupted()) {
@@ -2653,26 +2724,51 @@ abstract class AbstractOffHeapCache<K, V> extends AbstractCache<K, V> {
         if (cleanup != null) {
             CacheCleanup.suppressOnce(failure, cleanup.deferredFailure);
             if (cleanup.orphanCountForWarning != 0 || cleanup.storeRemovalFailure != null) {
-                CacheCleanup.collect(failure, () -> queueRemovalWarnings(cleanup));
+                // A capturing lambda can fail to allocate before CacheCleanup.collect even
+                // starts. Protect the entire warning path while retaining the original failure.
+                try {
+                    queueRemovalWarnings(cleanup);
+                } catch (final Throwable diagnostic) {
+                    if (diagnostic instanceof InterruptedException) {
+                        Thread.currentThread().interrupt();
+                    }
+                    CacheCleanup.suppressOnce(failure, diagnostic);
+                }
             }
         }
     }
 
     private void finishCleanup(final CleanupState cleanup) {
         if (cleanup != null) {
-            queueRemovalWarnings(cleanup);
             if (cleanup.deferredFailure != null) {
+                finishCleanupAfterFailure(cleanup, cleanup.deferredFailure);
                 rethrowUnchecked(cleanup.deferredFailure);
             }
+            queueRemovalWarnings(cleanup);
         }
     }
 
+    /**
+     * Queues the warnings of one removal. The queued warning also restores the caller's interrupt
+     * status if the store threw an {@link InterruptedException}, but only when it is delivered after
+     * the outermost operation, so the remaining removals of a {@link #clear()} or sweep are unaffected.
+     */
     private void queueRemovalWarnings(final CleanupState cleanup) {
-        // A failed disk overwrite can record an orphan while attaching the removal
-        // failure directly to the write failure, leaving no separate exception to log.
-        warnOrphanedStoreKeys(cleanup.orphanCountForWarning);
-        if (cleanup.storeRemovalFailure != null) {
-            deferWarning("Failed to remove the backing bytes of an off-heap cache entry from the OffHeapStore", cleanup.storeRemovalFailure);
+        final Exception removalFailure = cleanup.storeRemovalFailure;
+        try {
+            // A failed disk overwrite can record an orphan while attaching the removal
+            // failure directly to the write failure, leaving no separate exception to log.
+            warnOrphanedStoreKeys(cleanup.orphanCountForWarning);
+            if (removalFailure != null) {
+                deferWarning("Failed to remove the backing bytes of an off-heap cache entry from the OffHeapStore", removalFailure);
+            }
+        } catch (final Throwable e) {
+            // Without its warning (e.g. after an OOM queueing it) nothing else carries the
+            // interrupt, so restore it now. A close() tracks interrupts across all of its steps.
+            if (removalFailure instanceof InterruptedException && !closed) {
+                Thread.currentThread().interrupt();
+            }
+            throw e;
         }
     }
 
@@ -2977,8 +3073,59 @@ abstract class AbstractOffHeapCache<K, V> extends AbstractCache<K, V> {
         }
     }
 
+    private Error discardReownedStoreKeys(final List<K> keys) {
+        Error first = null;
+        for (int i = keys.size() - 1; i >= 0; i--) {
+            final Entry<V> owner;
+            try {
+                owner = entries.get(keys.get(i));
+            } catch (final Throwable e) {
+                // A comparison may fail in a tree bin until the sweep empties it. Keep this key
+                // for the guarded retry and defer any Error until all cleanup steps have run.
+                if (e instanceof final Error error && first == null) {
+                    first = error;
+                } else if (e instanceof InterruptedException) {
+                    Thread.currentThread().interrupt();
+                }
+                continue;
+            }
+            if (owner != null && !owner.isMemory() && !owner.freed) {
+                // The drained identity set has no ordering. Swap in an already checked key
+                // to keep the scan linear without allocating another buffer during cleanup.
+                keys.set(i, keys.getLast());
+                keys.removeLast();
+            }
+        }
+        return first;
+    }
+
+    private List<K> drainOrphanedStoreKeysForRetry() {
+        synchronized (orphanedStoreKeysLock) {
+            if (orphanedStoreKeys.isEmpty()) {
+                return Collections.emptyList();
+            }
+            final List<K> keys = new ArrayList<>(orphanedStoreKeys);
+            orphanedStoreKeys.clear();
+            orphanRetriesInProgress++;
+            return keys;
+        }
+    }
+
+    private void restoreUnretriedOrphanedStoreKeys(final List<K> keys) {
+        synchronized (orphanedStoreKeysLock) {
+            orphanRetriesInProgress--;
+            for (int i = 0; i < keys.size(); i++) {
+                try {
+                    orphanedStoreKeys.add(keys.get(i));
+                } catch (final Throwable ignored) {
+                    // Best-effort preservation under severe memory exhaustion.
+                }
+            }
+        }
+    }
+
     /**
-     * Retries the guarded removal for every recorded key. A key that fails again stays recorded.
+     * Retries the guarded removal for every previously drained orphaned key. A key that fails again stays recorded.
      * Failures other than the first {@link Error} are reported by one summary warning per call, so
      * a set of persistently failing keys does not log a line per key on every clear(); the first
      * Error is rethrown once every key has been tried. A failure to re-record a key (e.g. an
@@ -2990,18 +3137,7 @@ abstract class AbstractOffHeapCache<K, V> extends AbstractCache<K, V> {
      * The high-water warning mark restarts only once the set is empty: re-recording keys that keep
      * failing must not repeat its warnings.
      */
-    private void retryOrphanedStoreKeys() {
-        final List<K> keys;
-
-        synchronized (orphanedStoreKeysLock) {
-            if (orphanedStoreKeys.isEmpty()) {
-                return;
-            }
-            keys = new ArrayList<>(orphanedStoreKeys);
-            orphanedStoreKeys.clear();
-            orphanedStoreKeysInRetry += keys.size();
-        }
-
+    private void retryOrphanedStoreKeys(final List<K> keys) {
         Error error = null;
         Throwable firstFailure = null;
         int failedCount = 0;
@@ -3044,7 +3180,7 @@ abstract class AbstractOffHeapCache<K, V> extends AbstractCache<K, V> {
             }
         } finally {
             synchronized (orphanedStoreKeysLock) {
-                orphanedStoreKeysInRetry -= keys.size();
+                orphanRetriesInProgress--;
 
                 // Re-insert any keys not yet processed if re-recording threw mid-loop (e.g. OutOfMemoryError).
                 for (int i = index; i < keys.size(); i++) {
@@ -3055,7 +3191,7 @@ abstract class AbstractOffHeapCache<K, V> extends AbstractCache<K, V> {
                     }
                 }
 
-                if (index == keys.size() && orphanedStoreKeysInRetry == 0 && orphanedStoreKeys.isEmpty()
+                if (index == keys.size() && orphanRetriesInProgress == 0 && orphanedStoreKeys.isEmpty()
                         && orphanedStoreKeysWarnAt > ORPHANED_STORE_KEYS_WARN_THRESHOLD) {
                     // IdentityHashMap.clear() retains its table. Release a large table only after
                     // full recovery so repeated failed retries can reuse it, and never let an OOM
@@ -3109,6 +3245,9 @@ abstract class AbstractOffHeapCache<K, V> extends AbstractCache<K, V> {
                 try {
                     offHeapStore.remove(key);
                 } catch (final Exception e) {
+                    // Record an undeclared InterruptedException before deferWarning allocates so an
+                    // OOM queueing the warning cannot silently lose the interrupt signal.
+                    failures.rememberInterrupt(e);
                     deferWarning("Failed to remove orphaned backing bytes of an off-heap cache key from the OffHeapStore", e);
                 }
             } catch (final Throwable e) {
@@ -3178,6 +3317,9 @@ abstract class AbstractOffHeapCache<K, V> extends AbstractCache<K, V> {
                 try {
                     cleanup.storeRemovalFailure = null;
                     free(key, entry, FreeCause.REMOVED, cleanup);
+                    // Record an undeclared InterruptedException before finishCleanup allocates a
+                    // warning entry, since free() defers interrupt restoration during close().
+                    failures.rememberInterrupt(cleanup.storeRemovalFailure);
                     finishCleanup(cleanup);
                 } catch (final Throwable failure) {
                     failures.record(failure);
@@ -3382,7 +3524,7 @@ abstract class AbstractOffHeapCache<K, V> extends AbstractCache<K, V> {
      * count together exceed 63 bits, when it is coarsened just enough, never clamped. Selecting the
      * target number of smallest packed values picks the least recently accessed candidates, ties
      * broken by snapshot order, so exactly the target is chosen. A victim is evicted only if, under
-     * its monitor, its key still maps to the same entry and neither its access count nor its access
+     * the map bin lock and the entry's exclusive write hold, its key still maps to the same entry and neither its access count nor its access
      * time has changed: an entry read since the snapshot, up to the moment its removal takes effect,
      * is spared (only a read in the same time bucket of an entry whose count has saturated at
      * {@link Integer#MAX_VALUE} goes unseen), and an entry written or promoted after the snapshot is

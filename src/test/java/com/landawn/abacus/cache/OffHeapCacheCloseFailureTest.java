@@ -7,6 +7,7 @@ package com.landawn.abacus.cache;
 import static com.landawn.abacus.TestSupport.awaitCondition;
 import static com.landawn.abacus.cache.OffHeapTestSupport.assertReleasedConfiguration;
 import static com.landawn.abacus.cache.OffHeapTestSupport.entriesOf;
+import static com.landawn.abacus.cache.OffHeapTestSupport.failNextWarningQueue;
 import static com.landawn.abacus.cache.OffHeapTestSupport.lifecycleLockOf;
 import static com.landawn.abacus.cache.OffHeapTestSupport.sneakyThrow;
 import static org.junit.jupiter.api.Assertions.assertArrayEquals;
@@ -27,6 +28,8 @@ import static org.mockito.Mockito.verify;
 import static org.mockito.Mockito.when;
 
 import java.io.IOException;
+import java.lang.reflect.Constructor;
+import java.lang.reflect.Method;
 import java.util.IdentityHashMap;
 import java.util.List;
 import java.util.concurrent.FutureTask;
@@ -602,6 +605,65 @@ class OffHeapCacheCloseFailureTest {
             assertSame(failure, assertThrows(AssertionError.class, cache::close));
             assertArrayEquals(new Throwable[] { interrupted }, failure.getSuppressed());
             assertTrue(Thread.interrupted());
+        } finally {
+            Thread.interrupted();
+            cache.close();
+        }
+    }
+
+    @Test
+    void closeFailuresRecordDoesNotDuplicateExistingSuppressedAfterOutOfMemoryError() throws Exception {
+        final Class<?> closeFailuresClass = Class.forName(AbstractOffHeapCache.class.getName() + "$CloseFailures");
+        final Constructor<?> ctor = closeFailuresClass.getDeclaredConstructor();
+        ctor.setAccessible(true);
+        final Object accumulator = ctor.newInstance();
+        final Method record = closeFailuresClass.getDeclaredMethod("record", Throwable.class);
+        record.setAccessible(true);
+
+        final StoreError first = new StoreError("first");
+        final StoreError existing = new StoreError("existing suppressed");
+        first.addSuppressed(existing);
+        final StoreError second = new StoreError("second");
+
+        record.invoke(accumulator, first);
+        // Simulate OOM while seeding the deduplication map from first.getSuppressed().
+        try (var _ = Mockito.mockConstruction(IdentityHashMap.class,
+                (map, _) -> when(map.put(any(), any())).thenThrow(new OutOfMemoryError("cannot seed map")))) {
+            record.invoke(accumulator, second);
+        }
+        // Recording the already-suppressed failure afterward must not append a duplicate.
+        record.invoke(accumulator, existing);
+        assertArrayEquals(new Throwable[] { existing }, first.getSuppressed());
+    }
+
+    @ParameterizedTest
+    @ValueSource(booleans = { false, true })
+    @SuppressWarnings("unchecked")
+    void closePreservesUndeclaredInterruptedExceptionWhenQueueingRemovalWarningThrowsOom(final boolean orphaned) throws Exception {
+        final OffHeapStore<Object> store = mock(OffHeapStore.class);
+        when(store.put(any(), any(byte[].class))).thenReturn(true);
+        final InterruptedException interrupted = new InterruptedException("store remove interrupted");
+        if (orphaned) {
+            when(store.remove("k")).thenThrow(new IllegalStateException("initial remove failed")).thenAnswer(_ -> {
+                throw interrupted;
+            });
+        } else {
+            when(store.remove("k")).thenAnswer(_ -> {
+                throw interrupted;
+            });
+        }
+
+        final HeapOffHeapCache cache = new HeapOffHeapCache(mock(Logger.class), store);
+        final OutOfMemoryError warningOom = new OutOfMemoryError("cannot allocate cleanupWarnings entry");
+        try {
+            assertTrue(cache.put("k", new byte[] { 1 }));
+            if (orphaned) {
+                cache.remove("k");
+            }
+            Thread.interrupted();
+            failNextWarningQueue(cache, warningOom);
+            assertSame(warningOom, assertThrows(OutOfMemoryError.class, cache::close));
+            assertTrue(Thread.interrupted(), "close() must preserve the undeclared InterruptedException even when warning queueing throws OOM");
         } finally {
             Thread.interrupted();
             cache.close();

@@ -1418,6 +1418,19 @@ class AbstractCacheTest {
         }
     }
 
+    @Test
+    void cacheCleanupCollectPreservesPrimaryWhenSuppressedAllocationThrowsOutOfMemoryError() {
+        final RuntimeException primary = Mockito.spy(new RuntimeException("primary failure"));
+        final IllegalStateException secondary = new IllegalStateException("cleanup failure");
+        Mockito.doThrow(new OutOfMemoryError("cannot allocate suppressed array")).when(primary).getSuppressed();
+
+        final Throwable result = CacheCleanup.collect(primary, () -> {
+            throw secondary;
+        });
+
+        assertSame(primary, result, "CacheCleanup.collect must preserve primary when suppressing throws OutOfMemoryError");
+    }
+
     private static Object propertyMonitor(final Properties<String, Object> properties) throws ReflectiveOperationException {
         final var values = Properties.class.getDeclaredField("values");
         values.setAccessible(true);

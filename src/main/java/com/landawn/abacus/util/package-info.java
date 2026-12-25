@@ -53,8 +53,8 @@
  * attempt acquisition without a separate presence check. A lease without metadata
  * uses an empty byte array as its marker. {@link com.landawn.abacus.util.MemcachedLock#get(Object)}
  * returns {@code null} for both this marker and a missing lease when participants share the same
- * transcoder family (mixing Kryo and Java serialization can cause {@code get(Object)} to fail even
- * on a value-less lease).
+ * transcoder family (mixing Kryo and Java serialization can cause {@code get(Object)} to fail to
+ * decode or fail to normalize to {@code null} even on a value-less lease).
  *
  * <p>{@code abacus-common} and spymemcached ({@code net.spy:spymemcached}) are {@code provided}-scope
  * dependencies of this library, so both must be on your runtime classpath. Kryo

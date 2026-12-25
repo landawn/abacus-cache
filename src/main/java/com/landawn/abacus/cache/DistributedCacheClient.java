@@ -97,7 +97,7 @@ public interface DistributedCacheClient<T> {
      * @throws IllegalStateException if this client has been disconnected or is being disconnected
      * @throws IllegalArgumentException if {@code key} is {@code null}, contains an unpaired UTF-16 surrogate,
      *         or violates an implementation-specific key restriction
-     * @throws RuntimeException if submitting or executing the backend operation fails, the response
+     * @throws RuntimeException if submitting or executing the backend operation fails, or the response
      *         wait times out or is interrupted, or a returned value cannot be decoded (when applicable)
      */
     @MayReturnNull
@@ -127,7 +127,7 @@ public interface DistributedCacheClient<T> {
      *         disconnected or is being disconnected
      * @throws IllegalArgumentException if bulk retrieval is supported and {@code keys} is
      *         {@code null}, contains a null element, or contains a key rejected by the implementation
-     * @throws RuntimeException if submitting or executing the backend operation fails, the response
+     * @throws RuntimeException if submitting or executing the backend operation fails, or the response
      *         wait times out or is interrupted, or a returned value cannot be decoded (when applicable)
      */
     Map<String, T> getBulk(String... keys) throws UnsupportedOperationException, IllegalStateException, IllegalArgumentException, RuntimeException;
@@ -144,7 +144,7 @@ public interface DistributedCacheClient<T> {
      *         disconnected or is being disconnected
      * @throws IllegalArgumentException if bulk retrieval is supported and {@code keys} is
      *         {@code null}, contains a null element, or contains a key rejected by the implementation
-     * @throws RuntimeException if submitting or executing the backend operation fails, the response
+     * @throws RuntimeException if submitting or executing the backend operation fails, or the response
      *         wait times out or is interrupted, or a returned value cannot be decoded (when applicable)
      */
     Map<String, T> getBulk(Collection<String> keys) throws UnsupportedOperationException, IllegalStateException, IllegalArgumentException, RuntimeException;
@@ -172,8 +172,8 @@ public interface DistributedCacheClient<T> {
      * @throws IllegalStateException if this client has been disconnected or is being disconnected
      * @throws IllegalArgumentException if {@code key} is {@code null}, contains an unpaired UTF-16 surrogate,
      *         or violates an implementation-specific key restriction; if {@code value} is {@code null}
-     *         and the implementation rejects null values; or if the client itself finds
-     *         {@code liveTime} too large to represent, as {@link SpyMemcached} does
+     *         or exceeds an implementation-specific size limit and the implementation rejects it; or if
+     *         the client itself finds {@code liveTime} too large to represent, as {@link SpyMemcached} does
      * @throws RuntimeException if {@code value} cannot be encoded by the implementation (including a
      *         {@code null} value it does not support), a backend request fails or is cancelled (including
      *         an extreme {@code liveTime} that the Redis server rejects), or the response wait times out
@@ -204,8 +204,8 @@ public interface DistributedCacheClient<T> {
      * @throws IllegalStateException if this client has been disconnected or is being disconnected
      * @throws IllegalArgumentException if {@code key} is {@code null}, contains an unpaired UTF-16 surrogate,
      *         or violates an implementation-specific key restriction; if {@code value} is {@code null}
-     *         and the implementation rejects null values; or if the client itself finds
-     *         {@code liveTime} too large to represent, as {@link SpyMemcached} does
+     *         or exceeds an implementation-specific size limit and the implementation rejects it; or if
+     *         the client itself finds {@code liveTime} too large to represent, as {@link SpyMemcached} does
      * @throws RuntimeException if {@code value} cannot be encoded by the implementation (including a
      *         {@code null} value it does not support), a backend request fails or is cancelled (including
      *         an extreme {@code liveTime} that the Redis server rejects), or the response wait times out
@@ -236,7 +236,7 @@ public interface DistributedCacheClient<T> {
      * @throws IllegalStateException if this client has been disconnected or is being disconnected
      * @throws IllegalArgumentException if {@code key} is {@code null}, contains an unpaired UTF-16 surrogate,
      *         or violates an implementation-specific key restriction
-     * @throws RuntimeException if submitting or executing the backend operation fails, the response
+     * @throws RuntimeException if submitting or executing the backend operation fails, or the response
      *         wait times out or is interrupted
      */
     @SuppressWarnings("deprecation")
@@ -258,7 +258,7 @@ public interface DistributedCacheClient<T> {
      * @throws IllegalStateException if this client has been disconnected or is being disconnected
      * @throws IllegalArgumentException if {@code key} is {@code null}, contains an unpaired UTF-16 surrogate,
      *         or violates an implementation-specific key restriction
-     * @throws RuntimeException if submitting or executing the backend operation fails, the response
+     * @throws RuntimeException if submitting or executing the backend operation fails, or the response
      *         wait times out or is interrupted
      * @deprecated Use {@link #remove(String)}. Retained for source and binary compatibility with
      *             clients compiled against version 2.8.4 and earlier.
@@ -355,8 +355,9 @@ public interface DistributedCacheClient<T> {
      * @throws UnsupportedOperationException if the implementation does not support flushing all entries
      *         (the {@link AbstractDistributedCacheClient} base class throws this by default)
      * @throws IllegalStateException if flushing is supported and this client has been disconnected
-     *         or is being disconnected
-     * @throws RuntimeException if submitting or executing the backend operation fails, the response
+     *         or is being disconnected, or if a backend reports an unsuccessful flush (for example,
+     *         {@link SpyMemcached})
+     * @throws RuntimeException if submitting or executing the backend operation fails, or the response
      *         wait times out or is interrupted
      */
     void flushAll() throws UnsupportedOperationException, IllegalStateException, RuntimeException;

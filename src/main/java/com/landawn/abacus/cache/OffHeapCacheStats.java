@@ -160,11 +160,11 @@ import com.landawn.abacus.util.N;
  * @param dataSizeOnDisk serialized bytes attributed to the current disk-backed mappings. A store
  *                       may compress the bytes or add metadata. Orphaned bytes awaiting cleanup
  *                       are excluded, and missing bytes still count until a read retires the mapping.
- * @param writeToDiskTimeStats statistics for successful disk-spilled put operations, tracking the minimum, maximum, and
- *                             average time in milliseconds. The measured window is the store write
- *                             ({@code OffHeapStore.put()}) itself, excluding serialization, the preceding
- *                             failed in-memory slot search, and the entry installation - the write
- *                             counterpart of {@code readFromDiskTimeStats}. Each observation is truncated to
+ * @param writeToDiskTimeStats statistics for successful disk-backed put operations (spilled, oversized, or
+ *                             routed disk-only), tracking the minimum, maximum, and average time in
+ *                             milliseconds. The measured window is the store write ({@code OffHeapStore.put()})
+ *                             itself, excluding serialization, any preceding in-memory slot search, and the
+ *                             entry installation - the write counterpart of {@code readFromDiskTimeStats}. Each observation is truncated to
  *                             whole milliseconds, so a store write faster than 1 ms records {@code 0}; only
  *                             the average can be fractional. Timing observations are recorded
  *                             only when the cache is built with {@code statsTimeOnDisk(true)} (it defaults to

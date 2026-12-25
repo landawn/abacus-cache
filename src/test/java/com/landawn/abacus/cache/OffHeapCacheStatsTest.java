@@ -9,9 +9,11 @@ import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
+import java.lang.reflect.Field;
 import java.util.HashMap;
 import java.util.LinkedHashMap;
 import java.util.Map;
+import java.util.concurrent.atomic.AtomicLong;
 
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.params.ParameterizedTest;
@@ -278,5 +280,31 @@ class OffHeapCacheStatsTest {
     void minMaxAvgToStringUsesTheDocumentedFormat() {
         assertEquals("{min: 5.2, max: 150.8, avg: 45.3}", new MinMaxAvg(5.2, 150.8, 45.3).toString());
         assertEquals("{min: 0.0, max: 0.0, avg: 0.0}", new MinMaxAvg(0, 0, 0).toString());
+    }
+
+    @Test
+    void sizeAndStatsSaturateInsteadOfOverflowingWhenEntryGaugesExceedLongMax() throws Exception {
+        final OffHeapCache<String, byte[]> cache = OffHeapCache.<String, byte[]> builder().capacityInMB(1).evictDelay(0).build();
+        try {
+            final Field memField = AbstractOffHeapCache.class.getDeclaredField("sizeInMemory");
+            final Field diskField = AbstractOffHeapCache.class.getDeclaredField("sizeOnDisk");
+            memField.setAccessible(true);
+            diskField.setAccessible(true);
+            final AtomicLong mem = (AtomicLong) memField.get(cache);
+            final AtomicLong disk = (AtomicLong) diskField.get(cache);
+
+            // mem + disk overflows signed long (wrapping negative / to 0 when cast to int) unless guarded.
+            mem.set(1L << 31);
+            disk.set(Long.MAX_VALUE);
+            assertEquals(Integer.MAX_VALUE, cache.size());
+            assertEquals(Integer.MAX_VALUE, cache.stats().size());
+
+            mem.set(1L);
+            disk.set(Long.MAX_VALUE);
+            assertEquals(Integer.MAX_VALUE, cache.size());
+            assertEquals(Integer.MAX_VALUE, cache.stats().size());
+        } finally {
+            cache.close();
+        }
     }
 }

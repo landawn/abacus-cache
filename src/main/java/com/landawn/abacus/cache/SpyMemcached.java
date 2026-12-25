@@ -561,7 +561,8 @@ public class SpyMemcached<T> extends AbstractDistributedCacheClient<T> implement
      * @param serverUrl one or more resolvable {@code host:port} addresses separated by commas or whitespace
      * @param timeout the positive operation timeout in milliseconds, capped as in {@link #SpyMemcached(String, long)}
      * @param failureMode the non-null spymemcached routing policy
-     * @throws IllegalArgumentException if an address is invalid or unresolved, no servers are specified,
+     * @throws IllegalArgumentException if {@code serverUrl} is {@code null}, empty, or blank, an
+     *         address is invalid (including port {@code 0}) or unresolved, no servers are specified,
      *         {@code timeout} is not positive, or {@code failureMode} is {@code null}
      * @throws UncheckedIOException if local client or socket setup fails
      */
@@ -594,7 +595,8 @@ public class SpyMemcached<T> extends AbstractDistributedCacheClient<T> implement
      * @param timeout the positive operation timeout in milliseconds, capped as in {@link #SpyMemcached(String, long)}
      * @param failureMode the non-null spymemcached routing policy
      * @param transcoder optional custom value transcoder, or {@code null} to use the default transcoder
-     * @throws IllegalArgumentException if an address is invalid or unresolved, no servers are specified,
+     * @throws IllegalArgumentException if {@code serverUrl} is {@code null}, empty, or blank, an
+     *         address is invalid (including port {@code 0}) or unresolved, no servers are specified,
      *         {@code timeout} is not positive, or {@code failureMode} is {@code null}
      * @throws UncheckedIOException if local client or socket setup fails
      */
@@ -1211,7 +1213,8 @@ public class SpyMemcached<T> extends AbstractDistributedCacheClient<T> implement
          * Whether a cancellation or a failure completed the operation between this wait's expiry and
          * the driver's timeout flag. {@link FirstReply} keeps the earlier status. Recording the timeout
          * over it would make {@code get} contradict {@code isCancelled()}, or hide a server error, so
-         * leave the outcome for the next {@code get} to recover through {@link #firstFailure}.
+         * leave the outcome for the next {@code get} to recover through
+         * {@link SpyMemcached#firstFailure(Future, ExecutionException, StatusCode, String)}.
          */
         private boolean failedBeforeTimeout() {
             final OperationStatus status = singleKeyStatus(delegate);
@@ -1219,8 +1222,14 @@ public class SpyMemcached<T> extends AbstractDistributedCacheClient<T> implement
                 return false;
             }
             final StatusCode code = status.getStatusCode();
-            // A miss or a refused store is an ordinary reply, which the timeout supersedes like a value.
-            return code != StatusCode.TIMEDOUT && code != StatusCode.ERR_NOT_FOUND && code != negativeReply;
+            // Only a miss (for reads/deletes) or NOT_STORED (for stores) is an ordinary reply that
+            // the timeout supersedes like a value; any other non-success status (e.g. EXISTS,
+            // NOT_FOUND on a store, or an unrecognized reply) is a protocol failure to preserve.
+            return code != StatusCode.TIMEDOUT && code != expectedNegativeStatus();
+        }
+
+        private StatusCode expectedNegativeStatus() {
+            return negativeReply != null ? negativeReply : StatusCode.ERR_NOT_FOUND;
         }
 
         private record Outcome<V>(V value, ExecutionException failure) {
@@ -1530,7 +1539,7 @@ public class SpyMemcached<T> extends AbstractDistributedCacheClient<T> implement
                 return failure;
             }
 
-            final ExecutionException outcome = firstFailure(delegate, e);
+            final ExecutionException outcome = firstFailure(delegate, e, expectedNegativeStatus(), negativeReply != null ? "mutation" : "read");
             if (outcome.getCause() instanceof final CancellationException cancellation && isCancelled()) {
                 throw cancellation;
             }
@@ -1682,9 +1691,11 @@ public class SpyMemcached<T> extends AbstractDistributedCacheClient<T> implement
      * }</pre>
      *
      * @param key the cache key with which the specified value is to be associated; must not be {@code null}
-     * @param value the value to cache. {@link KryoTranscoder} accepts {@code null}. If Kryo is absent
-     *              or cannot initialize, the stock {@link SerializingTranscoder} fallback rejects
-     *              {@code null} with {@code IllegalArgumentException}. A custom transcoder defines its own policy
+     * @param value the value to cache. {@link KryoTranscoder} accepts {@code null}. The stock
+     *              {@link SerializingTranscoder} (whether used as the fallback when Kryo is unavailable
+     *              or supplied explicitly) rejects {@code null} with {@code IllegalArgumentException}.
+     *              Any other custom transcoder (including a {@code SerializingTranscoder} subclass)
+     *              defines its own policy
      * @param liveTime the time-to-live in milliseconds ({@code 0} or negative means no expiration); a
      *                 positive value is converted to seconds, rounded up if not exact; values over 30
      *                 days are stored as an absolute expiration timestamp. A TTL whose absolute
@@ -1742,9 +1753,11 @@ public class SpyMemcached<T> extends AbstractDistributedCacheClient<T> implement
      * }</pre>
      *
      * @param key the cache key with which the specified value is to be associated; must not be {@code null}
-     * @param value the value to cache. {@link KryoTranscoder} accepts {@code null}. If Kryo is absent
-     *              or cannot initialize, the stock {@link SerializingTranscoder} fallback rejects
-     *              {@code null} with {@code IllegalArgumentException}. A custom transcoder defines its own policy
+     * @param value the value to cache. {@link KryoTranscoder} accepts {@code null}. The stock
+     *              {@link SerializingTranscoder} (whether used as the fallback when Kryo is unavailable
+     *              or supplied explicitly) rejects {@code null} with {@code IllegalArgumentException}.
+     *              Any other custom transcoder (including a {@code SerializingTranscoder} subclass)
+     *              defines its own policy
      * @param liveTime the time-to-live in milliseconds ({@code 0} or negative means no expiration); a
      *                 positive value is converted to seconds, rounded up if not exact; values over 30
      *                 days are stored as an absolute expiration timestamp. A TTL whose absolute
@@ -1829,9 +1842,11 @@ public class SpyMemcached<T> extends AbstractDistributedCacheClient<T> implement
      * }</pre>
      *
      * @param key the cache key with which the specified value is to be associated; must not be {@code null}
-     * @param value the value to cache. {@link KryoTranscoder} accepts {@code null}. If Kryo is absent
-     *              or cannot initialize, the stock {@link SerializingTranscoder} fallback rejects
-     *              {@code null} with {@code IllegalArgumentException}. A custom transcoder defines its own policy
+     * @param value the value to cache. {@link KryoTranscoder} accepts {@code null}. The stock
+     *              {@link SerializingTranscoder} (whether used as the fallback when Kryo is unavailable
+     *              or supplied explicitly) rejects {@code null} with {@code IllegalArgumentException}.
+     *              Any other custom transcoder (including a {@code SerializingTranscoder} subclass)
+     *              defines its own policy
      * @param liveTime the time-to-live in milliseconds ({@code 0} or negative means no expiration); a
      *                 positive value is converted to seconds, rounded up if not exact; values over 30
      *                 days are stored as an absolute expiration timestamp. A TTL whose absolute
@@ -1890,9 +1905,11 @@ public class SpyMemcached<T> extends AbstractDistributedCacheClient<T> implement
      * }</pre>
      *
      * @param key the cache key with which the specified value is to be associated; must not be {@code null}
-     * @param value the value to cache. {@link KryoTranscoder} accepts {@code null}. If Kryo is absent
-     *              or cannot initialize, the stock {@link SerializingTranscoder} fallback rejects
-     *              {@code null} with {@code IllegalArgumentException}. A custom transcoder defines its own policy
+     * @param value the value to cache. {@link KryoTranscoder} accepts {@code null}. The stock
+     *              {@link SerializingTranscoder} (whether used as the fallback when Kryo is unavailable
+     *              or supplied explicitly) rejects {@code null} with {@code IllegalArgumentException}.
+     *              Any other custom transcoder (including a {@code SerializingTranscoder} subclass)
+     *              defines its own policy
      * @param liveTime the time-to-live in milliseconds ({@code 0} or negative means no expiration); a
      *                 positive value is converted to seconds, rounded up if not exact; values over 30
      *                 days are stored as an absolute expiration timestamp. A TTL whose absolute
@@ -1949,9 +1966,11 @@ public class SpyMemcached<T> extends AbstractDistributedCacheClient<T> implement
      * }</pre>
      *
      * @param key the cache key with which the specified value is to be associated; must not be {@code null}
-     * @param value the value to cache. {@link KryoTranscoder} accepts {@code null}. If Kryo is absent
-     *              or cannot initialize, the stock {@link SerializingTranscoder} fallback rejects
-     *              {@code null} with {@code IllegalArgumentException}. A custom transcoder defines its own policy
+     * @param value the value to cache. {@link KryoTranscoder} accepts {@code null}. The stock
+     *              {@link SerializingTranscoder} (whether used as the fallback when Kryo is unavailable
+     *              or supplied explicitly) rejects {@code null} with {@code IllegalArgumentException}.
+     *              Any other custom transcoder (including a {@code SerializingTranscoder} subclass)
+     *              defines its own policy
      * @param liveTime the time-to-live in milliseconds ({@code 0} or negative means no expiration); a
      *                 positive value is converted to seconds, rounded up if not exact; values over 30
      *                 days are stored as an absolute expiration timestamp. A TTL whose absolute
@@ -2006,9 +2025,11 @@ public class SpyMemcached<T> extends AbstractDistributedCacheClient<T> implement
      * }</pre>
      *
      * @param key the cache key with which the specified value is to be associated; must not be {@code null}
-     * @param value the value to cache. {@link KryoTranscoder} accepts {@code null}. If Kryo is absent
-     *              or cannot initialize, the stock {@link SerializingTranscoder} fallback rejects
-     *              {@code null} with {@code IllegalArgumentException}. A custom transcoder defines its own policy
+     * @param value the value to cache. {@link KryoTranscoder} accepts {@code null}. The stock
+     *              {@link SerializingTranscoder} (whether used as the fallback when Kryo is unavailable
+     *              or supplied explicitly) rejects {@code null} with {@code IllegalArgumentException}.
+     *              Any other custom transcoder (including a {@code SerializingTranscoder} subclass)
+     *              defines its own policy
      * @param liveTime the time-to-live in milliseconds ({@code 0} or negative means no expiration); a
      *                 positive value is converted to seconds, rounded up if not exact; values over 30
      *                 days are stored as an absolute expiration timestamp. A TTL whose absolute
@@ -2440,8 +2461,8 @@ public class SpyMemcached<T> extends AbstractDistributedCacheClient<T> implement
      *     // Handle key not found
      *     throw new KeyNotFoundException();
      * } else if (stock == 0) {
-     *     // Memcached prevents going below 0
-     *     throw new OutOfStockException();
+     *     // Either the last unit was taken (1 -> 0) or stock was already 0 (Memcached clamps at 0)
+     *     System.out.println("Inventory reached zero");
      * }
      *
      * cache.decr((String) null); // throws IllegalArgumentException (key must not be null)
@@ -2676,7 +2697,12 @@ public class SpyMemcached<T> extends AbstractDistributedCacheClient<T> implement
     // loses the interrupt flag and returns the same -1 for errors and a missing key.
     private long sendMutation(final MemcachedClient client, final Mutator operation, final String key, final long delta) {
         final OperationFuture<Long> future = enqueue(() -> operation == Mutator.incr ? client.asyncIncr(key, delta) : client.asyncDecr(key, delta));
-        final Long boxed = resultOf(future);
+        final Long boxed;
+        try {
+            boxed = resultOf(future);
+        } catch (final RuntimeException failure) {
+            throw unexpectedStatusFailure(future, failure, StatusCode.ERR_NOT_FOUND, "counter");
+        }
         if (boxed == null) {
             throw new IllegalStateException("Unexpected null Memcached counter response: " + future.getStatus());
         }
@@ -2686,23 +2712,7 @@ public class SpyMemcached<T> extends AbstractDistributedCacheClient<T> implement
             // seeding add. An out-of-range reply means the server already applied the delta.
             final OperationStatus status = future.getStatus();
             if (status != null && status.getStatusCode() == StatusCode.ERR_DELTA_BADVAL) {
-                // Validate unsigned ASCII digits > Long.MAX_VALUE on the caller's thread.
-                // An arbitrary protocol error or a value that fits in signed long must not be
-                // reported as a successful mutation beyond Long.MAX_VALUE.
-                final String message = status.getMessage();
-                if (!isAsciiDigits(message)) {
-                    throw new IllegalStateException("Invalid Memcached counter response: " + message);
-                }
-                final long unsigned;
-                try {
-                    unsigned = Long.parseUnsignedLong(message);
-                } catch (final NumberFormatException malformed) {
-                    throw new IllegalStateException("Invalid Memcached counter response: " + message, malformed);
-                }
-                if (unsigned >= 0L) {
-                    throw new IllegalStateException("Invalid Memcached counter response: " + message);
-                }
-                throw new ArithmeticException("Memcached counter result does not fit in a signed long: " + message);
+                throw deltaOverflowFailure(status);
             }
             if (result != -1 || status == null || status.getStatusCode() != StatusCode.ERR_NOT_FOUND) {
                 // The driver accepts signed replies, including a literal "-1". Only the
@@ -2711,6 +2721,28 @@ public class SpyMemcached<T> extends AbstractDistributedCacheClient<T> implement
             }
         }
         return result;
+    }
+
+    /**
+     * Validates an {@code ERR_DELTA_BADVAL} counter reply emitted by {@link CacheOperationFactory#mutate}
+     * and converts it into {@link ArithmeticException} for unsigned 64-bit values above
+     * {@link Long#MAX_VALUE}, or {@link IllegalStateException} for any malformed or in-range reply.
+     */
+    private static RuntimeException deltaOverflowFailure(final OperationStatus status) {
+        final String message = status.getMessage();
+        if (!isAsciiDigits(message)) {
+            return new IllegalStateException("Invalid Memcached counter response: " + message);
+        }
+        final long unsigned;
+        try {
+            unsigned = Long.parseUnsignedLong(message);
+        } catch (final NumberFormatException malformed) {
+            return new IllegalStateException("Invalid Memcached counter response: " + message, malformed);
+        }
+        if (unsigned >= 0L) {
+            return new IllegalStateException("Invalid Memcached counter response: " + message);
+        }
+        return new ArithmeticException("Memcached counter result does not fit in a signed long: " + message);
     }
 
     /** Returns whether {@code value} is non-null, non-empty, and composed solely of ASCII decimal digits {@code '0'..'9'}. */
@@ -2749,7 +2781,7 @@ public class SpyMemcached<T> extends AbstractDistributedCacheClient<T> implement
      * @return the post-operation value, or {@code -1} if the key could neither be found nor seeded
      *         (e.g., deleted concurrently between the seeding attempt and the retry)
      * @throws IllegalArgumentException if a key, delta, seed or expiration is invalid
-     * @throws IllegalStateException if the server returns an invalid counter reply or an operation
+     * @throws IllegalStateException if the server returns an invalid counter or seeding reply or an operation
      *         cannot be enqueued because the underlying client is
      *         shutting down, the operation queue remains full beyond the client's maximum block time, or
      *         the calling thread is interrupted before or while waiting for queue space
@@ -2782,7 +2814,7 @@ public class SpyMemcached<T> extends AbstractDistributedCacheClient<T> implement
     }
 
     /**
-     * Requests an immediate flush from every connected Memcached server.
+     * Requests an immediate flush from every configured Memcached server.
      * Each server that accepts the operation removes all of its keys. The method blocks until the
      * flush completes or times out. Use with extreme caution in production environments
      * as this is a destructive operation that cannot be undone.
@@ -2822,7 +2854,7 @@ public class SpyMemcached<T> extends AbstractDistributedCacheClient<T> implement
     }
 
     /**
-     * Asynchronously requests a flush from every connected Memcached server. The method returns
+     * Asynchronously requests a flush from every configured Memcached server. The method returns
      * after enqueueing without waiting for server responses; enqueueing can still block briefly if
      * the operation queue is full. The returned Future can be used to check when the operation
      * completes. Each server that accepts the destructive command invalidates all of its keys, and
@@ -2844,14 +2876,16 @@ public class SpyMemcached<T> extends AbstractDistributedCacheClient<T> implement
      * Requests whose transmission has already begun can still take effect.
      * No-argument {@link Future#get()} waits for server responses up to the configured operation timeout.
      * If the wait expires and a reply is already available during cleanup, the future keeps that result.
-     * Otherwise the first caller to attempt cancellation rethrows spymemcached's {@code RuntimeException}
+     * Otherwise the first caller to attempt cancellation rethrows a {@code RuntimeException}
      * with its {@link TimeoutException} cause. Later callers see a {@link CancellationException} caused
      * by that failure, or an {@link ExecutionException} wrapping it if cancellation did not take effect.
      * An interrupt during cleanup throws {@link InterruptedException} with the wait failure suppressed.
      * A caller-timed {@code get(timeout, unit)} never cancels the flush. It throws {@link TimeoutException}
-     * if its budget expires while cancellation is still being recorded. Once recorded, every get
-     * reports the same outcome. Abandoning a cancelled request may wait for a callback
-     * holding a node's operation monitor.
+     * if its budget expires while a cancellation requested through this future is still being recorded.
+     * If the driver has cancelled the flush, it throws {@link CancellationException} even with a zero
+     * timeout. It first waits, within its budget, for the remaining commands to be abandoned. Timed
+     * callers share one cleanup task, which continues in the background after a caller's deadline
+     * even if no one polls the future again. Once recorded, every get reports the same outcome.
      *
      * <p><b>Thread Safety:</b> This method is thread-safe but its effects are visible immediately to all clients
      * once the flush completes.
@@ -2884,7 +2918,7 @@ public class SpyMemcached<T> extends AbstractDistributedCacheClient<T> implement
     }
 
     /**
-     * Requests a delayed flush from every connected Memcached server.
+     * Requests a delayed flush from every configured Memcached server.
      * The method blocks until the scheduling completes or times out. The flush will occur on each
      * server that accepts the command after the delay expires. This destructive operation removes
      * all keys from those servers and cannot be undone. The delay is converted from milliseconds
@@ -2931,7 +2965,7 @@ public class SpyMemcached<T> extends AbstractDistributedCacheClient<T> implement
      *         would exceed spymemcached's signed 32-bit {@code int} expiration limit (epoch second {@code 2^31-1},
      *         roughly beyond the year 2038)
      * @throws CancellationException if the driver discards a pending flush
-     * @throws RuntimeException if the response wait times out or is interrupted
+     * @throws RuntimeException if the operation fails, or the response wait times out or is interrupted
      */
     public boolean flushAll(final long delay) throws IllegalStateException, IllegalArgumentException, CancellationException, RuntimeException {
         return Boolean.TRUE.equals(resultOf(enqueueFlush(delay)));
@@ -3094,9 +3128,10 @@ public class SpyMemcached<T> extends AbstractDistributedCacheClient<T> implement
      *                and resource teardown are outside this bound (unlike the constructor's operation
      *                {@code timeout}, this parameter permits zero).
      * @throws IllegalArgumentException if {@code timeout} is negative
-     * @throws RuntimeException if the calling thread is interrupted during the graceful wait, or if the
-     *         no-op operations used for that wait cannot be enqueued ({@link IllegalStateException});
-     *         the client is shut down in either case. With a positive timeout, a caller whose
+     * @throws RuntimeException if the calling thread is interrupted during the graceful wait, if the
+     *         no-op operations used for that wait cannot be enqueued ({@link IllegalStateException}),
+     *         or if the delegate's shutdown sequence fails unexpectedly;
+     *         the client is shut down in any case. With a positive timeout, a caller whose
      *         interrupt status is already set is refused at that enqueue step, and, as for cache
      *         operations, the refusal carries an {@link InterruptedException} cause. Whenever the cause
      *         is {@link InterruptedException}, the calling thread's interrupt status is set when this
@@ -3232,7 +3267,8 @@ public class SpyMemcached<T> extends AbstractDistributedCacheClient<T> implement
      * cache.isDisconnected();   // returns true even if the delegate has already been released
      * }</pre>
      *
-     * @return {@code true} if {@link #disconnect()} or {@link #disconnect(long)} has been invoked
+     * @return {@code true} if {@link #disconnect()} or {@link #disconnect(long)} (with a non-negative
+     *         timeout) has begun or completed disconnection
      */
     public boolean isDisconnected() {
         return isShutdown;
@@ -3311,8 +3347,8 @@ public class SpyMemcached<T> extends AbstractDistributedCacheClient<T> implement
      *
      * <p><b>Usage Examples:</b>
      * <pre>{@code
-     * // Internal usage pattern
-     * Future<Boolean> future = mc.set("key", 3600, "value");
+     * // Subclass usage pattern
+     * Future<Boolean> future = asyncPut("key", value, 3_600_000L);
      * Boolean result = resultOf(future);
      * }</pre>
      *
@@ -3321,7 +3357,8 @@ public class SpyMemcached<T> extends AbstractDistributedCacheClient<T> implement
      * @return the result value produced by the {@link Future}
      * @throws IllegalArgumentException if {@code future} is {@code null}
      * @throws IllegalStateException if a single or bulk read rejects a stored payload with
-     *         {@link IllegalArgumentException} after key validation
+     *         {@link IllegalArgumentException} after key validation, or receives an unexpected or
+     *         inconsistent server response
      * @throws RuntimeException if the {@link Future} execution fails or is cancelled, the calling
      *         thread is interrupted, or the configured operation timeout elapses
      */
@@ -3358,7 +3395,8 @@ public class SpyMemcached<T> extends AbstractDistributedCacheClient<T> implement
             // BulkGetFuture checks per-node failures before reporting a timeout. A discarded
             // request can therefore fail this read while requests to other nodes remain queued.
             // Convert first so cleanup diagnostics survive unwrapping the ExecutionException.
-            final ExecutionException reported = firstFailure(future, e);
+            final ExecutionException reported = firstFailure(future, e, future instanceof GetFuture<?> ? StatusCode.ERR_NOT_FOUND : null,
+                    future instanceof GetFuture<?> ? "read" : "operation");
             final boolean bulk = isBulkRead(future);
             // Both read paths have already validated the keys. Keep a payload rejection
             // distinct from invalid caller input and still cancel any pending bulk peers.
@@ -3392,7 +3430,8 @@ public class SpyMemcached<T> extends AbstractDistributedCacheClient<T> implement
     // Recover an earlier status for both synchronous and asynchronous callers, including
     // LOCK_ERROR, which the driver reports without setting the operation's error flag. A wait
     // that expires just as the operation ends sets the timeout flag over that earlier status too.
-    private static ExecutionException firstFailure(final Future<?> future, final ExecutionException failure) {
+    private static ExecutionException firstFailure(final Future<?> future, final ExecutionException failure, final StatusCode expectedNegativeReply,
+            final String command) {
         final OperationStatus status = singleKeyStatus(future);
         if (status != null) {
             final StatusCode code = status.getStatusCode();
@@ -3411,6 +3450,19 @@ public class SpyMemcached<T> extends AbstractDistributedCacheClient<T> implement
                 if (code == StatusCode.ERR_TEMP_FAIL || code == StatusCode.ERR_INTERNAL) {
                     return new ExecutionException(serverFailure(status));
                 }
+                if (code == StatusCode.ERR_DELTA_BADVAL) {
+                    // Counter overflow (> Long.MAX_VALUE) means the server already applied the delta;
+                    // recover it even if a redistributed clone was followed by original.cancel().
+                    return new ExecutionException(deltaOverflowFailure(status));
+                }
+                // Recover unexpected replies (e.g. EXISTS, ERR_CLIENT, unrecognized lines with null
+                // statusCode, NOT_FOUND on a store, or NOT_STORED on a delete) that arrived before
+                // a wait-expiry timeout or original-operation cancellation.
+                if (!status.isSuccess() && code != StatusCode.TIMEDOUT && code != StatusCode.CANCELLED
+                        && (expectedNegativeReply != null ? code != expectedNegativeReply
+                                : code != StatusCode.ERR_NOT_FOUND && code != StatusCode.ERR_NOT_STORED)) {
+                    return new ExecutionException(responseFailure(command, status));
+                }
             }
         }
         return failure;
@@ -3421,7 +3473,36 @@ public class SpyMemcached<T> extends AbstractDistributedCacheClient<T> implement
             return checkMutationReply(future, resultOf(future), negativeReply);
         } catch (final ExecutionException failure) {
             throw ExceptionUtil.toRuntimeException(failure);
+        } catch (final RuntimeException failure) {
+            throw unexpectedStatusFailure(future, failure, negativeReply, "mutation");
         }
+    }
+
+    private static RuntimeException unexpectedStatusFailure(final Future<?> future, final RuntimeException failure, final StatusCode expectedNegative,
+            final String command) {
+        // resultOf() is protected and overridable, so mutationResult() and sendMutation() keep
+        // calling it directly. If a store received NOT_FOUND or a delete/counter received
+        // NOT_STORED just before a timeout or original-op cancellation, upgrade it here once the
+        // command's expected negative status is known.
+        // An override can also fail on its own deadline while the request is still pending. The driver's
+        // getStatus() would then wait for the reply, up to another operation timeout, and could replace
+        // the override's exception with its own. Only a completed request has a status to recover.
+        if ((failure instanceof CancellationException || failure.getCause() instanceof TimeoutException || failure.getCause() instanceof CancellationException)
+                && future.isDone()) {
+            final OperationStatus status = singleKeyStatus(future);
+            if (status != null && !status.isSuccess()) {
+                final StatusCode code = status.getStatusCode();
+                // A reply can arrive after the latch wait expires but before the driver marks
+                // the operation timed out. The server has already applied a valid unsigned result.
+                if (code == StatusCode.ERR_DELTA_BADVAL) {
+                    return deltaOverflowFailure(status);
+                }
+                if (code != StatusCode.TIMEDOUT && code != StatusCode.CANCELLED && code != expectedNegative) {
+                    return ExceptionUtil.toRuntimeException(responseFailure(command, status));
+                }
+            }
+        }
+        return failure;
     }
 
     private static <R> R checkMutationReply(final Future<?> future, final R value, final StatusCode negativeReply) throws ExecutionException {
@@ -4624,7 +4705,8 @@ public class SpyMemcached<T> extends AbstractDistributedCacheClient<T> implement
      * out. Under the write lock, the first caller to time out polls for a late reply and otherwise
      * cancels once, recording the timeout as the cause of the cancellation or execution failure.
      * Only that caller rethrows the original wait failure. A caller-supplied deadline or an
-     * interruption ends that caller's wait without deciding the outcome.
+     * interruption ends that caller's wait without deciding the outcome, unless the deadline
+     * passes after the driver has cancelled the flush: that cancellation is then recorded.
      *
      * <p>Readers can wait concurrently. They take the read lock before publishing a reply or
      * cancellation so that the cancellation above, including its timeout cause, cannot be
@@ -4643,6 +4725,12 @@ public class SpyMemcached<T> extends AbstractDistributedCacheClient<T> implement
          * either lock across its {@code cancel} or {@code get} cannot deadlock.
          */
         private final ReentrantReadWriteLock cancelLock = new ReentrantReadWriteLock();
+        /** Guarded by this object's monitor. Only a driver cancellation with outstanding peers needs a worker. */
+        private DriverCleanup driverCleanup;
+
+        /** The outcome of a driver cancellation and the task abandoning its other commands, whose failures it suppresses. */
+        private record DriverCleanup(CancellationException cancellation, FutureTask<Boolean> task) {
+        }
 
         FlushFuture(final Future<Boolean> delegate) {
             this.delegate = delegate;
@@ -4739,6 +4827,10 @@ public class SpyMemcached<T> extends AbstractDistributedCacheClient<T> implement
                 return report();
             }
 
+            if (delegate instanceof final NodeFlushFuture tracked) {
+                return timedTrackedResult(tracked, startNanos, timeoutNanos);
+            }
+
             if (!lockRead(true, startNanos, timeoutNanos)) {
                 throw cancellationWaitTimedOut();
             }
@@ -4789,6 +4881,101 @@ public class SpyMemcached<T> extends AbstractDistributedCacheClient<T> implement
             return report();
         }
 
+        /**
+         * Waits on callback counts only. Even a zero-time poll must avoid isDone() and isCancelled():
+         * cancellation can arrive between a flag check and either probe, which can then block on a node.
+         */
+        private Boolean timedTrackedResult(final NodeFlushFuture tracked, final long startNanos, final long timeoutNanos)
+                throws InterruptedException, ExecutionException, TimeoutException {
+            // A zero-time poll can skip both the callback wait and the interruptible lock.
+            if (Thread.interrupted()) {
+                throw new InterruptedException();
+            }
+
+            final Boolean response;
+            try {
+                response = tracked.awaitResponse(remainingNanos(startNanos, timeoutNanos));
+            } catch (final TimeoutException timeout) {
+                if (outcome.get() != null) {
+                    return report();
+                }
+                // Cancellation can arrive as awaitResponse constructs its timeout. No worker
+                // has started on this path, so arrange cleanup even if our budget is exhausted.
+                if (!tracked.batch.flushCancelled) {
+                    throw timeout;
+                }
+                return awaitDriverCancellation(tracked, startNanos, timeoutNanos);
+            }
+
+            if (response == null) {
+                return awaitDriverCancellation(tracked, startNanos, timeoutNanos);
+            }
+            if (!recordResponse(response, true, startNanos, timeoutNanos)) {
+                throw cancellationWaitTimedOut();
+            }
+            return report();
+        }
+
+        /**
+         * Reports a flush the driver has cancelled. That outcome is already certain, and isDone() and
+         * isCancelled() expose it, so an exhausted budget must not turn it into a timeout. The budget only
+         * bounds the wait for the other nodes' commands to be abandoned.
+         */
+        private Boolean awaitDriverCancellation(final NodeFlushFuture tracked, final long startNanos, final long timeoutNanos)
+                throws InterruptedException, ExecutionException, TimeoutException {
+            // The read lock excludes only a cancellation made through this future, whose outcome can carry
+            // a timeout cause. Concurrent zero-time polls must not exclude, and so time out, one another.
+            if (!lockRead(true, startNanos, timeoutNanos)) {
+                throw cancellationWaitTimedOut();
+            }
+
+            final DriverCleanup cleanup;
+            try {
+                if (outcome.get() != null) {
+                    return report();
+                }
+                if (tracked.batch.completedNodes == tracked.batch.expectedNodes) {
+                    record(new CancellationException("Memcached flush was cancelled"));
+                    return report();
+                }
+
+                cleanup = startDriverCleanup(tracked.batch);
+                if (remainingNanos(startNanos, timeoutNanos) == 0) {
+                    record(cleanup.cancellation);
+                    return report();
+                }
+            } finally {
+                cancelLock.readLock().unlock();
+            }
+
+            try {
+                cleanup.task.get(remainingNanos(startNanos, timeoutNanos), TimeUnit.NANOSECONDS);
+            } catch (final TimeoutException stillCleaning) {
+                // A callback can hold a node's operation monitor. Leave the shared cleanup running.
+            } catch (final ExecutionException e) {
+                // The cleanup itself failed, for example on an exhausted heap. The flush is cancelled anyway.
+                CacheCleanup.suppressOnce(cleanup.cancellation, e.getCause());
+            }
+
+            if (!recordDelegateFailure(cleanup.cancellation, true, startNanos, timeoutNanos)) {
+                throw cancellationWaitTimedOut();
+            }
+            return report();
+        }
+
+        /** Starts abandoning the other nodes' commands, or returns the cleanup an earlier caller started. */
+        private synchronized DriverCleanup startDriverCleanup(final Batch batch) {
+            if (driverCleanup == null) {
+                final CancellationException cancellation = new CancellationException("Memcached flush was cancelled");
+                final DriverCleanup cleanup = new DriverCleanup(cancellation, new FutureTask<>(() -> batch.cancelPending(false, cancellation)));
+                // Publish only after start succeeds. A slow peer must retain at most one
+                // worker for the entire flush, without inheriting a caller's thread locals.
+                Thread.ofVirtual().inheritInheritableThreadLocals(false).start(cleanup.task);
+                driverCleanup = cleanup;
+            }
+            return driverCleanup;
+        }
+
         /** Polls the response latch under a lock. A caller timeout leaves the outcome open. */
         private void recordAvailableResponse() throws InterruptedException, TimeoutException {
             final Boolean response;
@@ -4808,15 +4995,7 @@ public class SpyMemcached<T> extends AbstractDistributedCacheClient<T> implement
         }
 
         private Boolean awaitDelegate(final long startNanos, final long timeoutNanos) throws InterruptedException, ExecutionException, TimeoutException {
-            if (delegate instanceof final NodeFlushFuture tracked) {
-                final Boolean response = tracked.awaitResponse(remainingNanos(startNanos, timeoutNanos));
-                if (response != null) {
-                    return response;
-                }
-            }
-
-            // Only cancellation cleanup and untracked delegates can still wait on node
-            // monitors. Keep those off the caller's thread to preserve its deadline.
+            // Untracked delegates can wait on node monitors after their latch opens.
             final FutureTask<Boolean> read = new FutureTask<>(() -> delegate.get(remainingNanos(startNanos, timeoutNanos), TimeUnit.NANOSECONDS));
             Thread.startVirtualThread(read);
             try {
@@ -4925,7 +5104,10 @@ public class SpyMemcached<T> extends AbstractDistributedCacheClient<T> implement
          */
         private void recordResponseUnderLock(final Boolean response) {
             if (outcome.get() == null) {
-                record(delegate.isCancelled() ? new CancellationException("Memcached flush was cancelled") : Boolean.TRUE.equals(response));
+                // Tracked replies already account for every node. Read the callback flag
+                // directly so publishing a result never triggers a scan of node monitors.
+                final boolean cancelled = delegate instanceof final NodeFlushFuture tracked ? tracked.batch.flushCancelled : delegate.isCancelled();
+                record(cancelled ? new CancellationException("Memcached flush was cancelled") : Boolean.TRUE.equals(response));
             }
         }
 

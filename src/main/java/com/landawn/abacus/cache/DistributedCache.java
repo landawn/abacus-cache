@@ -175,7 +175,9 @@ public class DistributedCache<K, V> extends AbstractCache<K, V> {
      * See {@link CacheFactory#createDistributedCache(DistributedCacheClient, String, int, long, long)}.
      *
      * @param client the distributed cache client to wrap (must not be {@code null})
-     * @param keyPrefix the key prefix to prepend to all keys (may be empty string or {@code null} for no prefix)
+     * @param keyPrefix the key prefix to prepend to all keys (may be empty string or {@code null} for no prefix).
+     *        A non-empty prefix is prepended verbatim, so it must consist of printable ASCII characters without
+     *        spaces or control characters
      * @param maxFailuresBeforeCircuitOpen number of consecutive read failures that opens the circuit.
      *        Zero and one both open it on the first failure.
      * @param retryDelay milliseconds to skip reads after the most recent failure while the circuit
@@ -272,7 +274,8 @@ public class DistributedCache<K, V> extends AbstractCache<K, V> {
      * }</pre>
      *
      * @param key the cache key, must not be {@code null}
-     * @return the cached value, or {@code null} if not found, expired, evicted, circuit breaker is open, or on error
+     * @return the cached value, or {@code null} if not found, expired, evicted, stored as {@code null}
+     *         (when supported by the client), circuit breaker is open, or on error
      * @throws IllegalStateException if the cache has been closed
      * @throws IllegalArgumentException if the key is null, or its string representation or the key returned by
      *         {@link #generateKey(Object)} is null or contains an unpaired UTF-16 surrogate. These checks apply
@@ -460,7 +463,9 @@ public class DistributedCache<K, V> extends AbstractCache<K, V> {
      * @param maxIdleTime ignored because the distributed client API supports only time-to-live
      * @return {@code true} if the operation was successful, {@code false} otherwise (as reported
      *         by the underlying cache client)
-     * @throws IllegalStateException if the cache has been closed
+     * @throws IllegalStateException if the cache has been closed, or if the underlying client rejects the
+     *         operation due to its state (for example, {@link SpyMemcached} when disconnected, when its
+     *         operation queue cannot accept the request, or when Memcached sends an unexpected reply)
      * @throws IllegalArgumentException if the key is null, its string representation or the generated key
      *         is null or contains an unpaired UTF-16 surrogate, if the underlying client rejects the generated
      *         cache key (e.g. it exceeds Memcached's 250-byte key limit after prefixing and Base64
@@ -473,10 +478,11 @@ public class DistributedCache<K, V> extends AbstractCache<K, V> {
      *         {@code liveTime} exceeding {@link Integer#MAX_VALUE} seconds / ~68 years)
      * @throws UnsupportedOperationException if the underlying client implements neither
      *         {@link DistributedCacheClient#put(String, Object, long)} nor its deprecated {@code set} alias
-     * @throws RuntimeException if key conversion fails, if a network error or timeout occurs, if the underlying client cannot encode
-     *         {@code value}, or if the server rejects {@code liveTime} (the bundled Redis clients pass the
-     *         millisecond {@code liveTime} directly to Redis, which may reject an extreme value that cannot be
-     *         represented as an absolute expiration); propagated from the underlying cache client
+     * @throws RuntimeException if converting {@code key} to a string or an overridden {@code generateKey}
+     *         fails, or if the underlying client fails (for example, a network error, timeout, interruption,
+     *         cancellation, encoding failure, or server rejection of {@code liveTime} — the bundled Redis
+     *         clients pass the millisecond {@code liveTime} directly to Redis, which may reject an extreme
+     *         value that cannot be represented as an absolute expiration)
      * @throws StackOverflowError if a Kryo-backed client (such as {@link JRedis}, {@link JRedisCluster},
      *         or {@link SpyMemcached} using {@link KryoTranscoder}) attempts to serialize a cyclic
      *         collection, map, or object array in {@code value}
@@ -502,14 +508,17 @@ public class DistributedCache<K, V> extends AbstractCache<K, V> {
      * }</pre>
      *
      * @param key the cache key, must not be {@code null}
-     * @throws IllegalStateException if the cache has been closed
+     * @throws IllegalStateException if the cache has been closed, or if the underlying client rejects the
+     *         operation due to its state (for example, {@link SpyMemcached} when disconnected, when its
+     *         operation queue cannot accept the request, or when Memcached sends an unexpected reply)
      * @throws IllegalArgumentException if the key is null, its string representation or the generated key
      *         is null or contains an unpaired UTF-16 surrogate, or the underlying client rejects the
      *         generated key (for example, because it exceeds Memcached's key-length limit)
      * @throws UnsupportedOperationException if the underlying client implements neither
      *         {@link DistributedCacheClient#remove(String)} nor its deprecated {@code delete} alias
-     * @throws RuntimeException if key conversion fails, or if the underlying client's removal operation fails
-     *         because of a network error or timeout
+     * @throws RuntimeException if converting {@code key} to a string or an overridden {@code generateKey}
+     *         fails, or if the underlying client's removal operation fails (for example, a network error,
+     *         timeout, cancellation, interruption, or server error)
      * @see #clear()
      * @see #generateKey(Object)
      * @see DistributedCacheClient#remove(String)
@@ -602,11 +611,13 @@ public class DistributedCache<K, V> extends AbstractCache<K, V> {
      * testCache.clear();   // requests a server-wide flush
      * }</pre>
      *
-     * @throws IllegalStateException if the cache has been closed or a Memcached server
-     *         reports an unsuccessful flush
+     * @throws IllegalStateException if the cache has been closed, if a Memcached server reports an
+     *         unsuccessful flush, or if the underlying client cannot enqueue the flush (for example,
+     *         {@link SpyMemcached} when its queue stays full or the calling thread is interrupted)
      * @throws UnsupportedOperationException if the underlying client does not support {@code flushAll}
      *         (the {@link AbstractDistributedCacheClient} base class throws this by default)
-     * @throws RuntimeException if a network error or timeout occurs (propagated from the underlying cache client)
+     * @throws RuntimeException if the underlying flush fails (for example, a network error, timeout,
+     *         cancellation, interruption, or server rejection; propagated from the underlying cache client)
      * @see DistributedCacheClient#flushAll()
      * @see #remove(Object)
      */
@@ -623,9 +634,10 @@ public class DistributedCache<K, V> extends AbstractCache<K, V> {
      * restores it if the client throws an {@link InterruptedException} directly. An {@link Error}
      * propagates, leaving this cache closed.
      *
-     * <p>Supported data operations and property mutations started after shutdown throw
-     * {@link IllegalStateException}. Asynchronous operations perform this check in the task.
-     * Property reads remain available. {@link #keySet()} and {@link #size()} always throw
+     * <p>Supported data operations and property mutations via {@link #setProperty(String, Object)}
+     * or {@link #removeProperty(String)} started after shutdown throw {@link IllegalStateException}.
+     * Direct mutation through {@link #getProperties()} bypasses this check. Asynchronous operations
+     * perform this check in the task. Property reads remain available. {@link #keySet()} and {@link #size()} always throw
      * {@link UnsupportedOperationException}. An operation already in progress can race with
      * the client disconnect.
      *

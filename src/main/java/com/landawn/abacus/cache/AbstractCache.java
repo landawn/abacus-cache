@@ -324,8 +324,9 @@ public abstract class AbstractCache<K, V> implements Cache<K, V> {
      * Can be used by cache implementations and users to store arbitrary properties.
      * Backed by a synchronized map so property operations through this cache or the live view
      * returned by {@link #getProperties()} are serialized. The custom wrapper below also delegates
-     * compound {@link java.util.Map} operations such as {@code putIfAbsent}, {@code compute}, and
-     * {@code merge} directly to that synchronized map. {@code forEach}, formatting, hashing, map equality,
+     * inherited {@link java.util.Map} default operations such as {@code computeIfAbsent}, {@code compute},
+     * and {@code merge} directly to that synchronized map (alongside {@link Properties}'s own delegated
+     * operations such as {@code putIfAbsent}). {@code forEach}, formatting, hashing, map equality,
      * and {@code containsValue} use shallow snapshots to keep value callbacks outside
      * the map lock. Conditional removals and replacements also compare values outside
      * the lock, then verify the mapping before changing it. Individual operations on the live

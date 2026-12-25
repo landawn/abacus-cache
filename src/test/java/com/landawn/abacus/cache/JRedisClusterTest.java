@@ -399,6 +399,38 @@ class JRedisClusterTest {
             verify(mockCluster, times(1)).mget(any(byte[][].class));
         }
 
+        @Test
+        void getBulkRetriesOnTryAgainBroadcastWithNullCause() {
+            final byte[] encodedFirst = cache.encode("first");
+            final byte[] encodedSecond = cache.encode("second");
+            final JedisBroadcastException broadcast = new JedisBroadcastException();
+            broadcast.addReply(new HostAndPort("10.0.0.1", 7000), List.of(encodedFirst));
+            broadcast.addReply(new HostAndPort("10.0.0.2", 7000), new JedisDataException("TRYAGAIN Multiple keys request during rehashing of slot"));
+            assertNull(broadcast.getCause());
+
+            when(mockCluster.mget(any(byte[][].class))).thenThrow(broadcast).thenReturn(List.of(encodedFirst)).thenReturn(List.of(encodedSecond));
+
+            assertEquals(Map.of("{tag}:a", "first", "{tag}:b", "second"), cache.getBulk("{tag}:a", "{tag}:b"));
+            verify(mockCluster, times(3)).mget(any(byte[][].class));
+        }
+
+        @Test
+        void getBulkDoesNotRetryOnNullCauseBroadcastWithoutTryAgainReplies() {
+            final JedisBroadcastException empty = new JedisBroadcastException();
+            assertNull(empty.getCause());
+            when(mockCluster.mget(any(byte[][].class))).thenThrow(empty);
+            assertSame(empty, assertThrows(JedisBroadcastException.class, () -> cache.getBulk("{tag}:a", "{tag}:b")));
+            verify(mockCluster, times(1)).mget(any(byte[][].class));
+
+            Mockito.reset(mockCluster);
+            final JedisBroadcastException successOnly = new JedisBroadcastException();
+            successOnly.addReply(new HostAndPort("10.0.0.1", 7000), "OK");
+            assertNull(successOnly.getCause());
+            when(mockCluster.mget(any(byte[][].class))).thenThrow(successOnly);
+            assertSame(successOnly, assertThrows(JedisBroadcastException.class, () -> cache.getBulk("{tag}:a", "{tag}:b")));
+            verify(mockCluster, times(1)).mget(any(byte[][].class));
+        }
+
         /** Redis error replies carry no node, so Jedis keeps only the last one from a batch split across slots. */
         @Test
         void getBulkRetryReportsAPersistentFailureThatJedisDroppedFromTheBroadcast() {

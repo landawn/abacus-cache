@@ -5,7 +5,9 @@
 package com.landawn.abacus.cache;
 
 import static com.landawn.abacus.cache.OffHeapTestSupport.assertReleasedConfiguration;
+import static com.landawn.abacus.cache.OffHeapTestSupport.entriesOf;
 import static com.landawn.abacus.cache.OffHeapTestSupport.installFailingReclamation;
+import static com.landawn.abacus.cache.OffHeapTestSupport.setActivityTime;
 import static com.landawn.abacus.cache.OffHeapTestSupport.totalOccupiedSlots;
 import static org.junit.jupiter.api.Assertions.assertArrayEquals;
 import static org.junit.jupiter.api.Assertions.assertEquals;
@@ -16,16 +18,24 @@ import static org.junit.jupiter.api.Assertions.assertSame;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 import static org.mockito.ArgumentMatchers.any;
+import static org.mockito.ArgumentMatchers.anyLong;
+import static org.mockito.ArgumentMatchers.contains;
+import static org.mockito.ArgumentMatchers.eq;
+import static org.mockito.Mockito.doReturn;
 import static org.mockito.Mockito.doThrow;
 import static org.mockito.Mockito.mock;
+import static org.mockito.Mockito.never;
 import static org.mockito.Mockito.verify;
 
 import java.io.IOException;
 import java.lang.reflect.Field;
+import java.lang.reflect.Method;
 import java.util.BitSet;
 import java.util.Map;
 import java.util.concurrent.ConcurrentHashMap;
+import java.util.concurrent.Executors;
 import java.util.concurrent.ScheduledExecutorService;
+import java.util.concurrent.ScheduledFuture;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicInteger;
@@ -248,6 +258,79 @@ class AbstractOffHeapCacheTest {
             assertThrows(IllegalStateException.class, () -> cache.put("key", new byte[1]));
             cache.close();
             verify(store).close();
+        }
+    }
+
+    @Test
+    @SuppressWarnings("unchecked")
+    void shutdownBeforeMaintenanceStartsCancelsScheduledFutureWithoutInterrupting() throws Exception {
+        final Runtime runtime = mock(Runtime.class);
+        final ScheduledExecutorService scheduler = mock(ScheduledExecutorService.class);
+        final ScheduledFuture<?> future = mock(ScheduledFuture.class);
+        doReturn(future).when(scheduler).scheduleWithFixedDelay(any(Runnable.class), anyLong(), anyLong(), any(TimeUnit.class));
+
+        try (IsolatedOffHeapClasses isolated = new IsolatedOffHeapClasses()) {
+            try (MockedStatic<Executors> executors = Mockito.mockStatic(Executors.class, Mockito.CALLS_REAL_METHODS)) {
+                executors.when(() -> Executors.unconfigurableScheduledExecutorService(any())).thenReturn(scheduler);
+                // Initialize the isolated AbstractOffHeapCache while Executors returns our mock scheduler.
+                isolated.base();
+            }
+
+            // Trigger shutdown immediately on the cache's own hook registration before maintenanceFuture is published.
+            Mockito.doAnswer(call -> {
+                call.<Thread> getArgument(0).run();
+                return null;
+            }).when(runtime).addShutdownHook(any(Thread.class));
+
+            try (MockedStatic<Runtime> runtimes = Mockito.mockStatic(Runtime.class)) {
+                runtimes.when(Runtime::getRuntime).thenReturn(runtime);
+                final Object builder = isolated.type("OffHeapCache").getMethod("builder").invoke(null);
+                builder.getClass().getMethod("capacityInMB", int.class).invoke(builder, 1);
+                builder.getClass().getMethod("evictDelay", long.class).invoke(builder, 60_000L);
+                builder.getClass().getMethod("build").invoke(builder);
+            }
+
+            verify(future).cancel(false);
+            verify(future, never()).cancel(true);
+        }
+    }
+
+    @Test
+    void backgroundVacatePassStillReclaimsEmptySegmentsWhenEvictionThrows() throws Exception {
+        final Logger logger = mock(Logger.class);
+        final OutOfMemoryError evictionOom = new OutOfMemoryError("cannot allocate eviction candidates");
+        final AtomicBoolean failEviction = new AtomicBoolean();
+        final OffHeapCache<String, byte[]> cache = new OffHeapCache<>(2, AbstractOffHeapCache.SEGMENT_SIZE, 0, 60_000L, 0L, 0.5f, null, null, null, false, null,
+                null) {
+            @Override
+            long memoryEntryCount() {
+                if (failEviction.get()) {
+                    throw evictionOom;
+                }
+                return super.memoryEntryCount();
+            }
+        };
+        try {
+            final Field loggerField = AbstractOffHeapCache.class.getDeclaredField("logger");
+            loggerField.setAccessible(true);
+            loggerField.set(cache, logger);
+
+            assertTrue(cache.put("expired", new byte[AbstractOffHeapCache.SEGMENT_SIZE]));
+            assertTrue(cache.put("live", new byte[64]));
+            setActivityTime(entriesOf(cache).get("expired").activityPrint, "createdTime", 0L);
+
+            failEviction.set(true);
+            final Method runBackgroundPass = AbstractOffHeapCache.class.getDeclaredMethod("runBackgroundPass", boolean.class);
+            runBackgroundPass.setAccessible(true);
+            runBackgroundPass.invoke(cache, true);
+
+            // The expired 1 MB entry's segment must have been reclaimed despite eviction throwing OOM.
+            assertEquals(Map.of(64, Map.of(1, 1)), cache.stats().occupiedSlots());
+            assertEquals(1, cache.size());
+            verify(logger).warn(contains("vacate pass failed"), eq(evictionOom));
+        } finally {
+            failEviction.set(false);
+            cache.close();
         }
     }
 

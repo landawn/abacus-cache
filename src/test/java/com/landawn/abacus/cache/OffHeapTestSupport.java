@@ -13,10 +13,13 @@ import static org.junit.jupiter.api.Assertions.assertTrue;
 import java.lang.reflect.Field;
 import java.lang.reflect.Method;
 import java.nio.ByteBuffer;
+import java.util.LinkedHashMap;
 import java.util.Map;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.atomic.AtomicBoolean;
+import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.locks.ReentrantReadWriteLock;
+import java.util.function.Function;
 
 import org.junit.jupiter.api.function.Executable;
 
@@ -64,6 +67,26 @@ final class OffHeapTestSupport {
         final Field field = AbstractOffHeapCache.class.getDeclaredField("lifecycleLock");
         field.setAccessible(true);
         return (ReentrantReadWriteLock) field.get(cache);
+    }
+
+    /**
+     * Makes the calling thread's next cleanup warning fail to queue. Prefer this to mocking the
+     * construction of a JDK map, which can also break the mocking framework's own use of that class.
+     */
+    @SuppressWarnings("unchecked")
+    static void failNextWarningQueue(final AbstractOffHeapCache<?, ?> cache, final Error failure) throws ReflectiveOperationException {
+        final Field warningsField = AbstractOffHeapCache.class.getDeclaredField("cleanupWarnings");
+        final Field batchesField = AbstractOffHeapCache.class.getDeclaredField("pendingWarningBatches");
+        warningsField.setAccessible(true);
+        batchesField.setAccessible(true);
+        // The operation detaches this batch when it ends, like one that deferWarning() created.
+        ((ThreadLocal<Map<String, Object>>) warningsField.get(cache)).set(new LinkedHashMap<>() {
+            @Override
+            public Object computeIfAbsent(final String message, final Function<? super String, ?> factory) {
+                throw failure;
+            }
+        });
+        ((AtomicInteger) batchesField.get(cache)).incrementAndGet();
     }
 
     static AtomicBoolean vacatingGateOf(final AbstractOffHeapCache<?, ?> cache) throws ReflectiveOperationException {

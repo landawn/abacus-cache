@@ -89,9 +89,9 @@ public interface Cache<K, V> {
     long DEFAULT_LIVE_TIME = 3 * 60 * 60 * 1000L;
 
     /**
-     * Default idle timeout of 30 minutes, in milliseconds. This applies to the same constructors
-     * as {@link #DEFAULT_LIVE_TIME}. Implementations such as {@link DistributedCache} ignore
-     * {@code maxIdleTime}.
+     * Default idle timeout of 30 minutes, in milliseconds. This applies to the same constructors and
+     * factory methods as {@link #DEFAULT_LIVE_TIME}, except implementations such as
+     * {@link DistributedCache} that ignore {@code maxIdleTime}.
      */
     long DEFAULT_MAX_IDLE_TIME = 30 * 60 * 1000L;
 
@@ -586,9 +586,9 @@ public interface Cache<K, V> {
      * }</pre>
      *
      * @return the number of cache entries (may be an estimate depending on implementation)
-     * @throws IllegalStateException if the cache has been closed
+     * @throws IllegalStateException if the operation is supported and the cache has been closed
      * @throws UnsupportedOperationException if the operation is not supported by this implementation
-     *         (e.g., {@link DistributedCache} and {@link Ehcache} always throw it)
+     *         (e.g., {@link DistributedCache} and {@link Ehcache} always throw it, including after shutdown)
      * @see #keySet()
      * @see #clear()
      */

@@ -402,10 +402,10 @@ public class Ehcache<K, V> extends AbstractCache<K, V> {
      * @return {@code true} if the entry was removed, {@code false} otherwise
      * @throws IllegalStateException if the cache has been closed, or if the underlying Ehcache instance is not available
      * @throws IllegalArgumentException if {@code key} or {@code value} is {@code null}
-     * @throws ClassCastException if {@code key} or {@code value} does not match the underlying cache's configured types
+     * @throws ClassCastException if {@code key}, {@code value}, or a loaded value does not match the underlying cache's configured types
      * @throws CacheLoadingException if a configured cache loader fails
      * @throws CacheWritingException if a configured cache writer fails
-     * @throws RuntimeException if the configured resilience strategy fails while handling a store failure
+     * @throws RuntimeException if a configured copier or resilience strategy fails
      */
     public boolean remove(final K key, final V value)
             throws IllegalStateException, IllegalArgumentException, ClassCastException, CacheLoadingException, CacheWritingException, RuntimeException {
@@ -470,7 +470,7 @@ public class Ehcache<K, V> extends AbstractCache<K, V> {
      * @return {@code true} if the value was replaced, {@code false} otherwise
      * @throws IllegalStateException if the cache has been closed, or if the underlying Ehcache instance is not available
      * @throws IllegalArgumentException if {@code key}, {@code oldValue}, or {@code newValue} is {@code null}
-     * @throws ClassCastException if {@code key}, {@code oldValue}, or {@code newValue} does not match the underlying cache's configured types
+     * @throws ClassCastException if {@code key}, {@code oldValue}, {@code newValue}, or a loaded value does not match the underlying cache's configured types
      * @throws CacheLoadingException if a configured cache loader fails
      * @throws CacheWritingException if a configured cache writer fails
      * @throws RuntimeException if a configured copier or resilience strategy fails
@@ -511,8 +511,8 @@ public class Ehcache<K, V> extends AbstractCache<K, V> {
      * already have succeeded. Inspect the success and failure maps carried by
      * {@link BulkCacheLoadingException} before deciding whether to retry.
      *
-     * <p><b>Note:</b> This is an Ehcache-specific method not present in the base Cache interface,
-     * delegating to Ehcache's native {@code getAll}.
+     * <p><b>Note:</b> This adapter method is not part of the base {@link com.landawn.abacus.cache.Cache Cache}
+     * interface; it delegates to Ehcache's native {@code getAll}.
      *
      * <p><b>Thread Safety:</b> This method is thread-safe. Ehcache guarantees thread-safe
      * concurrent bulk operations.
@@ -575,8 +575,8 @@ public class Ehcache<K, V> extends AbstractCache<K, V> {
      * to Ehcache's resilience strategy instead. The default strategy can return normally after
      * dropping the requested keys from the cache, including mappings that existed before the call.
      *
-     * <p><b>Note:</b> This is an Ehcache-specific method not present in the base Cache interface,
-     * delegating to Ehcache's native {@code putAll}.
+     * <p><b>Note:</b> This adapter method is not part of the base {@link com.landawn.abacus.cache.Cache Cache}
+     * interface; it delegates to Ehcache's native {@code putAll}.
      *
      * <p><b>Thread Safety:</b> This method is thread-safe. Ehcache guarantees thread-safe
      * concurrent bulk operations.
@@ -632,8 +632,8 @@ public class Ehcache<K, V> extends AbstractCache<K, V> {
      * <p><b>&#9888;&#65039; Partial removal:</b> A {@link BulkCacheWritingException} can report
      * both successful and failed removals; the operation is not all-or-nothing.
      *
-     * <p><b>Note:</b> This is an Ehcache-specific method not present in the base Cache interface,
-     * delegating to Ehcache's native {@code removeAll}.
+     * <p><b>Note:</b> This adapter method is not part of the base {@link com.landawn.abacus.cache.Cache Cache}
+     * interface; it delegates to Ehcache's native {@code removeAll}.
      *
      * <p><b>Thread Safety:</b> This method is thread-safe. Ehcache guarantees thread-safe
      * concurrent bulk operations.

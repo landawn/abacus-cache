@@ -261,8 +261,9 @@ abstract class AbstractJedisCacheClient<T> extends AbstractDistributedCacheClien
      * @return the {@link UnifiedJedis} client that owns the key, never {@code null}
      * @throws IllegalArgumentException if {@code keyBytes} is {@code null} and the implementation
      *         requires the key for client-side routing
+     * @throws IllegalStateException if pool closure has begun
      */
-    protected abstract UnifiedJedis clientFor(byte[] keyBytes) throws IllegalArgumentException;
+    protected abstract UnifiedJedis clientFor(byte[] keyBytes) throws IllegalArgumentException, IllegalStateException;
 
     /**
      * Retrieves a value from the cache by its key.
@@ -370,10 +371,10 @@ abstract class AbstractJedisCacheClient<T> extends AbstractDistributedCacheClien
      * // "user:1" exists, "user:2" is missing
      * Map<String, User> found = cache.getBulk("user:1", "user:2");   // size == 1; contains only "user:1"
      *
-     * // Edge: no arguments -> empty (never null) map; no GET is issued
+     * // Edge: no arguments -> empty (never null) map; no Redis command is issued
      * Map<String, User> none = cache.getBulk();                      // returns an empty map
      *
-     * // Negative: a null element throws; no GET is issued for any key
+     * // Negative: a null element throws; no Redis command is issued for any key
      * cache.getBulk("user:1", null, "user:3");                      // throws IllegalArgumentException
      * }</pre>
      *
@@ -386,7 +387,7 @@ abstract class AbstractJedisCacheClient<T> extends AbstractDistributedCacheClien
      *         command, a Redis node returns the wrong number of results for an {@code MGET} batch, or the
      *         returned bytes cannot be decoded by the configured Kryo serializers
      * @see #get(String)
-     * @see DistributedCacheClient#getBulk(Collection)
+     * @see #getBulk(Collection)
      */
     @Override
     public Map<String, T> getBulk(final String... keys) throws IllegalStateException, IllegalArgumentException, RuntimeException {
@@ -411,7 +412,7 @@ abstract class AbstractJedisCacheClient<T> extends AbstractDistributedCacheClien
      * List<String> ids = List.of("user:1", "user:2", "user:3");
      * Map<String, User> users = cache.getBulk(ids);                  // contains only the keys that exist
      *
-     * // Edge: empty collection -> empty (never null) map; no GET is issued
+     * // Edge: empty collection -> empty (never null) map; no Redis command is issued
      * Map<String, User> none = cache.getBulk(List.of());            // returns an empty map
      *
      * // Negative: a null collection throws (validated before any network call)
@@ -427,7 +428,7 @@ abstract class AbstractJedisCacheClient<T> extends AbstractDistributedCacheClien
      *         command, a Redis node returns the wrong number of results for an {@code MGET} batch, or the
      *         returned bytes cannot be decoded by the configured Kryo serializers
      * @see #get(String)
-     * @see DistributedCacheClient#getBulk(String...)
+     * @see #getBulk(String...)
      */
     @Override
     public Map<String, T> getBulk(final Collection<String> keys) throws IllegalStateException, IllegalArgumentException, RuntimeException {
@@ -437,13 +438,12 @@ abstract class AbstractJedisCacheClient<T> extends AbstractDistributedCacheClien
     }
 
     /**
-     * Copies and validates distinct keys in one pass. Besides insulating the operation from later
-     * caller mutations, the single pass avoids the validate-then-iterate time-of-check/time-of-use
-     * gap that would otherwise be observable for concurrent or custom collections.
+     * Copies and validates distinct keys from a non-null array in one pass, insulating the
+     * operation from concurrent caller mutation of the array.
      *
-     * @param keys the keys to copy and validate; must not be {@code null} or contain {@code null} elements
+     * @param keys the non-null key array to copy and validate; must not contain {@code null} elements
      * @return a private snapshot of the distinct validated keys, in first-occurrence order, never {@code null}
-     * @throws IllegalArgumentException if {@code keys} is {@code null}, contains a {@code null} element,
+     * @throws IllegalArgumentException if {@code keys} contains a {@code null} element,
      *         or contains a key with an unpaired UTF-16 surrogate
      */
     private Map<String, byte[]> snapshotBulkKeys(final String[] keys) throws IllegalArgumentException {
@@ -462,6 +462,16 @@ abstract class AbstractJedisCacheClient<T> extends AbstractDistributedCacheClien
         return keyBytesSnapshot;
     }
 
+    /**
+     * Copies and validates distinct keys in one pass. Besides insulating the operation from later
+     * caller mutations, the single pass avoids the validate-then-iterate time-of-check/time-of-use
+     * gap that would otherwise be observable for concurrent or custom collections.
+     *
+     * @param keys the keys to copy and validate; must not be {@code null} or contain {@code null} elements
+     * @return a private snapshot of the distinct validated keys, in first-occurrence order, never {@code null}
+     * @throws IllegalArgumentException if {@code keys} is {@code null}, contains a {@code null} element,
+     *         or contains a key with an unpaired UTF-16 surrogate
+     */
     private Map<String, byte[]> snapshotBulkKeys(final Collection<String> keys) throws IllegalArgumentException {
         N.checkArgNotNull(keys, cs.keys);
 
@@ -815,6 +825,10 @@ abstract class AbstractJedisCacheClient<T> extends AbstractDistributedCacheClien
      * it will be automatically created with the delta value. The operation is O(1) time complexity.
      * If the key is not an integer or the result exceeds Redis's signed 64-bit range, an error occurs.
      *
+     * <p>Redis serializes concurrent increments on the server. A lost response leaves the
+     * outcome uncertain, and a retry can apply the increment again. The cluster client may
+     * retry internally after a connection failure.
+     *
      * <p><b>Usage Examples:</b>
      * <pre>{@code
      * long score = cache.incr("player:score:123", 10);            // returns 10 the first time
@@ -858,6 +872,10 @@ abstract class AbstractJedisCacheClient<T> extends AbstractDistributedCacheClien
      * Redis allows negative values. The operation is O(1) time complexity. If the key is not an
      * integer or the result exceeds Redis's signed 64-bit range, an error occurs.
      *
+     * <p>Redis serializes concurrent decrements on the server. A lost response leaves the
+     * outcome uncertain, and a retry can apply the decrement again. The cluster client may
+     * retry internally after a connection failure.
+     *
      * <p><b>Usage Examples:</b>
      * <pre>{@code
      * long stock = cache.decr("product:stock:123");                // value after decrement
@@ -896,6 +914,10 @@ abstract class AbstractJedisCacheClient<T> extends AbstractDistributedCacheClien
      * it will be automatically created with the negative delta value. Unlike Memcached where values
      * cannot go below 0, Redis allows negative values. The operation is O(1) time complexity. If the
      * key is not an integer or the result exceeds Redis's signed 64-bit range, an error occurs.
+     *
+     * <p>Redis serializes concurrent decrements on the server. A lost response leaves the
+     * outcome uncertain, and a retry can apply the decrement again. The cluster client may
+     * retry internally after a connection failure.
      *
      * <p><b>Usage Examples:</b>
      * <pre>{@code
@@ -948,7 +970,7 @@ abstract class AbstractJedisCacheClient<T> extends AbstractDistributedCacheClien
 
     /**
      * Removes all keys from all connected Redis instances. Concrete subclasses implement this
-     * according to their topology (every standalone shard for {@link JRedis}; every cluster master
+     * according to their topology (every standalone shard for {@link JRedis}; every cluster primary
      * node for {@link JRedisCluster}).
      *
      * @throws IllegalStateException if this client has been disconnected or is being disconnected

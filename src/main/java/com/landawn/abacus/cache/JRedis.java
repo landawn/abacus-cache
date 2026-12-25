@@ -63,8 +63,8 @@ import redis.clients.jedis.UnifiedJedis;
  * stable for as long as cached data can be read.
  * Upgrade all readers before writing UUIDs, sub-millisecond timestamps or the later occurrence
  * of a repeated local time, or use a fresh prefix. If a global registration takes the built-in
- * {@code ZonedDateTime} ID, older readers can reject any new {@code ZonedDateTime} value.
- * The cache assigns a free ID in that case, leaving the application's registration intact.
+ * {@code Timestamp} or {@code ZonedDateTime} ID, older readers can reject any new value of that
+ * type. The cache assigns a free ID in that case, leaving the application's registration intact.
  * Counters use decimal strings and need separate keys from serialized objects.
  * {@code incr(key, 0)} reads a counter and creates it without expiration if missing.
  *
@@ -132,13 +132,13 @@ public class JRedis<T> extends AbstractJedisCacheClient<T> {
     private volatile Shards shards;
 
     /**
-     * Creates a new JRedis instance with the default timeout.
+     * Creates a new JRedis instance with the default timeout ({@value #DEFAULT_TIMEOUT} ms).
      * The server URL should contain comma- or whitespace-separated {@code host:port} pairs for one or
      * more Redis instances.
      * Data is distributed across all specified Redis instances using client-side sharding for
      * horizontal scaling.
      *
-     * <p>Each Redis instance becomes a shard backed by its own connection pool. When storing or
+     * <p>Each distinct Redis instance becomes a shard backed by its own connection pool. When storing or
      * retrieving data, the owning shard is determined by hashing the key with CRC-32 modulo the number
      * of configured addresses, including repeated addresses.
      *
@@ -155,7 +155,7 @@ public class JRedis<T> extends AbstractJedisCacheClient<T> {
      * }
      * }</pre>
      *
-     * @param serverUrl the Redis server URL(s) as comma- or whitespace-separated {@code host:port} pairs. Must not be {@code null}, empty, or blank.
+     * @param serverUrl the Redis server URL(s) as comma- or whitespace-separated {@code host:port} pairs (ports must be in {@code [1, 65535]}). Must not be {@code null}, empty, or blank.
      * @throws IllegalArgumentException if {@code serverUrl} is {@code null}, empty, blank, or contains an invalid server address
      * @throws IllegalStateException if the optional Kryo dependency is not on the classpath or cannot be initialized (checked
      *         before any shard client is built)
@@ -191,14 +191,14 @@ public class JRedis<T> extends AbstractJedisCacheClient<T> {
      * cache.put("key", data, 7200000);                                      // Cache for 2 hours; returns true
      * Data retrieved = cache.get("key");                                    // the cached Data, or null
      *
-     * // Negative: a non-positive timeout is rejected (checkArgPositive)
+     * // Negative: a non-positive timeout is rejected (timeout must be positive)
      * JRedis<Data> zero = new JRedis<>("localhost:6379", 0);              // throws IllegalArgumentException
      *
      * // Negative: a timeout above Integer.MAX_VALUE ms cannot fit the int Jedis API
      * JRedis<Data> tooBig = new JRedis<>("localhost:6379", Integer.MAX_VALUE + 1L);   // throws IllegalArgumentException
      * }</pre>
      *
-     * @param serverUrl the Redis server URL(s) as comma- or whitespace-separated {@code host:port} pairs. Must not be {@code null}, empty, or blank.
+     * @param serverUrl the Redis server URL(s) as comma- or whitespace-separated {@code host:port} pairs (ports must be in {@code [1, 65535]}). Must not be {@code null}, empty, or blank.
      * @param timeout the pool wait, connection and socket read timeout in milliseconds, from 1 to {@link Integer#MAX_VALUE}
      * @throws IllegalArgumentException if {@code serverUrl} is {@code null}, empty, blank, or contains an invalid server address,
      *         or if {@code timeout} is not positive or exceeds {@link Integer#MAX_VALUE}
@@ -233,8 +233,8 @@ public class JRedis<T> extends AbstractJedisCacheClient<T> {
      * }
      * }</pre>
      *
-     * @param serverUrl the Redis server URL(s) as comma- or whitespace-separated {@code host:port} pairs;
-     *                  must not be {@code null}, empty, or blank
+     * @param serverUrl the Redis server URL(s) as comma- or whitespace-separated {@code host:port} pairs
+     *                  (ports must be in {@code [1, 65535]}); must not be {@code null}, empty, or blank
      * @param clientConfig the Jedis client configuration (timeouts, credentials, TLS, database, etc.); must not be {@code null}
      * @param poolConfig the commons-pool2 configuration applied to each shard's connection pool; must not be {@code null}.
      *                   When exhausted, the pool fails immediately if {@code blockWhenExhausted} is {@code false}.

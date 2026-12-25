@@ -51,9 +51,9 @@ import net.spy.memcached.transcoders.Transcoder;
  * inspects the registrations. Complete all {@link ParserFactory#registerKryo} calls before using
  * the default codecs and keep the configuration identical on every node. Upgrade readers before
  * writing UUIDs, sub-millisecond timestamps or the later occurrence of a repeated local time,
- * or use a fresh key namespace. If a global registration displaces {@code ZonedDateTime} from
- * its built-in ID, the cache assigns it a free ID. In that case, upgrade readers before writing
- * any {@code ZonedDateTime}. A caller-supplied parser retains its own registrations and serializers.
+ * or use a fresh key namespace. If a global registration displaces {@code Timestamp} or
+ * {@code ZonedDateTime} from its built-in ID, the cache assigns it a free ID. In that case,
+ * upgrade readers before writing any value of the displaced type. A caller-supplied parser retains its own registrations and serializers.
  *
  * <p><b>Object graphs.</b> {@link KryoParser} disables reference tracking. With the default
  * serializers, shared references can become separate objects after a round trip. Cycles such
@@ -135,7 +135,7 @@ public class KryoTranscoder<T> implements Transcoder<T> {
      * String decoded = transcoder.decode(encoded);   // "Alice" -- equal to the encoded value
      * }</pre>
      *
-     * @throws IllegalStateException if the optional Kryo dependency is unavailable
+     * @throws IllegalStateException if the optional Kryo dependency is unavailable or cannot be initialized
      * @see #KryoTranscoder(int)
      * @see CachedData#MAX_SIZE
      */
@@ -177,7 +177,7 @@ public class KryoTranscoder<T> implements Transcoder<T> {
      *
      * @param maxSize the maximum size in bytes for cached objects; must be positive
      * @throws IllegalArgumentException if {@code maxSize} is not positive
-     * @throws IllegalStateException if the optional Kryo dependency is unavailable
+     * @throws IllegalStateException if the optional Kryo dependency is unavailable or cannot be initialized
      * @see #KryoTranscoder(int, KryoParser)
      */
     public KryoTranscoder(final int maxSize) throws IllegalArgumentException, IllegalStateException {
@@ -311,7 +311,7 @@ public class KryoTranscoder<T> implements Transcoder<T> {
      * byte[] serialized = cached.getData();       // non-empty Kryo payload (serialized.length > 0)
      * String back = transcoder.decode(cached);    // "John" -- round-trips equal
      *
-     * // Encode null is supported: a non-null CachedData is produced...
+     * // Encoding null is supported: a non-null CachedData is produced...
      * CachedData nullData = transcoder.encode(null);   // never null
      * String none = transcoder.decode(nullData);       // null -- decodes back to null
      *
@@ -608,7 +608,7 @@ public class KryoTranscoder<T> implements Transcoder<T> {
      *
      * @param d the cached data to decode and deserialize; if {@code null}, {@code null} is returned
      * @return the deserialized object of type {@code T}, or {@code null} if {@code d} is
-     *         {@code null}, its data is empty (with {@code flags == 0}), or {@code null} was originally encoded.
+     *         {@code null}, its data is {@code null} or empty (with {@code flags == 0}), or {@code null} was originally encoded.
      *         Empty data is accepted for compatibility. {@link #encode(Object)} always emits at least a class or null tag.
      * @throws IllegalArgumentException if the payload exceeds {@link #getMaxSize()} or the parser's
      *         Kryo registrations assign one registration ID to two different classes

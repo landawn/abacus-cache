@@ -87,6 +87,7 @@ public final class CacheFactory {
      * @throws RejectedExecutionException if {@code evictDelay} is positive and the pool's maintenance scheduler rejects the eviction task
      * @throws IllegalStateException if the JVM is already shutting down when the underlying pool registers its shutdown hook
      * @see #createLocalCache(int, long, long, long)
+     * @see #createLocalCache(KeyedObjectPool)
      * @see #createLocalCache(KeyedObjectPool, long, long)
      */
     public static <K, V> LocalCache<K, V> createLocalCache(final int capacity, final long evictDelay)
@@ -120,6 +121,7 @@ public final class CacheFactory {
      * @throws RejectedExecutionException if {@code evictDelay} is positive and the pool's maintenance scheduler rejects the eviction task
      * @throws IllegalStateException if the JVM is already shutting down when the underlying pool registers its shutdown hook
      * @see #createLocalCache(int, long)
+     * @see #createLocalCache(KeyedObjectPool)
      * @see #createLocalCache(KeyedObjectPool, long, long)
      */
     public static <K, V> LocalCache<K, V> createLocalCache(final int capacity, final long evictDelay, final long defaultLiveTime, final long defaultMaxIdleTime)
@@ -421,8 +423,12 @@ public final class CacheFactory {
      * {@code CacheManager}) before passing it in: the wrapper ignores the per-entry
      * {@code liveTime}/{@code maxIdleTime} arguments.
      *
-     * <p><b>Shared-instance impact:</b> closing the returned wrapper neither clears nor closes
-     * {@code ehcache}; its lifecycle stays with its {@code CacheManager} (matching {@link #createCaffeineCache}).
+     * <p><b>Shared-instance impact:</b> Closing the returned wrapper neither clears nor closes
+     * {@code ehcache}; its lifecycle stays with its {@code CacheManager} or, for a standalone
+     * {@link org.ehcache.UserManagedCache}, with the code that built it (matching
+     * {@link #createCaffeineCache}). Use {@link Ehcache#Ehcache(org.ehcache.UserManagedCache, boolean)}
+     * with {@code closeOnClose = true} to close a standalone {@code UserManagedCache} when the wrapper
+     * closes.
      *
      * <p><b>Usage Examples:</b>
      * <pre>{@code
@@ -462,6 +468,7 @@ public final class CacheFactory {
      * @throws IllegalArgumentException if client is null
      * @see #createDistributedCache(DistributedCacheClient, String)
      * @see #createDistributedCache(DistributedCacheClient, String, int, long)
+     * @see #createDistributedCache(DistributedCacheClient, String, int, long, long)
      * @see #createCache(String)
      */
     public static <K, V> DistributedCache<K, V> createDistributedCache(final DistributedCacheClient<V> client) throws IllegalArgumentException {
@@ -494,6 +501,7 @@ public final class CacheFactory {
      *         character, a space, or a control character
      * @see #createDistributedCache(DistributedCacheClient)
      * @see #createDistributedCache(DistributedCacheClient, String, int, long)
+     * @see #createDistributedCache(DistributedCacheClient, String, int, long, long)
      * @see #createCache(String)
      */
     public static <K, V> DistributedCache<K, V> createDistributedCache(final DistributedCacheClient<V> client, final String keyPrefix)

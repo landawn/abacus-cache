@@ -120,7 +120,8 @@ import lombok.experimental.Accessors;
  *     one callback, the other uses the ordinary parser format.</li>
  * <li>{@code byte[]} and {@link java.nio.ByteBuffer} values bypass serialization. A buffer stores
  *     bytes from index zero up to, but excluding, its position. A flipped buffer therefore stores
- *     zero bytes. A multi-block memory put stages direct and read-only buffers one block at a time.
+ *     zero bytes. Memory puts stage direct and read-only buffers through a heap scratch array
+ *     (one block at a time for multi-block values).
  *     Disk writes and reads require a heap array large enough for the entire value. Buffer reads
  *     return independent writable, array-backed heap buffers for all inputs, including direct,
  *     read-only, and file-mapped buffers. A returned buffer's position and limit both equal the
@@ -186,7 +187,8 @@ import lombok.experimental.Accessors;
  * fails for a value that could fit in an empty cache and disk fallback is unavailable or
  * declines the write, the put normally returns {@code false}. It may also request asynchronous
  * eviction, even with periodic maintenance disabled. If the shared executor rejects that
- * request, the put throws {@link RejectedExecutionException}. A disk fallback write that throws
+ * request, the put throws {@link RejectedExecutionException} (or {@link IllegalStateException}
+ * if the shared async executor was shut down). A disk fallback write that throws
  * also requests eviction. Its exception stays primary and retains the first scheduling failure
  * of each type as a suppressed exception. Failures after a successful disk write do not request
  * eviction. A pass removes expired memory entries first, then selects the least recently accessed
@@ -271,7 +273,8 @@ public class OffHeapCache<K, V> extends AbstractOffHeapCache<K, V> {
 
     /**
      * Creates an OffHeapCache with specified capacity and eviction delay.
-     * Uses default TTL of 3 hours and idle time of 30 minutes.
+     * Uses default {@link Cache#DEFAULT_LIVE_TIME TTL of 3 hours} and
+     * {@link Cache#DEFAULT_MAX_IDLE_TIME idle time of 30 minutes}.
      * The eviction delay controls how frequently the cache scans for expired entries and reclaims empty segments.
      * The cache uses Kryo serialization by default if available, otherwise falls back to JSON serialization.
      *
@@ -289,7 +292,6 @@ public class OffHeapCache<K, V> extends AbstractOffHeapCache<K, V> {
      * Data data = new Data();
      * cache.put(123L, data, 7200000, 3600000);   // 2h TTL, 1h idle
      * Data retrieved = cache.getOrNull(123L);
-     *
      * }</pre>
      *
      * @param capacityInMB the total off-heap memory to allocate in megabytes. Must be positive.
@@ -325,7 +327,6 @@ public class OffHeapCache<K, V> extends AbstractOffHeapCache<K, V> {
      *
      * cache.put("key1", "data".getBytes());
      * byte[] data = cache.getOrNull("key1");
-     *
      * }</pre>
      *
      * @param capacityInMB the total off-heap memory to allocate in megabytes. Must be positive.
@@ -364,36 +365,37 @@ public class OffHeapCache<K, V> extends AbstractOffHeapCache<K, V> {
      * @param capacityInMB the total off-heap memory to allocate in megabytes. Must be positive.
      *                     The actual capacity will be {@code capacityInMB * 1048576L} bytes.
      * @param maxBlockSize maximum size of a single memory block in bytes for memory allocation efficiency.
-     *                     Must be between 1024 and SEGMENT_SIZE (1,048,576). The value is rounded up to the
-     *                     nearest multiple of MIN_BLOCK_SIZE (64 bytes). Values larger than maxBlockSize
+     *                     Must be between 1024 and {@code SEGMENT_SIZE} (1,048,576). The value is rounded up to the
+     *                     nearest multiple of {@code MIN_BLOCK_SIZE} (64 bytes). Values larger than {@code maxBlockSize}
      *                     will be split across multiple blocks. Unlike {@link Builder#build()}, this
      *                     constructor performs no {@code 0}-to-default substitution; pass 8192 for the
      *                     conventional block size.
-     * @param evictDelay the delay between eviction runs in milliseconds. Use 0 or negative to disable periodic maintenance.
-     * @param defaultLiveTime default time-to-live for entries in milliseconds. Use 0 or negative for no TTL expiration.
-     * @param defaultMaxIdleTime default maximum idle time for entries in milliseconds. Use 0 or negative for no idle timeout.
+     * @param evictDelay the delay between eviction runs in milliseconds. Use {@code 0} or negative to disable periodic maintenance.
+     * @param defaultLiveTime default time-to-live for entries in milliseconds. Use {@code 0} or negative for no TTL expiration.
+     * @param defaultMaxIdleTime default maximum idle time for entries in milliseconds. Use {@code 0} or negative for no idle timeout.
      * @param vacatingFactor target fraction of memory entries to reclaim in a pressure eviction
      *                       pass, in {@code [0.0, 1.0]}. Expired entries count toward the target.
      *                       A value of {@code 0.0} selects the default ({@code 0.2}).
-     * @param serializer custom serializer for converting values to byte streams, or null for default serialization
+     * @param serializer custom serializer for converting values to byte streams, or {@code null} for default serialization
      *                   (Kryo if available, otherwise JSON). The serializer should write the complete serialized
-     *                   form to the provided ByteArrayOutputStream.
-     * @param deserializer custom deserializer for converting bytes to values, or null for default deserialization
+     *                   form to the provided {@link ByteArrayOutputStream}.
+     * @param deserializer custom deserializer for converting bytes to values, or {@code null} for default deserialization
      *                     (Kryo if available, otherwise JSON). The function receives the byte array and type
-     *                     information, and should return the deserialized value.
-     * @param offHeapStore optional disk store for spillover when memory is full, or null for memory-only cache.
+     *                     information, and must return a non-{@code null} deserialized value (returning {@code null}
+     *                     fails reads with {@link IllegalStateException}).
+     * @param offHeapStore optional disk store for spillover when memory is full, or {@code null} for memory-only cache.
      *                     When configured, values that don't fit in memory can be stored to disk instead of being rejected.
-     * @param statsTimeOnDisk whether to collect detailed disk I/O timing statistics. When true, tracks min/max/average
+     * @param statsTimeOnDisk whether to collect detailed disk I/O timing statistics. When {@code true}, tracks min/max/average
      *                        read and write times to disk. This has minimal performance overhead.
      * @param testerForLoadingItemFromDiskToMemory predicate to determine when to load items from disk back to memory
-     *                                             based on access patterns. Receives the activity print, size, and
-     *                                             I/O elapsed time. Return true to promote the value to memory.
-     *                                             Use null to disable automatic promotion. Never consulted
+     *                                             based on access patterns. Receives the {@link ActivityPrint}, size, and
+     *                                             I/O elapsed time. Return {@code true} to promote the value to memory.
+     *                                             Use {@code null} to disable automatic promotion. Never consulted
      *                                             for disk-only values or those too large for this cache's native memory.
      * @param storeSelector function to determine storage location for each put operation. Receives the key, value,
-     *                      and size, and should return: 0 for default (try memory, fallback to disk), 1 for memory
-     *                      only (never store to disk), or 2 for disk only (always store to disk, and never
-     *                      promote it into memory). Use null for default behavior (always try memory first).
+     *                      and size, and should return: {@code 0} for default (try memory, fallback to disk), {@code 1} for memory
+     *                      only (never store to disk), or {@code 2} for disk only (always store to disk, and never
+     *                      promote it into memory). Use {@code null} for default behavior (always try memory first).
      * @throws IllegalArgumentException if {@code capacityInMB} is not positive, if {@code maxBlockSize} is
      *                                  outside [1024, 1048576], or if {@code vacatingFactor} is NaN or outside [0.0, 1.0]
      * @throws OutOfMemoryError if native memory allocation fails, or if the Java heap cannot hold the
@@ -426,9 +428,9 @@ public class OffHeapCache<K, V> extends AbstractOffHeapCache<K, V> {
      * from the operating system. The memory remains allocated until explicitly freed. Unlike heap memory,
      * this allocation does not trigger garbage collection or affect heap usage statistics.
      *
-     * @param capacityInBytes the number of bytes to allocate. Must be positive. Through normal construction
-     *                        this is always a multiple of SEGMENT_SIZE (1,048,576 bytes), since the region
-     *                        is sized as {@code capacityInMB * 1048576L}.
+     * @param capacityInBytes the number of bytes to allocate. Must be non-negative. Through normal construction
+     *                        this is always positive and a multiple of {@code SEGMENT_SIZE} (1,048,576 bytes),
+     *                        since the region is sized as {@code capacityInMB * 1048576L}.
      * @return the base address (pointer) of the allocated memory block in native memory. This address is
      *         used for all subsequent memory access operations via copyToMemory and copyFromMemory.
      * @throws IllegalArgumentException if {@code capacityInBytes} is negative, even on a repeated call
@@ -647,7 +649,9 @@ public class OffHeapCache<K, V> extends AbstractOffHeapCache<K, V> {
      * eviction policies, serialization, and disk spillover options. All setters
      * return the builder instance for method chaining.
      *
-     * <p>Callback setters reject null immediately. Numeric options are validated by {@link #build()}. Lombok's
+     * <p>Functional callback setters ({@code serializer}, {@code deserializer},
+     * {@code testerForLoadingItemFromDiskToMemory}, and {@code storeSelector}) reject {@code null}
+     * immediately; {@link #offHeapStore(OffHeapStore)} accepts {@code null} for memory-only mode. Numeric options are validated by {@link #build()}. Lombok's
      * {@code @Data} and {@code @Accessors(chain = true, fluent = true)} generate the fluent getters (and
      * {@code equals}/{@code hashCode}/{@code toString}), while all fluent setters are declared explicitly.
      * All fields have sensible defaults (except {@code capacityInMB}, which is required) and can be overridden
@@ -739,7 +743,6 @@ public class OffHeapCache<K, V> extends AbstractOffHeapCache<K, V> {
          *
          * OffHeapCache<String, Data> cache = builder.build(); // allocates native memory for an application-scoped cache
          * }</pre>
-         *
          */
         public Builder() {
             // Default constructor with default values

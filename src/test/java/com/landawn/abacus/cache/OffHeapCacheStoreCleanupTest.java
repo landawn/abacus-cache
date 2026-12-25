@@ -55,9 +55,12 @@ import java.util.concurrent.atomic.AtomicReference;
 import java.util.function.Predicate;
 
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.CsvSource;
 
 import com.landawn.abacus.cache.OffHeapTestCaches.HeapOffHeapCache;
 import com.landawn.abacus.cache.OffHeapTestKeys.CollidingComparableKey;
+import com.landawn.abacus.cache.OffHeapTestKeys.ThrowingHashKey;
 import com.landawn.abacus.cache.OffHeapTestStores.StoreError;
 import com.landawn.abacus.logging.Logger;
 import com.landawn.abacus.logging.LoggerFactory;
@@ -409,6 +412,101 @@ class OffHeapCacheStoreCleanupTest {
             cache.clear();
             verify(store, times(3)).remove("one");
             verify(store, times(3)).remove("two");
+        } finally {
+            cache.close();
+        }
+    }
+
+    @Test
+    @SuppressWarnings("unchecked")
+    void clearDoesNotImmediatelyRetryLiveDiskEntriesWhoseRemovalJustFailed() {
+        final Logger logger = mock(Logger.class);
+        final OffHeapStore<Object> store = mock(OffHeapStore.class);
+        final AtomicBoolean offline = new AtomicBoolean(true);
+        when(store.put(any(), any(byte[].class))).thenReturn(true);
+        when(store.remove(any())).thenAnswer(_ -> {
+            if (offline.get()) {
+                throw new IllegalStateException("store offline");
+            }
+            return true;
+        });
+
+        final HeapOffHeapCache cache = new HeapOffHeapCache(logger, store);
+        try {
+            final List<String> keys = List.of("k1", "k2", "k3");
+            for (final String key : keys) {
+                assertTrue(cache.put(key, new byte[] { 1 }));
+            }
+
+            // First clear() attempts each live disk entry once and defers failed keys to the next clear()/close().
+            cache.clear();
+            for (final String key : keys) {
+                verify(store, times(1)).remove(key);
+            }
+            verify(logger, times(1)).warn(contains("3 occurrences"), isA(IllegalStateException.class));
+            verify(logger, times(0)).warn(contains("orphaned OffHeapStore bytes could not be removed"), any(Throwable.class));
+
+            // Once the store recovers, the next clear() retries and removes all three orphaned keys.
+            offline.set(false);
+            cache.clear();
+            for (final String key : keys) {
+                verify(store, times(2)).remove(key);
+            }
+        } finally {
+            offline.set(false);
+            cache.close();
+        }
+    }
+
+    @ParameterizedTest
+    @CsvSource({ "true,true", "true,false", "false,true", "false,false" })
+    void clearRemovesReinsertedDiskKeyOnlyOnce(final boolean sameInstance, final boolean failAgain) {
+        final OffHeapStore<Object> store = mock(OffHeapStore.class);
+        when(store.put(any(), any(byte[].class))).thenReturn(true);
+        final AtomicInteger calls = new AtomicInteger();
+        when(store.remove("key")).thenAnswer(_ -> {
+            if (calls.incrementAndGet() <= (failAgain ? 2 : 1)) {
+                throw new IllegalStateException("store unavailable");
+            }
+            return true;
+        });
+        final HeapOffHeapCache cache = new HeapOffHeapCache(mock(Logger.class), store);
+        try {
+            assertTrue(cache.put("key", new byte[] { 1 }));
+            cache.remove("key");
+            // The new disk mapping owns the bytes even when the retry holds an equal, distinct key.
+            assertTrue(cache.put(sameInstance ? "key" : new String("key"), new byte[] { 2 }));
+            cache.clear();
+            assertEquals(0, cache.size());
+            assertEquals(2, calls.get(), "the live sweep must be the only removal during this clear");
+            cache.clear();
+            assertEquals(failAgain ? 3 : 2, calls.get(), "retry only a failed sweep");
+        } finally {
+            cache.close();
+        }
+        assertEquals(failAgain ? 3 : 2, calls.get(), "a successful deletion must leave no stale retry for close");
+    }
+
+    @Test
+    void failedOwnerLookupDoesNotSkipTheLiveSweepOrOtherRetries() {
+        final OffHeapStore<Object> store = mock(OffHeapStore.class);
+        when(store.put(any(), any(byte[].class))).thenReturn(true);
+        final ThrowingHashKey orphan = new ThrowingHashKey();
+        when(store.remove(orphan)).thenThrow(new IllegalStateException("offline")).thenReturn(true);
+        when(store.remove("reused")).thenThrow(new IllegalStateException("offline")).thenReturn(true);
+        final HeapOffHeapCache cache = new HeapOffHeapCache(mock(Logger.class), store);
+        try {
+            assertTrue(cache.put(orphan, new byte[] { 1 }));
+            cache.remove(orphan);
+            assertTrue(cache.put("reused", new byte[] { 2 }));
+            cache.remove("reused");
+            assertTrue(cache.put("reused", new byte[] { 3 }));
+            final AssertionError error = new AssertionError("lookup failed");
+            orphan.throwOnNextHashCalls(1, error);
+            assertSame(error, assertThrows(AssertionError.class, cache::clear));
+            assertEquals(0, cache.size());
+            verify(store, times(2)).remove(orphan);
+            verify(store, times(2)).remove("reused");
         } finally {
             cache.close();
         }

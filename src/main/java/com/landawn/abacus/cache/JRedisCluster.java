@@ -50,7 +50,8 @@ import redis.clients.jedis.exceptions.JedisException;
  * {@link StackOverflowError}). Upgrade readers before writing {@link java.util.UUID},
  * sub-millisecond timestamps or the later occurrence of a repeated local time in a
  * {@link java.time.ZonedDateTime}, or use a fresh key namespace. If a global registration
- * takes the built-in {@code ZonedDateTime} ID, this applies to all such values. See {@link JRedis}.
+ * takes the built-in {@code Timestamp} or {@code ZonedDateTime} ID, this applies to all values of
+ * that type. See {@link JRedis}.
  *
  * <p><b>Serialization &amp; Counters:</b> Keys are UTF-8 encoded, rejecting unpaired UTF-16 surrogates.
  * Counter keys ({@code incr}/{@code decr}, which auto-initialize missing keys to {@code 0} and allow
@@ -143,7 +144,7 @@ public class JRedisCluster<T> extends AbstractJedisCacheClient<T> {
     private volatile RedisClusterClient cluster;
 
     /**
-     * Creates a new JRedisCluster instance with the default timeout.
+     * Creates a new JRedisCluster instance with the default timeout ({@value #DEFAULT_TIMEOUT} ms).
      * The server URL should contain comma- or whitespace-separated {@code host:port} pairs for one or
      * more Redis Cluster seed nodes. The cluster topology is discovered automatically; you need not
      * enumerate every node.
@@ -197,7 +198,7 @@ public class JRedisCluster<T> extends AbstractJedisCacheClient<T> {
      * cache.put("key", data, 7200000);                                        // Cache for 2 hours; returns true
      * Data retrieved = cache.get("key");                                      // the cached Data, or null
      *
-     * // Negative: a non-positive timeout is rejected (checkArgPositive)
+     * // Negative: a non-positive timeout is rejected (timeout must be positive)
      * JRedisCluster<Data> zero = new JRedisCluster<>("10.0.0.1:7000", 0);     // throws IllegalArgumentException
      *
      * // Negative: a timeout above Integer.MAX_VALUE ms cannot fit the int Jedis API
@@ -247,6 +248,10 @@ public class JRedisCluster<T> extends AbstractJedisCacheClient<T> {
      *     cache.disconnect();   // releases the node pools
      * }
      * }</pre>
+     *
+     * <p><b>Implementation note:</b> a partway topology-discovery failure can strand Jedis-internal
+     * connection pools; consider {@code pools.setJmxEnabled(false)} if retrying construction against
+     * a partially unavailable cluster. See {@link #JRedisCluster(String)} for details.
      *
      * @param serverUrl the Redis Cluster seed node(s) as comma- or whitespace-separated {@code host:port} pairs
      *                  (ports in {@code [1, 65535]}); must not be {@code null}, empty, or blank
@@ -321,8 +326,8 @@ public class JRedisCluster<T> extends AbstractJedisCacheClient<T> {
      * {@code GET} for single-key slots. Keeps only {@link String} keys per slot and encodes UTF-8
      * bytes lazily per dispatched batch (flushing any slot immediately upon reaching
      * {@value JRedis#MGET_BATCH_SIZE} keys), preserving bounded temporary memory on large bulk reads.
-     * Subclasses overriding routing or encoding fall back to the per-key
-     * {@link AbstractJedisCacheClient#fetchBulk(Map)} path.
+     * Subclasses fall back to the per-key {@link AbstractJedisCacheClient#fetchBulk(Map)} path so
+     * custom key encoding and routing apply.
      */
     @Override
     Map<String, T> fetchBulk(final Map<String, byte[]> keyBytesByKey) throws RuntimeException {
@@ -449,16 +454,22 @@ public class JRedisCluster<T> extends AbstractJedisCacheClient<T> {
     private static boolean isSlotMigrating(final JedisDataException failure) {
         if (failure instanceof final JedisBroadcastException broadcast) {
             // A Jedis key preprocessor can split one batch across slots. The cause is just the first
-            // error in the reply map, so check them all. The map is keyed by node, and Jedis files every
+            // error in the reply map (and may be null when replies are added via addReply without
+            // initCause), so check them all. The map is keyed by node, and Jedis files every
             // error without a node, including all Redis error replies, under one placeholder where the
             // last one wins. An overwritten error is invisible here. Retrying is still safe: these are
             // reads, and an error that persists fails the retry of its own key.
+            boolean sawTryAgain = false;
             for (final Object reply : broadcast.getReplies().values()) {
-                if (reply instanceof final Throwable error && !isTryAgain(error)) {
-                    return false;
+                if (reply instanceof final Throwable error) {
+                    if (!isTryAgain(error)) {
+                        return false;
+                    }
+                    sawTryAgain = true;
                 }
             }
-            return isTryAgain(broadcast.getCause());
+            final Throwable cause = broadcast.getCause();
+            return cause != null ? isTryAgain(cause) : sawTryAgain;
         }
         return isTryAgain(failure);
     }
@@ -581,9 +592,11 @@ public class JRedisCluster<T> extends AbstractJedisCacheClient<T> {
      * }</pre>
      *
      * @throws IllegalStateException if this client has been disconnected or is being disconnected
-     * @throws JedisException if the broadcast returns no {@code OK} acknowledgement (including
+     * @throws RuntimeException if the broadcast returns no {@code OK} acknowledgement (including
      *         when Jedis knows of no primaries), or if flushing one or more cluster nodes fails
-     *         (typically a {@code JedisBroadcastException} reporting the per-node outcomes)
+     *         (typically a {@link JedisException} or {@link JedisBroadcastException} reporting the
+     *         per-node outcomes)
+     * @throws Error if the cluster command or a deferred pool close raises an error
      * @see #disconnect()
      */
     @Override

@@ -68,12 +68,18 @@ final class CacheCleanup {
         // Supplied pools can reuse both exceptions across retries and concurrent calls.
         // Check and append atomically so a persistent outage cannot retain the same failure repeatedly.
         synchronized (primary) {
-            for (final Throwable recorded : primary.getSuppressed()) {
-                if (recorded == later) {
-                    return;
+            try {
+                for (final Throwable recorded : primary.getSuppressed()) {
+                    if (recorded == later) {
+                        return;
+                    }
                 }
+                primary.addSuppressed(later);
+            } catch (final OutOfMemoryError ignored) {
+                // getSuppressed() clones the suppressed array and addSuppressed() allocates/grows its
+                // list. Prefer preserving the primary failure and running later cleanup steps over
+                // aborting the chain with an allocation failure here.
             }
-            primary.addSuppressed(later);
         }
     }
 }
