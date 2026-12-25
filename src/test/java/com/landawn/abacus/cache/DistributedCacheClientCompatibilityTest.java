@@ -210,7 +210,7 @@ class DistributedCacheClientCompatibilityTest {
     private static Stream<Arguments> clientsWithoutConcreteWrites() {
         // A proxy declares every interface method, but its handler can still invoke both defaults recursively.
         final DistributedCacheClient<String> proxy = newProxy((self, method, args) -> InvocationHandler.invokeDefault(self, method, args));
-        return Stream.of(Arguments.of("missing counterparts", new MissingWriteNamesClient<String>()), Arguments.of("recursive proxy", proxy));
+        return Stream.of(Arguments.of("missing counterparts", new MissingWriteNamesClient<>()), Arguments.of("recursive proxy", proxy));
     }
 
     @SuppressWarnings("unchecked")

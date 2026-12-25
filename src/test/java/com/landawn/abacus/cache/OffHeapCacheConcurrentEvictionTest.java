@@ -5,7 +5,6 @@
 package com.landawn.abacus.cache;
 
 import static com.landawn.abacus.TestSupport.awaitCondition;
-import static com.landawn.abacus.cache.OffHeapTestKeys.HashedKey;
 import static com.landawn.abacus.cache.OffHeapTestStores.newInMemoryStore;
 import static com.landawn.abacus.cache.OffHeapTestSupport.entriesOf;
 import static com.landawn.abacus.cache.OffHeapTestSupport.setActivityTime;
@@ -25,6 +24,7 @@ import java.util.concurrent.atomic.AtomicBoolean;
 
 import org.junit.jupiter.api.Test;
 
+import com.landawn.abacus.cache.OffHeapTestKeys.HashedKey;
 import com.landawn.abacus.pool.ActivityPrint;
 
 /**

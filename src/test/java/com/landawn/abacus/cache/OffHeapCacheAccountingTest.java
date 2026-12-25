@@ -4,7 +4,6 @@
 
 package com.landawn.abacus.cache;
 
-import static com.landawn.abacus.cache.OffHeapTestCaches.HeapOffHeapCache;
 import static com.landawn.abacus.cache.OffHeapTestStores.newInMemoryStore;
 import static com.landawn.abacus.cache.OffHeapTestSupport.totalOccupiedSlots;
 import static org.junit.jupiter.api.Assertions.assertArrayEquals;
@@ -33,6 +32,7 @@ import org.junit.jupiter.api.Test;
 import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.ValueSource;
 
+import com.landawn.abacus.cache.OffHeapTestCaches.HeapOffHeapCache;
 import com.landawn.abacus.logging.Logger;
 import com.landawn.abacus.util.Strings;
 
