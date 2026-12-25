@@ -344,6 +344,70 @@ class AbstractCacheTest {
     }
 
     @Test
+    void retiringWorkerIgnoresOutOfMemoryErrorWhenStartingReplacement() throws Exception {
+        final AtomicReference<Throwable> uncaught = new AtomicReference<>();
+        try (ThreadPoolExecutor pool = AbstractCache.createAsyncPool(8)) {
+            try {
+                final var originalFactory = pool.getThreadFactory();
+                // Queue a task without starting a worker so liveWorkers stays zero while outstanding is one.
+                pool.setThreadFactory(_ -> null);
+                final Future<Integer> queued = pool.submit(() -> 42);
+                assertEquals(1, pool.getQueue().size());
+
+                // Fail replacement creation with OutOfMemoryError as when no native thread is available.
+                pool.setThreadFactory(_ -> {
+                    throw new OutOfMemoryError("unable to create native thread");
+                });
+                final Thread retiring = originalFactory.newThread(() -> {
+                });
+                retiring.setUncaughtExceptionHandler((thread, error) -> uncaught.set(error));
+                retiring.start();
+                assertTrue(retiring.join(Duration.ofSeconds(5)));
+                assertNull(uncaught.get(), "OutOfMemoryError during replacement creation must be absorbed");
+                assertEquals(1, pool.getQueue().size(), "queued task must remain intact when replacement fails");
+
+                pool.setThreadFactory(originalFactory);
+                assertTrue(pool.prestartCoreThread());
+                assertEquals(42, queued.get(5, TimeUnit.SECONDS));
+            } finally {
+                pool.shutdownNow();
+            }
+        }
+    }
+
+    @Test
+    void submissionDoesNotShrinkCoreBeforeNewlyStartedWorkersEnterRun() throws Exception {
+        final CountDownLatch allowStart = new CountDownLatch(1);
+        try (ThreadPoolExecutor pool = AbstractCache.createAsyncPool(8)) {
+            try {
+                pool.setCorePoolSize(2);
+                // Bypass AsyncPool's wrapper so liveWorkers stays 0 while getPoolSize() reaches 2,
+                // modeling newly started workers that have not yet entered run().
+                pool.setThreadFactory(worker -> Thread.ofPlatform().daemon().unstarted(() -> {
+                    try {
+                        allowStart.await();
+                    } catch (final InterruptedException e) {
+                        Thread.currentThread().interrupt();
+                        return;
+                    }
+                    worker.run();
+                }));
+                assertEquals(2, pool.prestartAllCoreThreads());
+                assertEquals(2, pool.getPoolSize());
+
+                final Future<Integer> result = pool.submit(() -> 42);
+                assertEquals(2, pool.getCorePoolSize());
+
+                allowStart.countDown();
+                assertEquals(42, result.get(5, TimeUnit.SECONDS));
+            } finally {
+                allowStart.countDown();
+                pool.shutdownNow();
+            }
+        }
+    }
+
+    @Test
     void concurrentSubmittersCanUseEveryWorkerAndEveryQueueSlot() throws Exception {
         final int workers = 8;
         final CountDownLatch start = new CountDownLatch(1);
@@ -768,6 +832,52 @@ class AbstractCacheTest {
     }
 
     @Test
+    void propertyPutAllSkipsDestinationLockWhenExternalSourceEmptiesBeforeTraversal() throws Exception {
+        final LocalCache<String, String> cache = newCache();
+        final ExecutorService pool = Executors.newSingleThreadExecutor();
+        try {
+            final Properties<String, Object> properties = cache.getProperties();
+            properties.put("existing", "value");
+
+            final Map<String, Object> emptiedDuringCopy = new HashMap<>() {
+                @Override
+                public int size() {
+                    return 1;
+                }
+
+                @Override
+                public void forEach(final BiConsumer<? super String, ? super Object> action) {
+                    // Simulates a concurrent source map cleared between size() and forEach().
+                }
+            };
+
+            synchronized (propertyMonitor(properties)) {
+                pool.submit(() -> properties.putAll(emptiedDuringCopy)).get(5, TimeUnit.SECONDS);
+            }
+            assertEquals(Map.of("existing", "value"), properties);
+        } finally {
+            pool.shutdownNow();
+            cache.close();
+        }
+    }
+
+    @Test
+    void emptyPropertiesEqualOtherEmptyMaps() {
+        final LocalCache<String, String> first = newCache();
+        final LocalCache<String, String> second = newCache();
+        try {
+            final Properties<String, Object> p1 = first.getProperties();
+            final Properties<String, Object> p2 = second.getProperties();
+            assertTrue(p1.equals(Map.of()));
+            assertTrue(p1.equals(p2));
+            assertFalse(p1.equals(Map.of("a", 1)));
+        } finally {
+            first.close();
+            second.close();
+        }
+    }
+
+    @Test
     void copyingImmutablePropertiesPreservesSourceOrderAndReplacesExistingValues() {
         final Properties<String, Object> target = new RecordingCache<>().getProperties();
         final Object retained = new Object();
@@ -939,12 +1049,18 @@ class AbstractCacheTest {
     }
 
     @Test
+    @SuppressWarnings("unchecked")
     void propertiesToStringPreservesDirectSelfReference() {
         final LocalCache<String, String> cache = newCache();
         try {
             final Properties<String, Object> properties = cache.getProperties();
             properties.put("self", properties);
             assertEquals("{self=(this Map)}", properties.toString());
+
+            properties.clear();
+            final Map<Object, Object> raw = (Map<Object, Object>) (Map<?, ?>) properties;
+            raw.put(properties, "value");
+            assertEquals("{(this Map)=value}", properties.toString());
         } finally {
             cache.close();
         }

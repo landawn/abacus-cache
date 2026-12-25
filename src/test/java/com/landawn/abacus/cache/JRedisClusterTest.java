@@ -368,10 +368,57 @@ class JRedisClusterTest {
                 SafeEncoder.DEFAULT_CHARSET = previous;
             }
         }
+
+        @Test
+        void utf8ClusterSlotHandlesUnpairedHighSurrogatesWithoutReadingPastEnd() {
+            final byte[] loneHighSurrogate = { (byte) 0xED, (byte) 0xA0, (byte) 0xBD };
+            final int loneSlot = JedisClusterCRC16.getSlot(loneHighSurrogate);
+            assertEquals(loneSlot, JRedisCluster.utf8ClusterSlot("\uD83D"));
+            assertEquals(loneSlot, JRedisCluster.utf8ClusterSlot("{\uD83D}:suffix"));
+
+            final byte[] followedByAscii = { (byte) 0xED, (byte) 0xA0, (byte) 0xBD, (byte) 'a' };
+            assertEquals(JedisClusterCRC16.getSlot(followedByAscii), JRedisCluster.utf8ClusterSlot("\uD83Da"));
+
+            final byte[] doubleHighSurrogate = { (byte) 0xED, (byte) 0xA0, (byte) 0xBD, (byte) 0xED, (byte) 0xA0, (byte) 0xBD };
+            assertEquals(JedisClusterCRC16.getSlot(doubleHighSurrogate), JRedisCluster.utf8ClusterSlot("\uD83D\uD83D"));
+        }
     }
 
     @Nested
     class SlotMigrationAndBatchFailures {
+
+        @Test
+        void nullMessageBatchFailurePropagatesWithoutRetrying() {
+            final JedisDataException noMessage = new JedisDataException((String) null);
+            when(mockCluster.mget(any(byte[][].class))).thenThrow(noMessage);
+
+            assertSame(noMessage, assertThrows(JedisDataException.class, () -> cache.getBulk("{tag}:a", "{tag}:b")));
+            verify(mockCluster, times(1)).mget(any(byte[][].class));
+        }
+
+        @Test
+        void exactTryAgainMessageRetriesBatchPerKey() {
+            final byte[] first = cache.encode("first");
+            final byte[] second = cache.encode("second");
+            when(mockCluster.mget(any(byte[][].class))).thenThrow(new JedisDataException("TRYAGAIN")).thenReturn(List.of(first)).thenReturn(List.of(second));
+
+            assertEquals(Map.of("{tag}:a", "first", "{tag}:b", "second"), cache.getBulk("{tag}:a", "{tag}:b"));
+            verify(mockCluster, times(3)).mget(any(byte[][].class));
+        }
+
+        @Test
+        void singleKeyTailMgetFailurePropagatesWithoutRetrying() {
+            final int total = JRedis.MGET_BATCH_SIZE + 1;
+            final List<String> keys = new ArrayList<>(total);
+            for (int i = 0; i < total; i++) {
+                keys.add("{tag}:" + i);
+            }
+            final JedisDataException tailFailure = new JedisDataException("TRYAGAIN slot migrating");
+            when(mockCluster.mget(any(byte[][].class))).thenReturn(Collections.nCopies(JRedis.MGET_BATCH_SIZE, null)).thenThrow(tailFailure);
+
+            assertSame(tailFailure, assertThrows(JedisDataException.class, () -> cache.getBulk(keys)));
+            verify(mockCluster, times(2)).mget(any(byte[][].class));
+        }
 
         @ParameterizedTest
         @ValueSource(strings = { "NOPERM this user has no permissions to run the 'mget' command", "TRYAGAIN_LATER" })

@@ -4,6 +4,7 @@
 
 package com.landawn.abacus.cache;
 
+import static com.landawn.abacus.TestSupport.awaitCondition;
 import static com.landawn.abacus.cache.IsolatedOffHeapClasses.assertRawValuesRoundTrip;
 import static org.junit.jupiter.api.Assertions.assertArrayEquals;
 import static org.junit.jupiter.api.Assertions.assertEquals;
@@ -25,9 +26,12 @@ import java.time.Instant;
 import java.util.ArrayList;
 import java.util.List;
 import java.util.Map;
+import java.util.concurrent.FutureTask;
 import java.util.concurrent.RejectedExecutionException;
+import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicInteger;
+import java.util.concurrent.atomic.AtomicReference;
 import java.util.concurrent.locks.ReentrantReadWriteLock;
 
 import org.apache.logging.log4j.Level;
@@ -101,6 +105,40 @@ class OffHeapCacheInitializationTest {
                 assertEquals(2, calls.get());
                 parsers.verify(ParserFactory::createKryoParser, Mockito.times(1));
             } finally {
+                cache.close();
+            }
+        }
+    }
+
+    @Test
+    void plainCodecConcurrentInitializationCreatesOneParser() throws Exception {
+        final var plain = ParserFactory.createKryoParser();
+        try (MockedStatic<ParserFactory> parsers = mockStatic(ParserFactory.class, Mockito.CALLS_REAL_METHODS);
+             IsolatedOffHeapClasses classes = new IsolatedOffHeapClasses()) {
+            classes.base(); // Finish optional dependency detection before stubbing createKryoParser().
+            final Cache<String, Object> cache = classes.newCacheWithSingleCallback(false, plain, new AtomicInteger());
+            final AtomicReference<FutureTask<Boolean>> contenderTask = new AtomicReference<>();
+            final AtomicReference<Thread> contenderThread = new AtomicReference<>();
+            try {
+                parsers.when(ParserFactory::createKryoParser).thenAnswer(invocation -> {
+                    final FutureTask<Boolean> secondPut = new FutureTask<>(() -> cache.put("second", "v2"));
+                    contenderTask.set(secondPut);
+                    final Thread thread = new Thread(secondPut, "plain-codec-contender");
+                    contenderThread.set(thread);
+                    thread.start();
+                    awaitCondition("contender blocked on PlainCodec monitor", () -> thread.getState() == Thread.State.BLOCKED);
+                    return invocation.callRealMethod();
+                });
+
+                assertTrue(cache.put("first", "v1"));
+                assertTrue(contenderTask.get().get(5, TimeUnit.SECONDS));
+                assertEquals("v1", cache.getOrNull("first"));
+                assertEquals("v2", cache.getOrNull("second"));
+                parsers.verify(ParserFactory::createKryoParser, Mockito.times(1));
+            } finally {
+                if (contenderThread.get() != null) {
+                    contenderThread.get().join(5_000L);
+                }
                 cache.close();
             }
         }
@@ -240,6 +278,39 @@ class OffHeapCacheInitializationTest {
                 }).when(executor).execute(any(Throwables.Runnable.class));
                 assertSame(unavailable, assertThrows(IllegalStateException.class, () -> cache.put("spill", new byte[1])));
                 assertTrue(cache.put("spill", new byte[1]));
+            } finally {
+                cache.close();
+            }
+        }
+    }
+
+    @Test
+    @SuppressWarnings("unchecked")
+    void distinctSchedulingFailureTypesAreEachSuppressedOnceOnSharedStoreFailure() throws Exception {
+        final IllegalStateException unavailable = new IllegalStateException("store unavailable");
+        final OffHeapStore<String> store = Mockito.mock();
+        Mockito.when(store.put(any(), any())).thenThrow(unavailable);
+        try (MockedConstruction<AsyncExecutor> executors = mockConstruction(AsyncExecutor.class);
+             IsolatedOffHeapClasses classes = new IsolatedOffHeapClasses()) {
+            final Cache<String, Object> cache = classes.newCacheWithStore(store);
+            try {
+                final AsyncExecutor executor = executors.constructed().getFirst();
+                final AtomicInteger attempts = new AtomicInteger();
+                doAnswer(_ -> {
+                    if (attempts.incrementAndGet() == 1) {
+                        throw new RejectedExecutionException("queue full");
+                    }
+                    throw new IllegalStateException("executor shut down");
+                }).when(executor).execute(any(Throwables.Runnable.class));
+
+                assertTrue(cache.put("occupant", new byte[1024 * 1024]));
+                for (int i = 0; i < 3; i++) {
+                    assertSame(unavailable, assertThrows(IllegalStateException.class, () -> cache.put("spill", new byte[1])));
+                }
+                assertEquals(3, attempts.get());
+                assertEquals(2, unavailable.getSuppressed().length);
+                assertEquals(RejectedExecutionException.class, unavailable.getSuppressed()[0].getClass());
+                assertEquals(IllegalStateException.class, unavailable.getSuppressed()[1].getClass());
             } finally {
                 cache.close();
             }

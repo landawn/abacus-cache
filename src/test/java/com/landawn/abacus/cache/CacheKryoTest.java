@@ -28,6 +28,8 @@ import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.HexFormat;
 import java.util.UUID;
+import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicReference;
 
 import org.junit.jupiter.api.Nested;
 import org.junit.jupiter.api.Test;
@@ -65,6 +67,11 @@ class CacheKryoTest {
         @Test
         void displacedZonedDateTimeStillPreservesOffsetsAndReadsNameBasedPayloads() throws ReflectiveOperationException {
             runIsolated(DisplacedZoneChecks.class);
+        }
+
+        @Test
+        void concurrentSharedParserCallersShareOneInstance() throws ReflectiveOperationException {
+            runIsolated(ConcurrentSharedParserChecks.class);
         }
 
         @Test
@@ -459,6 +466,53 @@ class CacheKryoTest {
             applicationValue.value = 42;
             assertEquals(42, reader.<AdditionalValue> decode(legacy.encode(applicationValue)).value);
             assertArrayEquals(legacy.encode(applicationValue), writer.encode(applicationValue));
+        }
+    }
+
+    public static final class ConcurrentSharedParserChecks implements Runnable {
+        @Override
+        public void run() {
+            final AtomicReference<KryoParser> fromWaiter = new AtomicReference<>();
+            final AtomicReference<Throwable> waiterFailure = new AtomicReference<>();
+            final Thread waiter = new Thread(() -> {
+                try {
+                    fromWaiter.set(CacheKryo.sharedParser());
+                } catch (final Throwable t) {
+                    waiterFailure.set(t);
+                }
+            }, "cache-kryo-shared-parser-waiter");
+
+            final KryoParser fromOwner;
+            try {
+                synchronized (CacheKryo.class) {
+                    waiter.start();
+                    final long deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(5);
+                    while (waiter.getState() != Thread.State.BLOCKED && System.nanoTime() < deadline) {
+                        Thread.onSpinWait();
+                    }
+                    assertEquals(Thread.State.BLOCKED, waiter.getState());
+                    fromOwner = CacheKryo.sharedParser();
+                }
+                waiter.join(5_000L);
+                assertFalse(waiter.isAlive());
+            } catch (final InterruptedException e) {
+                Thread.currentThread().interrupt();
+                throw new AssertionError(e);
+            } finally {
+                if (waiter.isAlive()) {
+                    waiter.interrupt();
+                    try {
+                        waiter.join(5_000L);
+                    } catch (final InterruptedException e) {
+                        Thread.currentThread().interrupt();
+                    }
+                }
+            }
+
+            if (waiterFailure.get() != null) {
+                throw new AssertionError(waiterFailure.get());
+            }
+            assertSame(fromOwner, fromWaiter.get());
         }
     }
 }

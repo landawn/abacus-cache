@@ -18,12 +18,14 @@ import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.when;
 
 import java.io.IOException;
+import java.lang.reflect.Proxy;
 import java.nio.ByteBuffer;
 import java.util.Set;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.FutureTask;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
+import java.util.concurrent.atomic.AtomicReference;
 
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.params.ParameterizedTest;
@@ -841,6 +843,71 @@ class LocalCacheTest {
         assertThrows(IllegalStateException.class, () -> cache.getOrNull("k"));
         assertThrows(IllegalStateException.class, () -> cache.setProperty("p", "v"));
         assertDoesNotThrow(cache::close);
+    }
+
+    @Test
+    @SuppressWarnings("unchecked")
+    void concurrentFailedCloseAndReadObserveConsistentState() throws Exception {
+        final RuntimeException closeFailure = new RuntimeException("close busy") {
+            private static final long serialVersionUID = 1L;
+
+            @Override
+            public Throwable fillInStackTrace() {
+                return this;
+            }
+        };
+        final AtomicBoolean allowClose = new AtomicBoolean();
+        final KeyedObjectPool<String, PoolableAdapter<String>> pool = (KeyedObjectPool<String, PoolableAdapter<String>>) Proxy.newProxyInstance(
+                KeyedObjectPool.class.getClassLoader(), new Class<?>[] { KeyedObjectPool.class }, (proxy, method, args) -> switch (method.getName()) {
+                    case "close" -> {
+                        if (!allowClose.get()) {
+                            throw closeFailure;
+                        }
+                        yield null;
+                    }
+                    case "isClosed" -> false;
+                    case "size" -> 1;
+                    default -> throw new UnsupportedOperationException(method.getName());
+                });
+
+        final LocalCache<String, String> cache = new LocalCache<>(pool, 0L, 0L);
+        final AtomicBoolean done = new AtomicBoolean();
+        final AtomicReference<Throwable> closerFailure = new AtomicReference<>();
+        final CountDownLatch closerStarted = new CountDownLatch(1);
+        final Thread closer = new Thread(() -> {
+            closerStarted.countDown();
+            while (!done.get()) {
+                try {
+                    cache.close();
+                } catch (final RuntimeException e) {
+                    if (e != closeFailure) {
+                        closerFailure.set(e);
+                        break;
+                    }
+                }
+            }
+        }, "local-cache-close-race");
+        closer.start();
+
+        try {
+            assertTrue(closerStarted.await(5, TimeUnit.SECONDS));
+            for (int i = 0; i < 100_000; i++) {
+                try {
+                    assertEquals(1, cache.size());
+                } catch (final IllegalStateException expected) {
+                    // Concurrent close attempt was active when openPool() checked closing.
+                }
+            }
+        } finally {
+            done.set(true);
+            closer.join(5_000L);
+            allowClose.set(true);
+            cache.close();
+        }
+
+        assertFalse(closer.isAlive());
+        assertNull(closerFailure.get());
+        assertTrue(cache.isClosed());
     }
 
     // Timing helper

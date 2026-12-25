@@ -529,6 +529,27 @@ class SpyMemcachedTest {
 
     @Test
     @SuppressWarnings("unchecked")
+    void bulkReadsOfImmutableMultiElementSetSkipDeduplicationAndValidateKeys() throws Exception {
+        final MemcachedClient delegate = mock(MemcachedClient.class);
+        final SpyMemcached<Object> client = clientWithDelegate(delegate);
+        final BulkFuture<Map<String, Object>> future = mock(BulkFuture.class);
+        final Set<String> keys = Set.of("a", "b", "c");
+        assertEquals(Set.of().getClass(), keys.getClass());
+        when(future.get(25L, TimeUnit.MILLISECONDS)).thenReturn(Map.of("a", "va", "b", "vb", "c", "vc"));
+        when(delegate.asyncGetBulk(ArgumentMatchers.<Collection<String>> any())).thenReturn(future);
+
+        assertEquals(Map.of("a", "va", "b", "vb", "c", "vc"), client.getBulk(keys));
+        final ArgumentCaptor<Collection<String>> captor = ArgumentCaptor.forClass(Collection.class);
+        verify(delegate).asyncGetBulk(captor.capture());
+        assertEquals(keys, Set.copyOf(captor.getValue()));
+        assertEquals(3, captor.getValue().size());
+
+        assertThrows(IllegalArgumentException.class, () -> client.asyncGetBulk(Set.of("a", "b", "bad key")));
+        verifyNoMoreInteractions(delegate);
+    }
+
+    @Test
+    @SuppressWarnings("unchecked")
     void bulkReadsSendEqualStringsOnlyOnceEvenForIdentitySets() throws Exception {
         final MemcachedClient delegate = construction.constructed().getFirst();
         final BulkFuture<Map<String, Object>> bulk = mock(BulkFuture.class);
@@ -631,6 +652,21 @@ class SpyMemcachedTest {
         assertSame(failure, assertThrows(NullPointerException.class, () -> cache.put("key", null, 1_000)));
     }
 
+    @Test
+    @SuppressWarnings("unchecked")
+    void nullValuePassesThroughWhenDelegateReportsNoTranscoder() throws Exception {
+        final MemcachedClient delegate = mock(MemcachedClient.class);
+        final OperationFuture<Boolean> result = mock(OperationFuture.class);
+        when(delegate.getTranscoder()).thenReturn(null);
+        when(result.get(25L, TimeUnit.MILLISECONDS)).thenReturn(true);
+        when(delegate.set("key", 1, null)).thenReturn(result);
+        final SpyMemcached<Object> client = clientWithDelegate(delegate);
+
+        assertTrue(client.put("key", null, 1_000));
+        verify(delegate).getTranscoder();
+        verify(delegate).set("key", 1, null);
+    }
+
     // remove and asyncRemove
 
     @Test
@@ -642,6 +678,19 @@ class SpyMemcachedTest {
         when(reply.getStatus()).thenReturn(null, NOT_FOUND);
         assertThrows(IllegalStateException.class, () -> cache.remove("key"));
         assertThrows(IllegalStateException.class, () -> cache.remove("key"));
+    }
+
+    @Test
+    @SuppressWarnings("unchecked")
+    void timedOutCompletedMutationWithMissingStatusKeepsOriginalTimeout() throws Exception {
+        final OperationFuture<Boolean> reply = mock(OperationFuture.class);
+        final TimeoutException timeout = new TimeoutException("mutation timed out");
+        when(construction.constructed().getFirst().delete("key")).thenReturn(reply);
+        when(reply.get(anyLong(), any(TimeUnit.class))).thenThrow(timeout);
+        when(reply.isDone()).thenReturn(true);
+        when(reply.getStatus()).thenReturn(null);
+
+        assertSame(timeout, assertThrows(RuntimeException.class, () -> cache.remove("key")).getCause());
     }
 
     @Test
@@ -1081,6 +1130,28 @@ class SpyMemcachedTest {
             verify(failingClient, times(1)).shutdown(1_000L, TimeUnit.MILLISECONDS);
         } finally {
             Thread.interrupted(); // Do not leak the intentional interrupt into the JUnit worker.
+        }
+    }
+
+    @Test
+    void disconnectWithTimeoutRestoresInterruptOnDirectInterruptedException() {
+        final SpyMemcached<Object> local = new SpyMemcached<>(SERVER_URL);
+        final MemcachedClient failingClient = construction.constructed().getLast();
+
+        final InterruptedException interruption = new InterruptedException("direct shutdown interrupt");
+        doAnswer(_ -> {
+            throw interruption;
+        }).when(failingClient).shutdown(anyLong(), eq(TimeUnit.MILLISECONDS));
+
+        try {
+            assertSame(interruption, assertThrows(Exception.class, () -> local.disconnect(1_000L)));
+            assertTrue(Thread.currentThread().isInterrupted());
+            assertTrue(local.isDisconnected());
+
+            local.disconnect(1_000L);
+            verify(failingClient, times(1)).shutdown(1_000L, TimeUnit.MILLISECONDS);
+        } finally {
+            Thread.interrupted();
         }
     }
 

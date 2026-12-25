@@ -23,6 +23,7 @@ import static org.mockito.Mockito.when;
 import static org.mockito.Mockito.withSettings;
 
 import java.lang.management.ManagementFactory;
+import java.lang.reflect.Field;
 import java.net.ConnectException;
 import java.net.InetSocketAddress;
 import java.nio.charset.StandardCharsets;
@@ -40,7 +41,9 @@ import java.util.Map;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.FutureTask;
 import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicInteger;
+import java.util.concurrent.atomic.AtomicLong;
 import java.util.stream.Stream;
 
 import org.apache.commons.pool2.impl.GenericObjectPoolConfig;
@@ -907,6 +910,89 @@ class AbstractJedisCacheClientTest {
                 release.countDown();
                 client.disconnect();
             }
+        }
+
+        @Test
+        void commandAdmissionRetriesOnCasContention() throws Exception {
+            final AtomicLong backing = new AtomicLong();
+            final AtomicLong controlled = mock(AtomicLong.class);
+            final AtomicBoolean failOnce = new AtomicBoolean(true);
+            when(controlled.get()).thenAnswer(invocation -> backing.get());
+            when(controlled.decrementAndGet()).thenAnswer(invocation -> backing.decrementAndGet());
+            when(controlled.compareAndSet(anyLong(), anyLong())).thenAnswer(invocation -> {
+                if (failOnce.compareAndSet(true, false)) {
+                    // Simulate a concurrent command incrementing the active count before our CAS lands.
+                    backing.incrementAndGet();
+                    return false;
+                }
+                final long expected = invocation.getArgument(0);
+                final long updated = invocation.getArgument(1);
+                return backing.compareAndSet(expected, updated);
+            });
+
+            installActiveCommandState(cache, controlled);
+            when(mockJedis.get(utf8("key"))).thenReturn(KRYO.encode("value"));
+
+            try {
+                assertEquals("value", cache.get("key"));
+                verify(controlled, times(2)).compareAndSet(anyLong(), anyLong());
+                assertEquals(1L, backing.get(), "concurrent peer's active count must remain intact");
+            } finally {
+                backing.set(0L);
+            }
+        }
+
+        @Test
+        void disconnectRetriesOnCasContentionAndDefersCloseWhileCommandIsActive() throws Exception {
+            final AtomicInteger closeCount = new AtomicInteger();
+            final AbstractJedisCacheClient<Object> client = new AbstractJedisCacheClient<>("unit.test:6379") {
+                @Override
+                protected UnifiedJedis clientFor(final byte[] keyBytes) {
+                    return mockJedis;
+                }
+
+                @Override
+                protected void closeClients() {
+                    closeCount.incrementAndGet();
+                }
+
+                @Override
+                public void flushAll() {
+                }
+            };
+
+            final AtomicLong backing = new AtomicLong();
+            final AtomicLong controlled = mock(AtomicLong.class);
+            final AtomicBoolean failOnce = new AtomicBoolean(true);
+            when(controlled.get()).thenAnswer(invocation -> backing.get());
+            when(controlled.decrementAndGet()).thenAnswer(invocation -> backing.decrementAndGet());
+            when(controlled.compareAndSet(anyLong(), anyLong())).thenAnswer(invocation -> {
+                if (failOnce.compareAndSet(true, false)) {
+                    // Simulate a command entering right as disconnect() attempts its first CAS.
+                    backing.incrementAndGet();
+                    return false;
+                }
+                final long expected = invocation.getArgument(0);
+                final long updated = invocation.getArgument(1);
+                return backing.compareAndSet(expected, updated);
+            });
+
+            installActiveCommandState(client, controlled);
+            client.disconnect();
+
+            verify(controlled, times(2)).compareAndSet(anyLong(), anyLong());
+            assertTrue(client.isDisconnected());
+            assertEquals(1L | Long.MIN_VALUE, backing.get());
+            assertEquals(0, closeCount.get(), "closeClients must be deferred while the concurrently admitted command is active");
+        }
+
+        private static void installActiveCommandState(final AbstractJedisCacheClient<?> client, final AtomicLong state) throws ReflectiveOperationException {
+            final Field commandsField = AbstractJedisCacheClient.class.getDeclaredField("commands");
+            commandsField.setAccessible(true);
+            final Object activeCommands = commandsField.get(client);
+            final Field stateField = activeCommands.getClass().getDeclaredField("state");
+            stateField.setAccessible(true);
+            stateField.set(activeCommands, state);
         }
     }
 

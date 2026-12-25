@@ -306,6 +306,24 @@ class SpyMemcachedResendingNodeTest {
         assertFalse(node.hasReadOp());
     }
 
+    @Test
+    void erroredPartialWriteStillInWritingStateIsDiscardedOnSetupResend() {
+        final MemcachedNode node = createNode(mock(SocketChannel.class), 128);
+        final Operation partial = mock(Operation.class);
+        when(partial.getState()).thenReturn(OperationState.WRITING);
+        when(partial.getBuffer()).thenReturn(ByteBuffer.allocate(32).mark());
+        when(partial.hasErrored()).thenReturn(true);
+
+        node.addOp(partial);
+        node.copyInputQueue();
+        assertSame(partial, node.getCurrentWriteOp());
+
+        node.reconnecting();
+        node.setupResend();
+        assertFalse(node.hasWriteOp());
+        assertFalse(node.hasReadOp());
+    }
+
     /**
      * In Redistribute mode MemcachedConnection.queueReconnect takes the unsent requests from the node and adds
      * each back to the same node. It runs on the I/O thread, the only thread that can make room in the queue.
@@ -532,6 +550,29 @@ class SpyMemcachedResendingNodeTest {
         node.fillWriteBuffer(false);
         assertSame(queued, node.removeCurrentReadOp());
         assertFalse(node.hasReadOp());
+    }
+
+    @Test
+    void activeNodeWithBufferedBytesAndEmptyWriteQueueResetsSweepThreshold() throws Exception {
+        final SocketChannel channel = mock(SocketChannel.class);
+        when(channel.isConnected()).thenReturn(true);
+        final MemcachedNode node = createNode(channel, 128);
+        node.connected();
+
+        final Operation request = enqueueGet(node, mock(GetOperation.Callback.class));
+        node.copyInputQueue();
+        node.fillWriteBuffer(false);
+        assertEquals(0, node.writeSome());
+        assertTrue(node.getBytesRemainingToWrite() > 0);
+        assertFalse(node.hasWriteOp());
+
+        final var nextSweepSize = node.getClass().getDeclaredField("nextSweepSize");
+        nextSweepSize.setAccessible(true);
+        nextSweepSize.setInt(node, 64);
+
+        node.copyInputQueue();
+        assertEquals(0, nextSweepSize.getInt(node));
+        assertSame(request, node.getCurrentReadOp());
     }
 
     private Operation enqueueGet(final MemcachedNode node, final GetOperation.Callback callback) {

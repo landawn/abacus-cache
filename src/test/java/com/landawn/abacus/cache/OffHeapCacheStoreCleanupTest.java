@@ -57,6 +57,9 @@ import java.util.function.Predicate;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.CsvSource;
+import org.junit.jupiter.params.provider.ValueSource;
+import org.mockito.MockedStatic;
+import org.mockito.Mockito;
 
 import com.landawn.abacus.cache.OffHeapTestCaches.HeapOffHeapCache;
 import com.landawn.abacus.cache.OffHeapTestKeys.CollidingComparableKey;
@@ -512,6 +515,199 @@ class OffHeapCacheStoreCleanupTest {
         }
     }
 
+    @Test
+    @SuppressWarnings("unchecked")
+    void discardReownedStoreKeysDefersOnlyFirstErrorAndPreservesLookupInterrupt() {
+        final OffHeapStore<Object> store = mock(OffHeapStore.class);
+        when(store.put(any(), any(byte[].class))).thenReturn(true);
+        final ThrowingHashKey err1 = new ThrowingHashKey();
+        final ThrowingHashKey err2 = new ThrowingHashKey();
+        final ThrowingHashKey interruptedKey = new ThrowingHashKey();
+        when(store.remove(any())).thenThrow(new IllegalStateException("offline"))
+                .thenThrow(new IllegalStateException("offline"))
+                .thenThrow(new IllegalStateException("offline"))
+                .thenReturn(true);
+
+        final HeapOffHeapCache cache = new HeapOffHeapCache(mock(Logger.class), store);
+        try {
+            for (final ThrowingHashKey key : List.of(err1, err2, interruptedKey)) {
+                assertTrue(cache.put(key, new byte[] { 1 }));
+                cache.remove(key);
+            }
+            assertTrue(cache.put("live", new byte[] { 2 }));
+
+            err1.throwOnNextHashCalls(1, new AssertionError("first lookup error"));
+            err2.throwOnNextHashCalls(1, new AssertionError("second lookup error"));
+            interruptedKey.throwOnNextHashCalls(1, new InterruptedException("lookup interrupted"));
+
+            Thread.interrupted();
+            assertThrows(AssertionError.class, cache::clear);
+            assertTrue(Thread.interrupted(), "an InterruptedException during re-ownership lookup must preserve the interrupt status");
+            assertEquals(0, cache.size());
+            verify(store, times(2)).remove(err1);
+            verify(store, times(2)).remove(err2);
+            verify(store, times(2)).remove(interruptedKey);
+        } finally {
+            Thread.interrupted();
+            cache.close();
+        }
+    }
+
+    @Test
+    @SuppressWarnings("unchecked")
+    void discardReownedStoreKeysKeepsOrphansNowMappedInMemoryOrMarkedFreed() throws Exception {
+        final OffHeapStore<Object> store = mock(OffHeapStore.class);
+        when(store.put(any(), any(byte[].class))).thenReturn(true);
+        when(store.remove("mem")).thenThrow(new IllegalStateException("offline")).thenReturn(true);
+        when(store.remove("freed")).thenThrow(new IllegalStateException("offline")).thenReturn(true);
+        when(store.remove("live")).thenReturn(true);
+
+        final AtomicBoolean routeMemToMemory = new AtomicBoolean(false);
+        final HeapOffHeapCache cache = new HeapOffHeapCache(mock(Logger.class), store,
+                (key, value, size) -> "mem".equals(key) && routeMemToMemory.get() ? 1 : 2);
+        try {
+            assertTrue(cache.put("mem", new byte[] { 1 }));
+            cache.remove("mem");
+            assertTrue(cache.put("freed", new byte[] { 1 }));
+            cache.remove("freed");
+
+            routeMemToMemory.set(true);
+            assertTrue(cache.put("mem", new byte[] { 2 }));
+            assertTrue(cache.put("freed", new byte[] { 2 }));
+            entriesOf(cache).get("freed").freed = true;
+            assertTrue(cache.put("live", new byte[] { 3 }));
+
+            cache.clear();
+            verify(store, times(2)).remove("mem");
+            verify(store, times(2)).remove("freed");
+            verify(store, times(1)).remove("live");
+        } finally {
+            cache.close();
+        }
+    }
+
+    @ParameterizedTest
+    @ValueSource(booleans = { false, true })
+    void orphanRetryRespectsConcurrentDiskReownershipAndRemovesFreedDiskMapping(final boolean markFreed) {
+        final Map<Object, byte[]> backing = new ConcurrentHashMap<>();
+        final AtomicBoolean failFirstOrphanRemove = new AtomicBoolean(true);
+        final AtomicInteger orphanRetryRemoves = new AtomicInteger();
+        final AtomicReference<Runnable> onLiveRemove = new AtomicReference<>(() -> {
+        });
+        final OffHeapStore<Object> store = new OffHeapStore<>() {
+            @Override
+            public boolean put(final Object key, final byte[] value) {
+                backing.put(key, value);
+                return true;
+            }
+
+            @Override
+            public byte[] get(final Object key) {
+                return backing.get(key);
+            }
+
+            @Override
+            public boolean remove(final Object key) {
+                if ("k".equals(key)) {
+                    if (failFirstOrphanRemove.compareAndSet(true, false)) {
+                        throw new IllegalStateException("offline");
+                    }
+                    orphanRetryRemoves.incrementAndGet();
+                    return backing.remove(key) != null;
+                }
+                if ("live".equals(key)) {
+                    onLiveRemove.getAndSet(() -> {
+                    }).run();
+                }
+                return backing.remove(key) != null;
+            }
+        };
+
+        final HeapOffHeapCache cache = new HeapOffHeapCache(mock(Logger.class), store);
+        try {
+            assertTrue(cache.put("k", new byte[] { 1 }));
+            cache.remove("k");
+            assertTrue(cache.put("live", new byte[] { 2 }));
+
+            onLiveRemove.set(() -> {
+                assertTrue(cache.put("k", new byte[] { 9 }));
+                if (markFreed) {
+                    try {
+                        entriesOf(cache).get("k").freed = true;
+                    } catch (final ReflectiveOperationException e) {
+                        throw new AssertionError(e);
+                    }
+                }
+            });
+
+            cache.clear();
+            if (markFreed) {
+                assertEquals(1, orphanRetryRemoves.get());
+                assertFalse(backing.containsKey("k"));
+            } else {
+                assertEquals(0, orphanRetryRemoves.get());
+                assertArrayEquals(new byte[] { 9 }, cache.getOrNull("k"));
+            }
+        } finally {
+            cache.close();
+        }
+    }
+
+    @ParameterizedTest
+    @ValueSource(booleans = { false, true })
+    @SuppressWarnings("unchecked")
+    void clearPreservesPreExistingInterruptAcrossOrphanRetry(final boolean consumeInterruptInStore) {
+        final OffHeapStore<Object> store = mock(OffHeapStore.class);
+        when(store.put(any(), any(byte[].class))).thenReturn(true);
+        when(store.remove("orphan")).thenThrow(new IllegalStateException("offline")).thenAnswer(_ -> {
+            if (consumeInterruptInStore) {
+                Thread.interrupted();
+            }
+            return true;
+        });
+
+        final HeapOffHeapCache cache = new HeapOffHeapCache(mock(Logger.class), store);
+        try {
+            assertTrue(cache.put("orphan", new byte[] { 1 }));
+            cache.remove("orphan");
+
+            Thread.currentThread().interrupt();
+            cache.clear();
+            assertTrue(Thread.interrupted(), "clear() must keep the thread interrupted after orphan retry");
+            verify(store, times(2)).remove("orphan");
+        } finally {
+            Thread.interrupted();
+            cache.close();
+        }
+    }
+
+    @Test
+    @SuppressWarnings("unchecked")
+    void clearPreservesInterruptedExceptionFromLiveSweepAcrossOrphanRetry() {
+        final OffHeapStore<Object> store = mock(OffHeapStore.class);
+        when(store.put(any(), any(byte[].class))).thenReturn(true);
+        when(store.remove("orphan")).thenThrow(new IllegalStateException("offline")).thenReturn(true);
+
+        final HeapOffHeapCache cache = new HeapOffHeapCache(mock(Logger.class), store);
+        try {
+            assertTrue(cache.put("orphan", new byte[] { 1 }));
+            cache.remove("orphan");
+
+            final ThrowingHashKey live = new ThrowingHashKey();
+            assertTrue(cache.put(live, new byte[] { 2 }));
+            final InterruptedException sweepInterrupted = new InterruptedException("sweep interrupted");
+            live.throwOnNextHashCalls(1, sweepInterrupted);
+
+            Thread.interrupted();
+            assertSame(sweepInterrupted, assertThrows(InterruptedException.class, cache::clear));
+            assertTrue(Thread.interrupted(), "clear() must restore the interrupt status when the live sweep threw InterruptedException");
+            verify(store, times(2)).remove("orphan");
+        } finally {
+            Thread.interrupted();
+            cache.close();
+        }
+    }
+
     // Orphan tracking and warning thresholds
 
     /**
@@ -714,6 +910,56 @@ class OffHeapCacheStoreCleanupTest {
         }
     }
 
+    @Test
+    @SuppressWarnings("unchecked")
+    void recordOrphanedStoreKeyDeduplicatesSameIdentityAndSaturatesWarningThreshold() throws Exception {
+        final Logger logger = mock(Logger.class);
+        final OffHeapStore<Object> store = mock(OffHeapStore.class);
+        when(store.put(any(), any(byte[].class))).thenReturn(true);
+        when(store.remove(any())).thenThrow(new IllegalStateException("offline"));
+
+        final HeapOffHeapCache cache = new HeapOffHeapCache(logger, store);
+        try {
+            final String sameKey = "same";
+            assertTrue(cache.put(sameKey, new byte[] { 1 }));
+            cache.remove(sameKey);
+            assertTrue(cache.put(sameKey, new byte[] { 2 }));
+            cache.remove(sameKey);
+
+            final Field warnAtField = AbstractOffHeapCache.class.getDeclaredField("orphanedStoreKeysWarnAt");
+            warnAtField.setAccessible(true);
+            final int halfMaxPlusOne = Integer.MAX_VALUE / 2 + 1;
+            warnAtField.setInt(cache, halfMaxPlusOne);
+
+            final Field orphansField = AbstractOffHeapCache.class.getDeclaredField("orphanedStoreKeys");
+            orphansField.setAccessible(true);
+            orphansField.set(cache, new AbstractSet<Object>() {
+                @Override
+                public boolean add(final Object e) {
+                    return true;
+                }
+
+                @Override
+                public Iterator<Object> iterator() {
+                    return Collections.emptyIterator();
+                }
+
+                @Override
+                public int size() {
+                    return halfMaxPlusOne;
+                }
+            });
+
+            assertTrue(cache.put("trigger", new byte[] { 3 }));
+            cache.remove("trigger");
+
+            assertEquals(Integer.MAX_VALUE, warnAtField.getInt(cache));
+            verify(logger).warn(startsWith(halfMaxPlusOne + " off-heap cache keys have orphaned OffHeapStore bytes"));
+        } finally {
+            cache.close();
+        }
+    }
+
     // Failures during retry bookkeeping
 
     /**
@@ -833,6 +1079,255 @@ class OffHeapCacheStoreCleanupTest {
             // Regression: the bookkeeping failure used to reach the caller alone, hiding the store's removal error.
             assertEquals(List.of("store remove down"), Arrays.stream(failure.getSuppressed()).map(Throwable::getMessage).toList(),
                     "the removal failure must be attached to the bookkeeping failure");
+        } finally {
+            cache.close();
+        }
+    }
+
+    @Test
+    void clearSweepsLiveEntriesWhenDrainingOrphanedKeysThrows() throws Exception {
+        final Map<Object, byte[]> backing = new ConcurrentHashMap<>();
+        final HeapOffHeapCache cache = new HeapOffHeapCache(mock(Logger.class), OffHeapTestStores.newIdentityStore(backing));
+        final AtomicBoolean failDrain = new AtomicBoolean(true);
+        final OutOfMemoryError drainOom = new OutOfMemoryError("cannot drain orphaned keys");
+        try {
+            assertTrue(cache.put("live", new byte[] { 1 }));
+
+            final Set<Object> orphans = new LinkedHashSet<>(List.of("orphan"));
+            final Field orphansField = AbstractOffHeapCache.class.getDeclaredField("orphanedStoreKeys");
+            orphansField.setAccessible(true);
+            orphansField.set(cache, new AbstractSet<Object>() {
+                @Override
+                public Object[] toArray() {
+                    if (failDrain.get()) {
+                        throw drainOom;
+                    }
+                    return orphans.toArray();
+                }
+
+                @Override
+                public Iterator<Object> iterator() {
+                    return orphans.iterator();
+                }
+
+                @Override
+                public int size() {
+                    return orphans.size();
+                }
+
+                @Override
+                public void clear() {
+                    orphans.clear();
+                }
+            });
+
+            assertSame(drainOom, assertThrows(OutOfMemoryError.class, cache::clear));
+            assertEquals(0, cache.size(), "live entries must still be swept when draining orphaned keys fails");
+            assertFalse(backing.containsKey("live"));
+        } finally {
+            failDrain.set(false);
+            cache.close();
+        }
+    }
+
+    @Test
+    void clearRestoresUnretriedOrphanedKeysWhenSweepAbortsBeforeRetry() throws Exception {
+        final Map<String, byte[]> storeBacking = new ConcurrentHashMap<>();
+        final OffHeapCache<String, byte[]> cache = OffHeapCache.<String, byte[]> builder()
+                .capacityInMB(1)
+                .evictDelay(0)
+                .offHeapStore(newInMemoryStore(storeBacking))
+                .build();
+        try {
+            storeBacking.put("k1", new byte[] { 1 });
+            storeBacking.put("k2", new byte[] { 2 });
+            final Set<String> orphanBacking = new LinkedHashSet<>(List.of("k1", "k2"));
+            installOrphanSetFailingAddOnCall(cache, orphanBacking, 1, "simulated OOM restoring first unretried orphan");
+
+            final OutOfMemoryError stepOom = new OutOfMemoryError("cannot allocate cleanup step");
+            try (MockedStatic<CacheCleanup> cleanup = Mockito.mockStatic(CacheCleanup.class, Mockito.CALLS_REAL_METHODS)) {
+                cleanup.when(() -> CacheCleanup.collect(any(), any())).thenThrow(stepOom);
+                assertSame(stepOom, assertThrows(OutOfMemoryError.class, cache::clear));
+            }
+
+            final Field inProgressField = AbstractOffHeapCache.class.getDeclaredField("orphanRetriesInProgress");
+            inProgressField.setAccessible(true);
+            assertEquals(0, inProgressField.getInt(cache));
+            assertEquals(Set.of("k2"), orphanBacking, "best-effort restoration must preserve subsequent keys even if one add throws");
+
+            // A subsequent normal clear retries the restored key and removes its store bytes.
+            cache.clear();
+            assertFalse(storeBacking.containsKey("k2"));
+        } finally {
+            cache.close();
+        }
+    }
+
+    @Test
+    void abortedOrphanRetryIgnoresOomWhileReinsertingUnprocessedKeys() throws Exception {
+        final OffHeapStore<String> failingStore = new OffHeapStore<>() {
+            @Override
+            public byte[] get(final String key) {
+                return null;
+            }
+
+            @Override
+            public boolean put(final String key, final byte[] value) {
+                return true;
+            }
+
+            @Override
+            public boolean remove(final String key) {
+                throw new IllegalStateException("store remove down");
+            }
+        };
+
+        final OffHeapCache<String, byte[]> cache = OffHeapCache.<String, byte[]> builder().capacityInMB(1).evictDelay(0).offHeapStore(failingStore).build();
+        try {
+            final Set<String> backing = new LinkedHashSet<>(List.of("k1", "k2"));
+            final AtomicInteger adds = new AtomicInteger();
+            final Field orphansField = AbstractOffHeapCache.class.getDeclaredField("orphanedStoreKeys");
+            orphansField.setAccessible(true);
+            orphansField.set(cache, new AbstractSet<String>() {
+                @Override
+                public boolean add(final String e) {
+                    final int call = adds.incrementAndGet();
+                    if (call <= 2) {
+                        throw new OutOfMemoryError("simulated OOM on add #" + call);
+                    }
+                    return backing.add(e);
+                }
+
+                @Override
+                public Iterator<String> iterator() {
+                    return backing.iterator();
+                }
+
+                @Override
+                public int size() {
+                    return backing.size();
+                }
+
+                @Override
+                public void clear() {
+                    backing.clear();
+                }
+            });
+
+            final OutOfMemoryError failure = assertThrows(OutOfMemoryError.class, cache::clear);
+            assertEquals("simulated OOM on add #1", failure.getMessage());
+            assertEquals(Set.of("k2"), backing, "later unprocessed keys must still be preserved after an OOM during re-insertion");
+        } finally {
+            cache.close();
+        }
+    }
+
+    @Test
+    void clearRestoresInterruptConsumedDuringEmptyOrphanRetryBookkeeping() throws Exception {
+        final AtomicBoolean consumedInterrupt = new AtomicBoolean();
+        final OffHeapStore<Object> store = OffHeapTestStores.newIdentityStore(new ConcurrentHashMap<>());
+        final HeapOffHeapCache cache = new HeapOffHeapCache(mock(Logger.class), store);
+        try {
+            // Re-insert "k" as a live disk entry while also having "k" in orphanedStoreKeys so
+            // discardReownedStoreKeys empties orphanedToRetry and retryOrphanedStoreKeys runs on an empty list.
+            assertTrue(cache.put("k", new byte[] { 1 }));
+            final Set<Object> backing = new LinkedHashSet<>(List.of("k"));
+            final Field orphansField = AbstractOffHeapCache.class.getDeclaredField("orphanedStoreKeys");
+            orphansField.setAccessible(true);
+            orphansField.set(cache, new AbstractSet<Object>() {
+                @Override
+                public boolean isEmpty() {
+                    if (backing.isEmpty() && Thread.interrupted()) {
+                        consumedInterrupt.set(true);
+                    }
+                    return backing.isEmpty();
+                }
+
+                @Override
+                public Iterator<Object> iterator() {
+                    return backing.iterator();
+                }
+
+                @Override
+                public int size() {
+                    return backing.size();
+                }
+
+                @Override
+                public void clear() {
+                    backing.clear();
+                }
+            });
+
+            Thread.currentThread().interrupt();
+            try {
+                cache.clear();
+                assertTrue(consumedInterrupt.get(), "empty orphan retry bookkeeping should observe and clear the pending interrupt");
+                assertTrue(Thread.currentThread().isInterrupted(), "clear must restore an interrupt cleared during empty orphan retry");
+            } finally {
+                Thread.interrupted();
+            }
+        } finally {
+            cache.close();
+        }
+    }
+
+    @Test
+    void clearKeepsExistingOrphanSetWhenShrinkingAfterFullRecoveryThrowsOom() throws Exception {
+        final Map<String, byte[]> backing = new ConcurrentHashMap<>();
+        final AtomicBoolean failFirstRemove = new AtomicBoolean(true);
+        final OffHeapStore<String> store = new OffHeapStore<>() {
+            @Override
+            public byte[] get(final String key) {
+                return backing.get(key);
+            }
+
+            @Override
+            public boolean put(final String key, final byte[] value) {
+                backing.put(key, value);
+                return true;
+            }
+
+            @Override
+            public boolean remove(final String key) {
+                if (failFirstRemove.compareAndSet(true, false)) {
+                    throw new IllegalStateException("temporary failure");
+                }
+                return backing.remove(key) != null;
+            }
+        };
+
+        final OffHeapCache<String, byte[]> cache = OffHeapCache.<String, byte[]> builder()
+                .capacityInMB(1)
+                .evictDelay(0)
+                .offHeapStore(store)
+                .storeSelector((k, v, s) -> 2)
+                .build();
+        try {
+            assertTrue(cache.put("k", new byte[] { 1 }));
+            cache.remove("k");
+            assertTrue(backing.containsKey("k"));
+
+            final Field warnAtField = AbstractOffHeapCache.class.getDeclaredField("orphanedStoreKeysWarnAt");
+            warnAtField.setAccessible(true);
+            final int raisedThreshold = AbstractOffHeapCache.ORPHANED_STORE_KEYS_WARN_THRESHOLD * 2;
+            warnAtField.setInt(cache, raisedThreshold);
+
+            final Field orphansField = AbstractOffHeapCache.class.getDeclaredField("orphanedStoreKeys");
+            orphansField.setAccessible(true);
+            final Object originalSet = orphansField.get(cache);
+
+            try (var _ = Mockito.mockConstruction(IdentityHashMap.class, (map, context) -> {
+                if (List.of(1).equals(context.arguments())) {
+                    when(map.isEmpty()).thenThrow(new OutOfMemoryError("cannot shrink orphan set"));
+                }
+            })) {
+                assertDoesNotThrow(cache::clear);
+            }
+
+            assertTrue(backing.isEmpty());
+            assertSame(originalSet, orphansField.get(cache));
+            assertEquals(raisedThreshold, warnAtField.getInt(cache));
         } finally {
             cache.close();
         }

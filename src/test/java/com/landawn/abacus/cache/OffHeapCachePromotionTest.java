@@ -144,6 +144,36 @@ class OffHeapCachePromotionTest {
         }
     }
 
+    @Test
+    void oversizedNonRawDiskEntryWithCustomDeserializerSkipsPromotionCloning() {
+        final Map<String, byte[]> backing = new ConcurrentHashMap<>();
+        final AtomicInteger predicateCalls = new AtomicInteger();
+        final OffHeapCache<String, String> cache = OffHeapCache.<String, String> builder()
+                .capacityInMB(1)
+                .evictDelay(0)
+                .offHeapStore(newInMemoryStore(backing))
+                .serializer((value, output) -> {
+                    final byte[] encoded = value.getBytes(StandardCharsets.UTF_8);
+                    output.write(encoded, 0, encoded.length);
+                })
+                .deserializer((bytes, type) -> new String(bytes, StandardCharsets.UTF_8))
+                .testerForLoadingItemFromDiskToMemory((activity, size, elapsed) -> {
+                    predicateCalls.incrementAndGet();
+                    return true;
+                })
+                .build();
+        try {
+            final String huge = "x".repeat(AbstractOffHeapCache.SEGMENT_SIZE + 1);
+            assertTrue(cache.put("huge", huge));
+            assertEquals(huge, cache.getOrNull("huge"));
+            assertEquals(0, predicateCalls.get());
+            assertEquals(1L, cache.stats().sizeOnDisk());
+            assertEquals(1L, cache.stats().hitCountFromDisk());
+        } finally {
+            cache.close();
+        }
+    }
+
     // Copying and lifetime
 
     /** Promotion of single-slot and multi-slot disk-stored values back into native memory. */
@@ -231,6 +261,25 @@ class OffHeapCachePromotionTest {
             assertEquals(0, cache.size());
             assertEquals(1L, cache.stats().evictionCountFromDisk());
             assertTrue(backing.isEmpty());
+        } finally {
+            cache.close();
+        }
+    }
+
+    @Test
+    void promotionAbandonsInstallWhenDiskEntryIsMarkedFreedDuringCopy() throws Exception {
+        final Map<String, byte[]> backing = new ConcurrentHashMap<>();
+        final PromotionCopyOffHeapCache cache = new PromotionCopyOffHeapCache(backing);
+        try {
+            assertTrue(cache.put("key", new byte[] { 1, 2, 3 }));
+            markSpilled(cache, "key");
+            final AbstractOffHeapCache.Entry<byte[]> diskEntry = entriesOf(cache).get("key");
+            cache.duringCopy = () -> diskEntry.freed = true;
+
+            assertArrayEquals(new byte[] { 1, 2, 3 }, cache.getOrNull("key"));
+            assertTrue(cache.stats().occupiedSlots().isEmpty(), "abandoned promotion slots must be released and reclaimed");
+            assertEquals(1L, cache.stats().sizeOnDisk());
+            assertFalse(cache.containsKey("key"));
         } finally {
             cache.close();
         }

@@ -586,6 +586,17 @@ class KryoTranscoderTest {
         }
 
         @Test
+        void uncheckedIoExceptionWithoutIoCausePropagatesUnchanged() {
+            final KryoParser parser = Mockito.mock(KryoParser.class);
+            final UncheckedIOException withoutIoCause = Mockito.mock(UncheckedIOException.class);
+            Mockito.doThrow(withoutIoCause)
+                    .when(parser)
+                    .serialize(ArgumentMatchers.any(), ArgumentMatchers.any(KryoSerConfig.class), ArgumentMatchers.any(OutputStream.class));
+
+            assertSame(withoutIoCause, assertThrows(UncheckedIOException.class, () -> new KryoTranscoder<>(parser).encode("value")));
+        }
+
+        @Test
         void serializerIoFailureIsStillReportedAsKryoException() {
             final KryoParser parser = ParserFactory.createKryoParser();
             parser.register(JavaSerializedHolder.class, new JavaSerializer(), 50_002);
@@ -870,6 +881,30 @@ class KryoTranscoderTest {
             }
             assertEquals(16_384, activeChunk(out).length);
         }
+
+        @Test
+        void reservedStreamWithNoWritesReturnsEmptyArray() throws Exception {
+            final OutputStream out = newSizeLimitedOutputStream(64);
+            reserve(out, 16);
+            assertEquals(16, activeChunk(out).length);
+            assertArrayEquals(new byte[0], toByteArray(out));
+        }
+
+        @Test
+        void shortWriteAfterUnalignedFirstChunkAllocatesStandardChunk() throws Exception {
+            final OutputStream out = newSizeLimitedOutputStream(32_768);
+            final byte[] first = new byte[10];
+            final byte[] second = new byte[5];
+            Arrays.fill(first, (byte) 1);
+            Arrays.fill(second, (byte) 2);
+            out.write(first);
+            out.write(second);
+            assertEquals(8_192, activeChunk(out).length);
+            final byte[] combined = toByteArray(out);
+            assertEquals(15, combined.length);
+            assertArrayEquals(first, Arrays.copyOfRange(combined, 0, 10));
+            assertArrayEquals(second, Arrays.copyOfRange(combined, 10, 15));
+        }
     }
 
     @Nested
@@ -1031,6 +1066,12 @@ class KryoTranscoderTest {
         final Field field = stream.getClass().getDeclaredField("activeChunk");
         field.setAccessible(true);
         return (byte[]) field.get(stream);
+    }
+
+    private static void reserve(final OutputStream stream, final long expectedSize) throws ReflectiveOperationException {
+        final Method method = stream.getClass().getDeclaredMethod("reserve", long.class);
+        method.setAccessible(true);
+        method.invoke(stream, expectedSize);
     }
 
     private static KryoParser chunkedParser(final AtomicInteger chunksWritten) {

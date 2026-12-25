@@ -20,6 +20,7 @@ import static org.mockito.Mockito.mock;
 
 import java.lang.reflect.Field;
 import java.util.ArrayList;
+import java.util.Arrays;
 import java.util.List;
 import java.util.Map;
 import java.util.concurrent.ConcurrentHashMap;
@@ -31,6 +32,7 @@ import java.util.concurrent.Future;
 import java.util.concurrent.FutureTask;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
+import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicLong;
 import java.util.concurrent.atomic.AtomicReference;
 
@@ -549,6 +551,152 @@ class OffHeapCacheConcurrentReadTest {
         }
         assertTrue(writer.get(5, TimeUnit.SECONDS));
         assertTrue(reader.get(5, TimeUnit.SECONDS));
+    }
+
+    @Test
+    void writerWaitsUntilAllSharedReadersRelease() throws Exception {
+        final AbstractOffHeapCache.Entry<byte[]> entry = new AbstractOffHeapCache.Entry<>(N.typeOf(byte[].class), 1, 60_000, 60_000, true);
+        final FutureTask<Boolean> writerTask = new FutureTask<>(() -> {
+            synchronized (entry) {
+                entry.lockWrite();
+                try {
+                    return true;
+                } finally {
+                    entry.unlockWrite();
+                }
+            }
+        });
+
+        assertTrue(entry.tryBeginRead());
+        assertTrue(entry.tryBeginRead());
+        boolean firstReleased = false;
+        boolean secondReleased = false;
+        try {
+            final Thread writer = Thread.startVirtualThread(writerTask);
+            awaitCondition("writer waiting for two readers", () -> writer.getState() == Thread.State.WAITING);
+
+            entry.endRead();
+            firstReleased = true;
+            assertFalse(writerTask.isDone(), "writer must remain blocked while one shared reader still holds the entry");
+
+            entry.endRead();
+            secondReleased = true;
+            assertTrue(writerTask.get(5, TimeUnit.SECONDS));
+        } finally {
+            if (!firstReleased) {
+                entry.endRead();
+            }
+            if (!secondReleased) {
+                entry.endRead();
+            }
+        }
+    }
+
+    @Test
+    void tryBeginReadSpinsAtMaxReaderCountUntilAReaderReleases() throws Exception {
+        final AbstractOffHeapCache.Entry<byte[]> entry = new AbstractOffHeapCache.Entry<>(N.typeOf(byte[].class), 1, 60_000, 60_000, true);
+        final Field rwStateField = AbstractOffHeapCache.Entry.class.getDeclaredField("rwState");
+        rwStateField.setAccessible(true);
+        final int readerMask = (1 << 30) - 1;
+        rwStateField.setInt(entry, readerMask);
+
+        final FutureTask<Boolean> readerTask = new FutureTask<>(() -> {
+            if (entry.tryBeginRead()) {
+                entry.endRead();
+                return true;
+            }
+            return false;
+        });
+        final Thread reader = new Thread(readerTask, "entry-max-reader-spinner");
+        reader.setDaemon(true);
+        reader.start();
+        try {
+            awaitCondition("reader spinning in tryBeginRead at reader-count saturation", () -> Arrays.stream(reader.getStackTrace())
+                    .anyMatch(f -> "tryBeginRead".equals(f.getMethodName()) || "onSpinWait".equals(f.getMethodName())));
+            entry.endRead();
+            assertTrue(readerTask.get(5, TimeUnit.SECONDS));
+            assertEquals(readerMask - 1, rwStateField.getInt(entry));
+        } finally {
+            rwStateField.setInt(entry, 0);
+            reader.join(5_000L);
+        }
+    }
+
+    @Test
+    void concurrentReaderAndWriterContentionAndFreedRacePreserveRwState() throws Exception {
+        final Field rwStateField = AbstractOffHeapCache.Entry.class.getDeclaredField("rwState");
+        rwStateField.setAccessible(true);
+
+        // Exercise lockWrite() CAS retries against concurrent shared readers.
+        final AbstractOffHeapCache.Entry<byte[]> contended = new AbstractOffHeapCache.Entry<>(N.typeOf(byte[].class), 1, 60_000, 60_000, true);
+        final AtomicBoolean stop = new AtomicBoolean();
+        final CountDownLatch readersStarted = new CountDownLatch(2);
+        final ExecutorService pool = Executors.newFixedThreadPool(2);
+        try {
+            final List<Future<?>> readers = new ArrayList<>();
+            for (int i = 0; i < 2; i++) {
+                readers.add(pool.submit(() -> {
+                    readersStarted.countDown();
+                    while (!stop.get()) {
+                        if (contended.tryBeginRead()) {
+                            contended.endRead();
+                        }
+                    }
+                }));
+            }
+            assertTrue(readersStarted.await(5, TimeUnit.SECONDS));
+            for (int i = 0; i < 2_000; i++) {
+                synchronized (contended) {
+                    contended.lockWrite();
+                    contended.unlockWrite();
+                }
+            }
+            stop.set(true);
+            for (final Future<?> reader : readers) {
+                reader.get(5, TimeUnit.SECONDS);
+            }
+            assertEquals(0, rwStateField.getInt(contended));
+
+            // Exercise the post-CAS freed recheck in tryBeginRead() and verify no read hold leaks.
+            final int rounds = 2_000;
+            final AtomicReference<AbstractOffHeapCache.Entry<byte[]>> current = new AtomicReference<>();
+            final AtomicInteger activeRound = new AtomicInteger(-1);
+            final AtomicInteger finishedRound = new AtomicInteger(-1);
+            final Future<?> racer = pool.submit(() -> {
+                for (int r = 0; r < rounds; r++) {
+                    AbstractOffHeapCache.Entry<byte[]> e;
+                    while ((e = current.get()) == null && !Thread.currentThread().isInterrupted()) {
+                        Thread.onSpinWait();
+                    }
+                    if (e == null) {
+                        return;
+                    }
+                    activeRound.set(r);
+                    while (e.tryBeginRead()) {
+                        e.endRead();
+                    }
+                    current.set(null);
+                    finishedRound.set(r);
+                }
+            });
+            for (int r = 0; r < rounds; r++) {
+                final AbstractOffHeapCache.Entry<byte[]> e = new AbstractOffHeapCache.Entry<>(N.typeOf(byte[].class), 1, 60_000, 60_000, true);
+                current.set(e);
+                while (activeRound.get() < r) {
+                    Thread.onSpinWait();
+                }
+                e.freed = true;
+                while (finishedRound.get() < r) {
+                    Thread.onSpinWait();
+                }
+                assertEquals(0, rwStateField.getInt(e), "post-CAS freed rejection must release its read hold");
+            }
+            racer.get(5, TimeUnit.SECONDS);
+        } finally {
+            stop.set(true);
+            pool.shutdownNow();
+            pool.awaitTermination(5, TimeUnit.SECONDS);
+        }
     }
 
     /** Concurrent shared readers must never move {@code ActivityPrint.lastAccessTime} backwards. */

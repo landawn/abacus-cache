@@ -7,6 +7,7 @@ package com.landawn.abacus.cache;
 import static com.landawn.abacus.cache.IsolatedOffHeapClasses.assertRawValuesRoundTrip;
 import static org.junit.jupiter.api.Assertions.assertArrayEquals;
 import static org.junit.jupiter.api.Assertions.assertEquals;
+import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertNull;
 import static org.junit.jupiter.api.Assertions.assertSame;
 import static org.junit.jupiter.api.Assertions.assertThrows;
@@ -14,6 +15,7 @@ import static org.junit.jupiter.api.Assertions.assertTrue;
 import static org.mockito.Mockito.mockStatic;
 
 import java.io.ByteArrayInputStream;
+import java.io.InputStream;
 import java.nio.charset.StandardCharsets;
 import java.sql.Timestamp;
 import java.time.Instant;
@@ -50,6 +52,7 @@ import java.util.TreeMap;
 import java.util.TreeSet;
 import java.util.concurrent.ArrayBlockingQueue;
 import java.util.concurrent.BlockingQueue;
+import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.ConcurrentNavigableMap;
 import java.util.concurrent.ConcurrentSkipListMap;
 import java.util.concurrent.LinkedBlockingQueue;
@@ -69,6 +72,7 @@ import org.mockito.Mockito;
 import com.landawn.abacus.annotation.JsonXmlField;
 import com.landawn.abacus.parser.Parser;
 import com.landawn.abacus.parser.ParserFactory;
+import com.landawn.abacus.type.Type;
 import com.landawn.abacus.util.ByteArrayOutputStream;
 import com.landawn.abacus.util.Holder;
 import com.landawn.abacus.util.MutableChar;
@@ -192,6 +196,30 @@ class OffHeapCacheJsonFallbackTest {
         assertThrows(IllegalArgumentException.class, () -> AbstractOffHeapCache.deserializeJsonFallback(parser, bytes, N.typeOf(TimeUnit.class)));
         final byte[] wrapped = "{\"values\":[false]}".getBytes(StandardCharsets.UTF_8);
         assertThrows(IllegalArgumentException.class, () -> AbstractOffHeapCache.deserializeJsonFallback(parser, wrapped, N.typeOf(u.Nullable[].class)));
+    }
+
+    @Test
+    void jsonFallbackDelegatesEmptyAndNonWrapperArraysToPlainParserAndRoundTripsPrimitiveMatrix() throws Exception {
+        final Parser<?, ?> parser = Mockito.mock(Parser.class);
+        final String[] emptyStrings = new String[0];
+        final int[][] matrix = { { 1, 2 }, null };
+        Mockito.doReturn(emptyStrings).when(parser).deserialize(Mockito.any(InputStream.class), Mockito.eq(String[].class));
+        Mockito.doReturn(matrix).when(parser).deserialize(Mockito.any(InputStream.class), Mockito.eq(int[][].class));
+
+        assertSame(emptyStrings, AbstractOffHeapCache.deserializeJsonFallback(parser, new byte[0], N.typeOf(String[].class)));
+        assertSame(matrix, AbstractOffHeapCache.deserializeJsonFallback(parser, "{}".getBytes(StandardCharsets.UTF_8), N.typeOf(int[][].class)));
+
+        try (MockedStatic<ParserFactory> parsers = mockStatic(ParserFactory.class, Mockito.CALLS_REAL_METHODS);
+             IsolatedOffHeapClasses classes = new IsolatedOffHeapClasses()) {
+            parsers.when(ParserFactory::isKryoParserAvailable).thenReturn(false);
+            final Cache<String, Object> cache = classes.newCache();
+            try {
+                assertTrue(cache.put("matrix", matrix));
+                assertArrayEquals(matrix, (int[][]) cache.getOrNull("matrix"));
+            } finally {
+                cache.close();
+            }
+        }
     }
 
     @Test
@@ -366,6 +394,12 @@ class OffHeapCacheJsonFallbackTest {
     }
 
     @Test
+    void jsonNestedTimestampArrayRejectsTruncatedTrailingComma() {
+        assertThrows(IllegalArgumentException.class, () -> AbstractOffHeapCache.deserializeJsonFallback(ParserFactory.createJsonParser(),
+                "[[1,".getBytes(StandardCharsets.UTF_8), N.typeOf(Timestamp[][].class)));
+    }
+
+    @Test
     void jsonTimestampArrayPreservesExplicitNullsAndEmptyArrays() {
         final var parser = ParserFactory.createJsonParser();
         assertArrayEquals(new Timestamp[0],
@@ -436,6 +470,47 @@ class OffHeapCacheJsonFallbackTest {
         final IllegalArgumentException failure = assertThrows(IllegalArgumentException.class, () -> AbstractOffHeapCache
                 .deserializeJsonFallback(ParserFactory.createJsonParser(), json.getBytes(StandardCharsets.UTF_8), N.typeOf(TimeUnit.class)));
         assertTrue(failure.getMessage().contains("Expected a single JSON enum token"));
+    }
+
+    @Test
+    @SuppressWarnings({ "unchecked", "rawtypes" })
+    void jsonFallbackResolvesConstantBodyEnumSubclassDirectly() {
+        final Class<?> subclass = ConstantBodyEnum.ALPHA.getClass();
+        assertFalse(subclass.isEnum());
+        final var parser = ParserFactory.createJsonParser();
+        final byte[] payload = "\"ALPHA\"".getBytes(StandardCharsets.UTF_8);
+        assertEquals(ConstantBodyEnum.ALPHA, AbstractOffHeapCache.deserializeJsonFallback(parser, payload, N.typeOf(subclass)));
+
+        final Type<?> subclassType = Mockito.mock(Type.class);
+        Mockito.doReturn(subclass).when(subclassType).javaType();
+        assertEquals(ConstantBodyEnum.ALPHA, AbstractOffHeapCache.deserializeJsonFallback(parser, payload, subclassType));
+    }
+
+    @Test
+    void jsonFallbackReturnsAlreadyTypedStandInArrayWithoutCopying() {
+        final Parser<?, ?> parser = Mockito.mock(Parser.class);
+        final SequencedSet<?>[] expected = new SequencedSet<?>[0];
+        Mockito.doReturn(expected).when(parser).deserialize(Mockito.any(InputStream.class), Mockito.eq(LinkedHashSet[].class));
+
+        final Object restored = AbstractOffHeapCache.deserializeJsonFallback(parser, "[]".getBytes(StandardCharsets.UTF_8), N.typeOf(SequencedSet[].class));
+        assertSame(expected, restored);
+    }
+
+    @Test
+    void jsonFallbackMapsPublicNestedAndNonPublicInterfaceJdkContainers() throws Exception {
+        final var parser = ParserFactory.createJsonParser();
+        final Set<String> keySetView = ConcurrentHashMap.newKeySet();
+        keySetView.add("a");
+        final Object restoredKeySet = AbstractOffHeapCache.deserializeJsonFallback(parser, parser.serialize(keySetView).getBytes(StandardCharsets.UTF_8),
+                N.typeOf(keySetView.getClass()));
+        assertEquals(LinkedHashSet.class, restoredKeySet.getClass());
+        assertEquals(Set.of("a"), restoredKeySet);
+
+        final Class<?> stableList = Class.forName("java.util.ImmutableCollections$StableList");
+        final Object restoredStableList = AbstractOffHeapCache.deserializeJsonFallback(parser, "[\"a\"]".getBytes(StandardCharsets.UTF_8),
+                N.typeOf(stableList));
+        assertEquals(ArrayList.class, restoredStableList.getClass());
+        assertEquals(List.of("a"), restoredStableList);
     }
 
     @Test

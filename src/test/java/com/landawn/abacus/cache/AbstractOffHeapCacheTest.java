@@ -31,7 +31,9 @@ import java.io.IOException;
 import java.lang.reflect.Field;
 import java.lang.reflect.Method;
 import java.util.BitSet;
+import java.util.LinkedHashMap;
 import java.util.Map;
+import java.util.Set;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.Executors;
 import java.util.concurrent.ScheduledExecutorService;
@@ -40,6 +42,7 @@ import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicReference;
+import java.util.concurrent.locks.ReentrantReadWriteLock;
 
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.params.ParameterizedTest;
@@ -296,6 +299,51 @@ class AbstractOffHeapCacheTest {
     }
 
     @Test
+    @SuppressWarnings("unchecked")
+    void initFailureAfterRacingShutdownHookDoesNotDoubleDeallocateOrCloseStore() throws Exception {
+        Class.forName(AbstractOffHeapCache.class.getName());
+        final Logger logger = mock(Logger.class);
+        final Runtime runtime = mock(Runtime.class);
+        final OffHeapStore<String> store = mock(OffHeapStore.class);
+        final IllegalStateException initFailure = new IllegalStateException("shutdown hook registration failed after firing");
+        Mockito.doAnswer(call -> {
+            call.<Thread> getArgument(0).run();
+            throw initFailure;
+        }).when(runtime).addShutdownHook(any(Thread.class));
+
+        final AtomicInteger allocations = new AtomicInteger();
+        final AtomicInteger releases = new AtomicInteger();
+        try (MockedStatic<Runtime> runtimes = Mockito.mockStatic(Runtime.class)) {
+            runtimes.when(Runtime::getRuntime).thenReturn(runtime);
+            final IllegalStateException thrown = assertThrows(IllegalStateException.class,
+                    () -> new AbstractOffHeapCache<String, byte[]>(1, 1024, 0, 60_000, 0, 0f, null, null, store, false, null, null, logger) {
+                        @Override
+                        protected long allocate(final long bytes) {
+                            allocations.incrementAndGet();
+                            return 0;
+                        }
+
+                        @Override
+                        protected void deallocate() {
+                            releases.incrementAndGet();
+                        }
+
+                        @Override
+                        protected void copyToMemory(final long pointer, final byte[] bytes, final int offset, final int length) {
+                        }
+
+                        @Override
+                        protected void copyFromMemory(final long pointer, final byte[] bytes, final int offset, final int length) {
+                        }
+                    });
+            assertSame(initFailure, thrown);
+            assertEquals(1, allocations.get());
+            assertEquals(1, releases.get());
+            verify(store, Mockito.times(1)).close();
+        }
+    }
+
+    @Test
     void backgroundVacatePassStillReclaimsEmptySegmentsWhenEvictionThrows() throws Exception {
         final Logger logger = mock(Logger.class);
         final OutOfMemoryError evictionOom = new OutOfMemoryError("cannot allocate eviction candidates");
@@ -330,6 +378,57 @@ class AbstractOffHeapCacheTest {
             verify(logger).warn(contains("vacate pass failed"), eq(evictionOom));
         } finally {
             failEviction.set(false);
+            cache.close();
+        }
+    }
+
+    @Test
+    @SuppressWarnings("unchecked")
+    void backgroundPassCatchesLockAcquisitionErrorAndSwallowsWarningReportFailure() throws Exception {
+        final Logger logger = mock(Logger.class);
+        final HeapOffHeapCache cache = new HeapOffHeapCache(logger);
+        final AtomicBoolean failReadLock = new AtomicBoolean(true);
+        final Error lockError = new Error("Maximum lock count exceeded");
+        final ReentrantReadWriteLock failingLock = new ReentrantReadWriteLock() {
+            private final ReadLock readLock = new ReadLock(this) {
+                @Override
+                public void lock() {
+                    if (failReadLock.compareAndSet(true, false)) {
+                        throw lockError;
+                    }
+                    super.lock();
+                }
+            };
+
+            @Override
+            public ReadLock readLock() {
+                return readLock;
+            }
+        };
+        try {
+            final Field lockField = AbstractOffHeapCache.class.getDeclaredField("lifecycleLock");
+            lockField.setAccessible(true);
+            lockField.set(cache, failingLock);
+
+            final Field warningsField = AbstractOffHeapCache.class.getDeclaredField("cleanupWarnings");
+            final Field batchesField = AbstractOffHeapCache.class.getDeclaredField("pendingWarningBatches");
+            warningsField.setAccessible(true);
+            batchesField.setAccessible(true);
+            ((ThreadLocal<Map<String, Object>>) warningsField.get(cache)).set(new LinkedHashMap<>() {
+                @Override
+                public Set<Map.Entry<String, Object>> entrySet() {
+                    throw new OutOfMemoryError("cannot iterate warnings");
+                }
+            });
+            ((AtomicInteger) batchesField.get(cache)).incrementAndGet();
+
+            final Method runBackgroundPass = AbstractOffHeapCache.class.getDeclaredMethod("runBackgroundPass", boolean.class);
+            runBackgroundPass.setAccessible(true);
+            runBackgroundPass.invoke(cache, false);
+
+            verify(logger).warn(contains("maintenance pass failed"), eq(lockError));
+        } finally {
+            failReadLock.set(false);
             cache.close();
         }
     }

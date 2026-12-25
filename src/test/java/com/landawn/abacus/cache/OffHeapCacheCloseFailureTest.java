@@ -32,6 +32,7 @@ import java.lang.reflect.Constructor;
 import java.lang.reflect.Method;
 import java.util.IdentityHashMap;
 import java.util.List;
+import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.FutureTask;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
@@ -74,6 +75,58 @@ class OffHeapCacheCloseFailureTest {
             assertTrue(cache.isClosed());
             assertTrue(entriesOf(cache).isEmpty());
             verify(store).close();
+        } finally {
+            assertDoesNotThrow(cache::close);
+        }
+    }
+
+    @Test
+    void closeClearsExistingEntryIndexWhenAllocatingReplacementMapThrowsOom() throws Exception {
+        final AtomicInteger deallocateCalls = new AtomicInteger();
+        final AtomicInteger storeCloseCalls = new AtomicInteger();
+        final OffHeapStore<Object> store = new OffHeapStore<>() {
+            @Override
+            public byte[] get(final Object key) {
+                return null;
+            }
+
+            @Override
+            public boolean put(final Object key, final byte[] value) {
+                return true;
+            }
+
+            @Override
+            public boolean remove(final Object key) {
+                return true;
+            }
+
+            @Override
+            public void close() {
+                storeCloseCalls.incrementAndGet();
+            }
+        };
+        final HeapOffHeapCache cache = new HeapOffHeapCache(LoggerFactory.getLogger(OffHeapCacheCloseFailureTest.class), store) {
+            @Override
+            protected void deallocate() {
+                deallocateCalls.incrementAndGet();
+            }
+        };
+        try {
+            assertTrue(cache.put("k", new byte[] { 1 }));
+            final ConcurrentHashMap<Object, AbstractOffHeapCache.Entry<byte[]>> originalEntries = entriesOf(cache);
+            final OutOfMemoryError oom = new OutOfMemoryError("cannot allocate replacement entry index");
+            final OutOfMemoryError thrown;
+            try (var _ = Mockito.mockConstruction(ConcurrentHashMap.class, context -> {
+                throw oom;
+            })) {
+                thrown = assertThrows(OutOfMemoryError.class, cache::close);
+            }
+            assertSame(oom, thrown);
+            assertSame(originalEntries, entriesOf(cache));
+            assertTrue(originalEntries.isEmpty(), "entries.clear() must release keys and metadata when map replacement fails");
+            assertTrue(cache.isClosed());
+            assertEquals(1, deallocateCalls.get());
+            assertEquals(1, storeCloseCalls.get());
         } finally {
             assertDoesNotThrow(cache::close);
         }
@@ -500,6 +553,27 @@ class OffHeapCacheCloseFailureTest {
             assertTrue(Thread.interrupted());
             verify(store).remove("key");
             cache.close();
+            verify(store).close();
+        } finally {
+            Thread.interrupted();
+            cache.close();
+        }
+    }
+
+    @Test
+    @SuppressWarnings("unchecked")
+    void closePreservesInterruptThatRemainsSetThroughoutShutdown() {
+        final OffHeapStore<Object> store = mock(OffHeapStore.class);
+        when(store.put(any(), any(byte[].class))).thenReturn(true);
+        when(store.remove(any())).thenReturn(true);
+
+        final HeapOffHeapCache cache = new HeapOffHeapCache(mock(Logger.class), store);
+        try {
+            assertTrue(cache.put("key", new byte[] { 1 }));
+            Thread.currentThread().interrupt();
+            cache.close();
+            assertTrue(Thread.interrupted());
+            verify(store).remove("key");
             verify(store).close();
         } finally {
             Thread.interrupted();

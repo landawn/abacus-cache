@@ -188,6 +188,27 @@ class OffHeapCacheSerializationTest {
         }
     }
 
+    @Test
+    void customSerializerHandlesOversizedPrimitiveArrayWithoutKryoPrecheck() {
+        final OffHeapCache<String, double[]> cache = OffHeapCache.<String, double[]> builder().capacityInMB(1).evictDelay(0).serializer((value, output) -> {
+            final int len = value.length;
+            output.write((len >>> 24) & 0xFF);
+            output.write((len >>> 16) & 0xFF);
+            output.write((len >>> 8) & 0xFF);
+            output.write(len & 0xFF);
+        }).deserializer((bytes, type) -> {
+            final int len = ((bytes[0] & 0xFF) << 24) | ((bytes[1] & 0xFF) << 16) | ((bytes[2] & 0xFF) << 8) | (bytes[3] & 0xFF);
+            return new double[len];
+        }).build();
+        try {
+            final double[] zeros = new double[AbstractOffHeapCache.SEGMENT_SIZE / Double.BYTES];
+            assertTrue(cache.put("zeros", zeros));
+            assertArrayEquals(zeros, cache.getOrNull("zeros"));
+        } finally {
+            cache.close();
+        }
+    }
+
     /**
      * A throwing serializer propagates its exception out of {@code put()}, and the pooled
      * serialization buffer is recycled exactly once on that path: many serialization failures

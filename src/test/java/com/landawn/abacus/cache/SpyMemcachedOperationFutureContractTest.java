@@ -497,6 +497,51 @@ class SpyMemcachedOperationFutureContractTest {
 
     @Test
     @SuppressWarnings("unchecked")
+    void singleKeyNonTimeoutRuntimeFailureRethrowsWithoutRecordingOutcome() throws Exception {
+        final MemcachedClient delegate = mock(MemcachedClient.class);
+        final OperationFuture<Boolean> removal = mock(OperationFuture.class);
+        final IllegalStateException failure = new IllegalStateException("unexpected driver failure");
+        when(delegate.delete("key")).thenReturn(removal);
+        when(removal.get()).thenThrow(failure).thenReturn(Boolean.TRUE);
+
+        final Future<Boolean> future = clientWithDelegate(delegate).asyncRemove("key");
+        assertSame(failure, assertThrows(IllegalStateException.class, future::get));
+        assertFalse(future.isCancelled());
+        assertTrue(future.get());
+        verify(removal, never()).cancel(anyBoolean());
+    }
+
+    @ParameterizedTest
+    @ValueSource(booleans = { false, true })
+    @SuppressWarnings("unchecked")
+    void inFlightExecutionFailureReturnsReplyAlreadyReportedByAnotherCaller(final boolean timed) throws Exception {
+        final MemcachedClient delegate = mock(MemcachedClient.class);
+        final OperationFuture<Boolean> removal = mock(OperationFuture.class);
+        when(delegate.delete("key")).thenReturn(removal);
+        when(removal.isDone()).thenReturn(true);
+        final Future<Boolean> future = clientWithDelegate(delegate).asyncRemove("key");
+        final ExecutionException lateFailure = new ExecutionException(new TimeoutException("late timeout"));
+        if (timed) {
+            when(removal.get()).thenReturn(Boolean.TRUE);
+            when(removal.get(1L, TimeUnit.SECONDS)).thenAnswer(_ -> {
+                assertTrue(future.get());
+                throw lateFailure;
+            });
+            assertTrue(future.get(1L, TimeUnit.SECONDS));
+        } else {
+            when(removal.get(1L, TimeUnit.SECONDS)).thenReturn(Boolean.TRUE);
+            when(removal.get()).thenAnswer(_ -> {
+                assertTrue(future.get(1L, TimeUnit.SECONDS));
+                throw lateFailure;
+            });
+            assertTrue(future.get());
+        }
+        assertTrue(future.get());
+        assertEquals(Future.State.SUCCESS, future.state());
+    }
+
+    @Test
+    @SuppressWarnings("unchecked")
     void singleKeyTimeoutAfterExplicitCancellationReportsCancellation() throws Exception {
         final MemcachedClient delegate = mock(MemcachedClient.class);
         final OperationFuture<Boolean> removal = mock(OperationFuture.class);
@@ -1162,6 +1207,48 @@ class SpyMemcachedOperationFutureContractTest {
         assertThrows(CancellationException.class, read::get);
         verify(bulk).cancel(true);
         verify(bulk, never()).get(0L, TimeUnit.MILLISECONDS);
+    }
+
+    @Test
+    @SuppressWarnings("unchecked")
+    void boundedWaitReportsItsOwnTimeoutWhenConcurrentCancelProbeFails() throws Exception {
+        final Future<String> delegate = mock(Future.class);
+        final CountDownLatch deciding = new CountDownLatch(1);
+        final CountDownLatch releaseProbe = new CountDownLatch(1);
+        final IllegalStateException probeFailure = new IllegalStateException("status unavailable");
+        final TimeoutException waitTimeout = new TimeoutException("bounded wait expired");
+        when(delegate.isDone()).thenAnswer(_ -> {
+            deciding.countDown();
+            assertTrue(releaseProbe.await(5, TimeUnit.SECONDS));
+            throw probeFailure;
+        }).thenReturn(false);
+        when(delegate.get(5_000L, TimeUnit.MILLISECONDS)).thenAnswer(_ -> {
+            assertTrue(deciding.await(5, TimeUnit.SECONDS));
+            throw waitTimeout;
+        });
+
+        final Future<String> bounded = (Future<String>) defaultTimeoutFutureConstructor().newInstance(delegate, 5_000L);
+        final FutureTask<Boolean> cancel = new FutureTask<>(() -> bounded.cancel(true));
+        final FutureTask<ExecutionException> read = new FutureTask<>(() -> assertThrows(ExecutionException.class, bounded::get));
+        final Thread canceller = Thread.ofPlatform().daemon(true).start(cancel);
+        final Thread reader = Thread.ofPlatform().daemon(true).unstarted(read);
+        try {
+            assertTrue(deciding.await(5, TimeUnit.SECONDS));
+            reader.start();
+            awaitCondition("bounded reader waiting for the cancel probe to finish",
+                    () -> reader.getState() == Thread.State.TIMED_WAITING || reader.getState() == Thread.State.WAITING);
+            releaseProbe.countDown();
+
+            assertSame(probeFailure, assertThrows(ExecutionException.class, () -> cancel.get(5, TimeUnit.SECONDS)).getCause());
+            assertSame(waitTimeout, read.get(5, TimeUnit.SECONDS).getCause());
+        } finally {
+            deciding.countDown();
+            releaseProbe.countDown();
+            canceller.join(5_000);
+            reader.join(5_000);
+        }
+        assertFalse(bounded.isCancelled());
+        verify(delegate, never()).cancel(anyBoolean());
     }
 
     @ParameterizedTest

@@ -23,9 +23,12 @@ import static org.mockito.Mockito.mock;
 import java.io.IOException;
 import java.lang.reflect.Field;
 import java.util.IdentityHashMap;
+import java.util.LinkedHashMap;
 import java.util.Map;
 import java.util.concurrent.ConcurrentHashMap;
+import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicInteger;
+import java.util.function.Function;
 
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.function.Executable;
@@ -317,6 +320,75 @@ class OffHeapCacheReplacementTest {
             assertEquals(1, cache.size());
             assertEquals(1, cache.stats().size());
             assertEquals(1, totalOccupiedSlots(cache.stats()));
+        } finally {
+            cache.close();
+        }
+    }
+
+    @Test
+    @SuppressWarnings("unchecked")
+    void putCountsAndDoesNotDoubleFreeAnEntryLinkedThenRetiredBeforeDiscardCheck() throws Exception {
+        final Map<Object, byte[]> backing = new IdentityHashMap<>();
+        final AtomicInteger failingRemoves = new AtomicInteger();
+        final OffHeapStore<Object> identityStore = newIdentityStore(backing);
+        final OffHeapStore<Object> store = new OffHeapStore<>() {
+            @Override
+            public boolean put(final Object key, final byte[] value) {
+                return identityStore.put(key, value);
+            }
+
+            @Override
+            public byte[] get(final Object key) {
+                return identityStore.get(key);
+            }
+
+            @Override
+            public boolean remove(final Object key) {
+                if (failingRemoves.getAndUpdate(n -> Math.max(0, n - 1)) > 0) {
+                    throw new IllegalStateException("offline");
+                }
+                return identityStore.remove(key);
+            }
+        };
+
+        final AtomicInteger tier = new AtomicInteger(2);
+        final HeapOffHeapCache cache = new HeapOffHeapCache(mock(Logger.class), store, (key, value, size) -> tier.get());
+        try {
+            for (int i = 10; i < 40; i++) {
+                assertTrue(cache.put(i, new byte[] { 0 }));
+            }
+            for (int i = 1; i < 8; i++) {
+                assertTrue(cache.put(new CollidingComparableKey(i, 0), new byte[] { 1 }));
+            }
+            final CollidingComparableKey last = new CollidingComparableKey(8, 0);
+            assertTrue(cache.put(last, new byte[] { 1 }));
+
+            final Field warningsField = AbstractOffHeapCache.class.getDeclaredField("cleanupWarnings");
+            final Field batchesField = AbstractOffHeapCache.class.getDeclaredField("pendingWarningBatches");
+            warningsField.setAccessible(true);
+            batchesField.setAccessible(true);
+            final AtomicBoolean removedDuringCleanup = new AtomicBoolean();
+            ((ThreadLocal<Map<String, Object>>) warningsField.get(cache)).set(new LinkedHashMap<>() {
+                @Override
+                public Object computeIfAbsent(final String message, final Function<? super String, ?> factory) {
+                    if (removedDuringCleanup.compareAndSet(false, true)) {
+                        cache.remove(last);
+                    }
+                    return super.computeIfAbsent(message, factory);
+                }
+            });
+            ((AtomicInteger) batchesField.get(cache)).incrementAndGet();
+
+            final long putsBefore = cache.stats().putCount();
+            tier.set(1);
+            failingRemoves.set(1);
+
+            final IllegalStateException failure = assertThrows(IllegalStateException.class, () -> cache.put(last, new byte[] { 2 }));
+            assertEquals("forced compareTo failure", failure.getMessage());
+            assertTrue(removedDuringCleanup.get());
+            assertFalse(cache.containsKey(last));
+            assertEquals(putsBefore + 1, cache.stats().putCount(), "a linked entry retired before discardIfUnlinked was still stored");
+            assertEquals(0, totalOccupiedSlots(cache.stats()), "the retired entry must not be double-freed or leave occupied slots");
         } finally {
             cache.close();
         }

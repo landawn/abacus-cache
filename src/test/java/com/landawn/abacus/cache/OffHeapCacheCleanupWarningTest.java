@@ -13,6 +13,7 @@ import static com.landawn.abacus.cache.OffHeapTestSupport.lifecycleLockOf;
 import static com.landawn.abacus.cache.OffHeapTestSupport.putToDiskMethod;
 import static com.landawn.abacus.cache.OffHeapTestSupport.runMaintenance;
 import static com.landawn.abacus.cache.OffHeapTestSupport.setActivityTime;
+import static com.landawn.abacus.cache.OffHeapTestSupport.sneakyThrow;
 import static org.junit.jupiter.api.Assertions.assertArrayEquals;
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
@@ -35,6 +36,7 @@ import java.lang.reflect.Field;
 import java.lang.reflect.InvocationTargetException;
 import java.lang.reflect.Method;
 import java.util.ArrayList;
+import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.concurrent.ConcurrentHashMap;
@@ -44,6 +46,7 @@ import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicReference;
 import java.util.concurrent.locks.ReentrantReadWriteLock;
+import java.util.function.Function;
 
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.function.Executable;
@@ -286,6 +289,44 @@ class OffHeapCacheCleanupWarningTest {
             assertTrue(cache.put("nested", new byte[] { 2 }));
             assertArrayEquals(new byte[] { 1 }, cache.getOrNull("outer"));
             assertEquals(List.of(0), readHolds);
+        } finally {
+            cache.close();
+        }
+    }
+
+    @Test
+    @SuppressWarnings("unchecked")
+    void nestedCloseInsideStoreRemoveDefersWarningUntilOuterCloseUnlocks() throws Exception {
+        final Logger logger = mock(Logger.class);
+        final OffHeapStore<Object> store = mock(OffHeapStore.class);
+        when(store.put(any(), any(byte[].class))).thenReturn(true);
+        final AtomicReference<HeapOffHeapCache> owner = new AtomicReference<>();
+        final AtomicInteger removeCalls = new AtomicInteger();
+        when(store.remove(any())).thenAnswer(_ -> {
+            if (removeCalls.incrementAndGet() == 1) {
+                throw new IllegalStateException("offline");
+            }
+            owner.get().close();
+            return true;
+        });
+
+        final HeapOffHeapCache cache = new HeapOffHeapCache(logger, store);
+        owner.set(cache);
+        try {
+            final ReentrantReadWriteLock lifecycle = lifecycleLockOf(cache);
+            final List<Boolean> writeLockedDuringWarn = new ArrayList<>();
+            Mockito.doAnswer(_ -> {
+                writeLockedDuringWarn.add(lifecycle.isWriteLockedByCurrentThread());
+                return null;
+            }).when(logger).warn(anyString(), any(Throwable.class));
+
+            assertTrue(cache.put("one", new byte[] { 1 }));
+            assertTrue(cache.put("two", new byte[] { 2 }));
+            cache.close();
+
+            assertEquals(List.of(false), writeLockedDuringWarn, "nested close must not deliver warnings while the write lock is still held");
+            verify(store, times(2)).remove(any());
+            verify(store).close();
         } finally {
             cache.close();
         }
@@ -615,6 +656,56 @@ class OffHeapCacheCleanupWarningTest {
             assertArrayEquals(new Throwable[] { warningOom }, primary.getSuppressed());
             assertNull(cache.getOrNull("k"));
         } finally {
+            cache.close();
+        }
+    }
+
+    @Test
+    @SuppressWarnings("unchecked")
+    void failedDiskOverwriteRestoresInterruptWhenQueueingWarningThrowsInterruptedException() throws Exception {
+        final Logger logger = mock(Logger.class);
+        final Map<String, byte[]> backing = new ConcurrentHashMap<>();
+        final IllegalStateException removalFailure = new IllegalStateException("try again");
+        final OffHeapStore<String> store = newRemoveFailingStore(backing, new AtomicInteger(1), removalFailure);
+        final InterruptedException warningInterrupted = new InterruptedException("warning queue interrupted");
+        final AtomicReference<Runnable> insidePut = new AtomicReference<>(() -> {
+        });
+        final PromotionCopyOffHeapCache cache = new PromotionCopyOffHeapCache(store, (key, value, size) -> {
+            insidePut.get().run();
+            return 2;
+        }, logger);
+        try {
+            assertTrue(cache.put("k", new byte[] { 1 }));
+            final Method putToDisk = putToDiskMethod();
+            final Field warningsField = AbstractOffHeapCache.class.getDeclaredField("cleanupWarnings");
+            final Field batchesField = AbstractOffHeapCache.class.getDeclaredField("pendingWarningBatches");
+            warningsField.setAccessible(true);
+            batchesField.setAccessible(true);
+
+            insidePut.set(() -> {
+                try {
+                    ((ThreadLocal<Map<String, Object>>) warningsField.get(cache)).set(new LinkedHashMap<>() {
+                        @Override
+                        public Object computeIfAbsent(final String message, final Function<? super String, ?> factory) {
+                            throw sneakyThrow(warningInterrupted);
+                        }
+                    });
+                    ((AtomicInteger) batchesField.get(cache)).incrementAndGet();
+                    putToDisk.invoke(cache, "k", Type.of(byte[].class), new byte[] { 2 }, 0L, 60_000L, true);
+                } catch (final InvocationTargetException e) {
+                    throw (IllegalArgumentException) e.getCause();
+                } catch (final ReflectiveOperationException e) {
+                    throw new AssertionError(e);
+                }
+            });
+
+            Thread.interrupted();
+            final IllegalArgumentException primary = assertThrows(IllegalArgumentException.class, () -> cache.put("outer", new byte[] { 3 }));
+            assertTrue(Thread.interrupted(), "finishCleanupAfterFailure must restore interrupt status for InterruptedException");
+            assertArrayEquals(new Throwable[] { warningInterrupted }, primary.getSuppressed());
+            assertNull(cache.getOrNull("k"));
+        } finally {
+            Thread.interrupted();
             cache.close();
         }
     }

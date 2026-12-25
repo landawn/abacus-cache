@@ -99,6 +99,20 @@ class OffHeapAllocatorTest {
         }
     }
 
+    @Test
+    void contiguousSlotEndStopsAtSegmentBoundaryEvenWhenPackedHandlesAreAdjacent() {
+        final OffHeapCache<String, byte[]> cache = OffHeapCache.<String, byte[]> builder().capacityInMB(2).evictDelay(0).build();
+        try {
+            final long lastSlotOfSegment0 = 16_383L;
+            final long firstSlotOfSegment1 = 1L << 14;
+            assertEquals(lastSlotOfSegment0 + 1L, firstSlotOfSegment1);
+            assertEquals(1, cache.contiguousSlotEnd(new long[] { lastSlotOfSegment0, firstSlotOfSegment1 }, 0));
+            assertEquals(2, cache.contiguousSlotEnd(new long[] { 0L, 1L, firstSlotOfSegment1 }, 0));
+        } finally {
+            cache.close();
+        }
+    }
+
     @ParameterizedTest
     @EnumSource(OffHeapBackend.class)
     void closedCacheReleasesFullPartialAndEmptySegmentMetadata(final OffHeapBackend backend) throws Exception {
@@ -363,6 +377,34 @@ class OffHeapAllocatorTest {
 
             assertTrue(cache.put("k", value));
             assertArrayEquals(value, cache.getOrNull("k"));
+        } finally {
+            cache.close();
+        }
+    }
+
+    @Test
+    void multiChunkAllocationRejectsUnexpectedNegativeSlotAndRollsBack() throws Exception {
+        final AbstractOffHeapCache<String, byte[]> cache = newCache(OffHeapBackend.UNSAFE, 2, AbstractOffHeapCache.DEFAULT_MAX_BLOCK_SIZE, null);
+        try {
+            final Field dedicatedField = AbstractOffHeapCache.class.getDeclaredField("dedicatedSegments");
+            dedicatedField.setAccessible(true);
+            dedicatedField.set(cache, new BitSet(2) {
+                private int calls;
+
+                @Override
+                public int nextClearBit(final int fromIndex) {
+                    if (++calls == 2) {
+                        return 2; // Exceeds segments.length, forcing allocateSlotLocked to return -1.
+                    }
+                    return super.nextClearBit(fromIndex);
+                }
+            });
+
+            final IllegalStateException failure = assertThrows(IllegalStateException.class,
+                    () -> cache.put("k", new byte[AbstractOffHeapCache.DEFAULT_MAX_BLOCK_SIZE + 100]));
+            assertTrue(failure.getMessage().contains("ran out of slots"));
+            assertEquals(0, cache.size());
+            assertTrue(cache.stats().occupiedSlots().isEmpty(), "earlier reserved chunks must be rolled back");
         } finally {
             cache.close();
         }
@@ -694,6 +736,25 @@ class OffHeapAllocatorTest {
             assertTrue(cache.put("large-2", new byte[SEGMENT_SIZE / 2]));
             assertTrue(cache.put("small", new byte[100]));
             assertEquals(Map.of(SEGMENT_SIZE / 2, Map.of(0, 2), 128, Map.of(1, 1)), cache.stats().occupiedSlots());
+        } finally {
+            cache.close();
+        }
+    }
+
+    @Test
+    void releasingSlotInUnallocatedSegmentTriggersGuardWithoutCorruptingAllocator() throws Exception {
+        final AbstractOffHeapCache<String, byte[]> cache = newCache(OffHeapBackend.UNSAFE, 2, SEGMENT_SIZE / 2, null);
+        try {
+            final long unallocatedSegmentSlot = 1L << 14; // segment 1 has never been instantiated (segments[1] == null)
+            if (AbstractOffHeapCache.class.desiredAssertionStatus()) {
+                assertInstanceOf(AssertionError.class,
+                        assertThrows(InvocationTargetException.class, () -> releaseSlots(cache, new long[] { unallocatedSegmentSlot })).getCause());
+            } else {
+                releaseSlots(cache, new long[] { unallocatedSegmentSlot });
+            }
+            assertTrue(cache.stats().occupiedSlots().isEmpty());
+            assertTrue(cache.put("ok", new byte[64]));
+            assertArrayEquals(new byte[64], cache.getOrNull("ok"));
         } finally {
             cache.close();
         }

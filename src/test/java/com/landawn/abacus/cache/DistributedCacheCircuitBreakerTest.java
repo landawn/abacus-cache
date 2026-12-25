@@ -442,6 +442,51 @@ class DistributedCacheCircuitBreakerTest {
             }
         }
 
+        @Test
+        @SuppressWarnings("unchecked")
+        void releaseProbeRetriesOnCasContentionAndPreservesConcurrentFailure() throws Exception {
+            final DistributedCacheClient<String> client = newClient();
+            final IllegalArgumentException validationError = new IllegalArgumentException("key too long");
+            when(client.get(anyString())).thenThrow(validationError);
+
+            final DistributedCache<String, String> cache = new DistributedCache<>(client, "", 1, 60_000L);
+            final long expired = System.nanoTime() - TimeUnit.MINUTES.toNanos(2);
+            setBreakerState(cache, 1, expired, 1L);
+
+            final AtomicReference<Object> state = new AtomicReference<>(breakerState(cache));
+            final var stateCtor = state.get().getClass().getDeclaredConstructor(int.class, long.class, long.class, boolean.class);
+            stateCtor.setAccessible(true);
+            final long concurrentFailureTime = System.nanoTime();
+            final Object concurrentFailureState = stateCtor.newInstance(1, concurrentFailureTime, 2L, true);
+
+            final AtomicReference<Object> controlled = mock(AtomicReference.class);
+            final AtomicInteger casCalls = new AtomicInteger();
+            when(controlled.get()).thenAnswer(invocation -> state.get());
+            when(controlled.compareAndSet(any(), any())).thenAnswer(invocation -> {
+                if (casCalls.incrementAndGet() == 2) {
+                    // Simulate a concurrent pre-open failure advancing failureSequence while releaseProbe() runs.
+                    state.set(concurrentFailureState);
+                    return false;
+                }
+                return state.compareAndSet(invocation.getArgument(0), invocation.getArgument(1));
+            });
+
+            final Field field = DistributedCache.class.getDeclaredField("circuitBreaker");
+            field.setAccessible(true);
+            field.set(cache, controlled);
+
+            try {
+                assertSame(validationError, assertThrows(IllegalArgumentException.class, () -> cache.getOrNull("bad-key")));
+                assertEquals(3, casCalls.get(), "probe admission, contested release retry, and final release must run");
+                assertFalse(probeInFlight(cache));
+                assertEquals(1, failedCounter(cache));
+                assertEquals(2L, longField(breakerState(cache), "failureSequence"));
+                assertEquals(concurrentFailureTime, longField(breakerState(cache), "lastFailedTime"));
+            } finally {
+                cache.close();
+            }
+        }
+
         /**
          * Regression: an older read admitted before the circuit opened that fails while a half-open
          * probe is running must NOT clear {@code probeInFlight} and allow a second concurrent probe,

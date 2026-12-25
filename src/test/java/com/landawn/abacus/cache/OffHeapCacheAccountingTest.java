@@ -21,6 +21,7 @@ import java.util.List;
 import java.util.Map;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.CountDownLatch;
+import java.util.concurrent.CyclicBarrier;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
 import java.util.concurrent.Future;
@@ -276,6 +277,80 @@ class OffHeapCacheAccountingTest {
             assertTrue(cache.put("key", new byte[] { 1 }));
             assertArrayEquals(new byte[] { 1 }, cache.getOrNull("key"));
         } finally {
+            cache.close();
+        }
+    }
+
+    @Test
+    void timingStatsRejectCountOverflowAndZeroOutInvertedMinMaxSample() throws Exception {
+        final HeapOffHeapCache cache = new HeapOffHeapCache(mock(Logger.class));
+        try {
+            final Field timingField = AbstractOffHeapCache.class.getDeclaredField("writeToDiskTimes");
+            timingField.setAccessible(true);
+            final Object timing = timingField.get(cache);
+            final Class<?> timingClass = timing.getClass();
+            final Field countField = timingClass.getDeclaredField("count");
+            final Field sumField = timingClass.getDeclaredField("sum");
+            final Field minField = timingClass.getDeclaredField("min");
+            final Field maxField = timingClass.getDeclaredField("max");
+            countField.setAccessible(true);
+            sumField.setAccessible(true);
+            minField.setAccessible(true);
+            maxField.setAccessible(true);
+
+            // Simulate a torn sample where min > max.
+            ((AtomicLong) minField.get(timing)).set(10L);
+            ((AtomicLong) maxField.get(timing)).set(5L);
+            ((LongAdder) sumField.get(timing)).add(10L);
+            ((LongAdder) countField.get(timing)).increment();
+            assertEquals(OffHeapCacheStats.ZERO, cache.stats().writeToDiskTimeStats(), "a torn sample with min > max must return ZERO");
+
+            // Overflow count into the negative range.
+            ((LongAdder) countField.get(timing)).add(Long.MIN_VALUE);
+            final IllegalArgumentException failure = assertThrows(IllegalArgumentException.class, cache::stats);
+            assertTrue(failure.getMessage().contains("Disk timing accumulator overflowed"));
+        } finally {
+            cache.close();
+        }
+    }
+
+    @Test
+    void timingStatsRecordConvergesMinAndMaxUnderHeavyContention() throws Exception {
+        final HeapOffHeapCache cache = new HeapOffHeapCache(mock(Logger.class));
+        final ExecutorService pool = Executors.newFixedThreadPool(4);
+        try {
+            final Field timingField = AbstractOffHeapCache.class.getDeclaredField("writeToDiskTimes");
+            timingField.setAccessible(true);
+            final Object timing = timingField.get(cache);
+            final Method record = timing.getClass().getDeclaredMethod("record", long.class);
+            record.setAccessible(true);
+
+            final CyclicBarrier barrier = new CyclicBarrier(4);
+            final List<Future<?>> futures = new ArrayList<>();
+            for (int t = 0; t < 4; t++) {
+                futures.add(pool.submit(() -> {
+                    barrier.await(5, TimeUnit.SECONDS);
+                    for (long v = 5_000L; v >= 1L; v--) {
+                        record.invoke(timing, v);
+                    }
+                    barrier.await(5, TimeUnit.SECONDS);
+                    for (long v = 5_001L; v <= 10_000L; v++) {
+                        record.invoke(timing, v);
+                    }
+                    return null;
+                }));
+            }
+            for (final Future<?> f : futures) {
+                f.get(15, TimeUnit.SECONDS);
+            }
+
+            final OffHeapCacheStats.MinMaxAvg snapshot = cache.stats().writeToDiskTimeStats();
+            assertEquals(1.0, snapshot.min());
+            assertEquals(10_000.0, snapshot.max());
+            assertEquals(5_000.5, snapshot.avg());
+        } finally {
+            pool.shutdownNow();
+            assertTrue(pool.awaitTermination(5, TimeUnit.SECONDS));
             cache.close();
         }
     }

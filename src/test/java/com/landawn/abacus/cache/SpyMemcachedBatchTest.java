@@ -37,6 +37,7 @@ import java.nio.channels.SocketChannel;
 import java.nio.charset.StandardCharsets;
 import java.util.ArrayDeque;
 import java.util.ArrayList;
+import java.util.Collection;
 import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
@@ -87,6 +88,7 @@ import net.spy.memcached.ops.OperationStatus;
 import net.spy.memcached.ops.StatusCode;
 import net.spy.memcached.ops.StoreOperation;
 import net.spy.memcached.ops.StoreType;
+import net.spy.memcached.protocol.ascii.AsciiOperationFactory;
 import net.spy.memcached.transcoders.SerializingTranscoder;
 import net.spy.memcached.transcoders.Transcoder;
 
@@ -259,6 +261,28 @@ class SpyMemcachedBatchTest {
         assertEquals(IllegalStateException.class, assertThrows(ExecutionException.class, read::get).getCause().getClass());
         verify(transcoder, never()).asyncDecode(any());
         verify(transcoder, never()).decode(any());
+    }
+
+    @Test
+    void singleGetReplyIgnoresLateDataAfterTerminalStatusAndRejectsNullPayload() {
+        final GetOperation.Callback lateDelegate = mock(GetOperation.Callback.class);
+        final GetOperation lateOp = operationFactory.get("a", lateDelegate);
+        final GetOperation.Callback lateCallback = (GetOperation.Callback) lateOp.getCallback();
+        lateCallback.receivedStatus(new OperationStatus(false, "NOT_FOUND", StatusCode.ERR_NOT_FOUND));
+        lateCallback.gotData("a", 0, new byte[] { 1 });
+        lateCallback.complete();
+        verify(lateDelegate, never()).gotData(any(), anyInt(), any());
+        verify(lateDelegate).complete();
+
+        final GetOperation.Callback nullDataDelegate = mock(GetOperation.Callback.class);
+        final GetOperation nullDataOp = operationFactory.get("a", nullDataDelegate);
+        final GetOperation.Callback nullDataCallback = (GetOperation.Callback) nullDataOp.getCallback();
+        nullDataCallback.gotData("a", 0, null);
+        nullDataCallback.receivedStatus(new OperationStatus(true, "END", StatusCode.SUCCESS));
+        nullDataCallback.complete();
+        verify(nullDataDelegate, never()).gotData(any(), anyInt(), any());
+        verify(nullDataDelegate).receivedStatus(argThat(status -> !status.isSuccess() && status.getStatusCode() == StatusCode.ERR_CLIENT));
+        verify(nullDataDelegate).complete();
     }
 
     @ParameterizedTest
@@ -471,6 +495,20 @@ class SpyMemcachedBatchTest {
             assertThrows(CancellationException.class, result::get);
             assertFalse(result.cancel(true));
         }
+    }
+
+    @Test
+    void queuedSingleKeyExpiryPreservesTimeoutThroughFirstFailure() {
+        doAnswer(call -> {
+            expireInQueue(call.getArgument(1));
+            return null;
+        }).when(connection).enqueueOperation(any(), any());
+
+        final Future<Object> read = client.asyncGet("a");
+        assertFalse(read.isCancelled());
+        assertEquals(Future.State.FAILED, read.state());
+        assertInstanceOf(TimeoutException.class, assertThrows(ExecutionException.class, read::get).getCause());
+        assertInstanceOf(TimeoutException.class, assertThrows(RuntimeException.class, () -> client.get("a")).getCause());
     }
 
     // Races at the single-key wait deadline
@@ -722,15 +760,20 @@ class SpyMemcachedBatchTest {
         verify(delegate).complete();
     }
 
-    @Test
-    void redistributedSingleKeyGetSuppressesLaterCancelOnOriginalOperation() throws Exception {
+    @ParameterizedTest
+    @ValueSource(strings = { "LOCK_ERROR", "SERVER_ERROR rejected" })
+    void redistributedSingleKeyGetSuppressesLaterCancelOnOriginalOperation(final String errorLine) throws Exception {
         doAnswer(call -> {
             final Operation original = call.getArgument(1);
             final Operation clone = operationFactory.clone((KeyedOperation) original).iterator().next();
             original.addClone(clone);
-            // Clone reports temporary server failure, then original is cancelled during reconnect.
-            // Reusing FirstReply ensures the earlier ERR_TEMP_FAIL status is not overwritten by CANCELLED.
-            reply(clone, "LOCK_ERROR");
+            // Clone reports server failure, then original is cancelled during reconnect.
+            // Reusing FirstReply ensures the earlier status is not overwritten by CANCELLED.
+            if ("LOCK_ERROR".equals(errorLine)) {
+                reply(clone, errorLine);
+            } else {
+                assertThrows(OperationException.class, () -> reply(clone, errorLine));
+            }
             original.cancel();
             return null;
         }).when(connection).enqueueOperation(any(), any());
@@ -739,6 +782,43 @@ class SpyMemcachedBatchTest {
         assertFalse(read.isCancelled());
         assertEquals(Future.State.FAILED, read.state());
         assertInstanceOf(OperationException.class, assertThrows(ExecutionException.class, () -> read.get(2, TimeUnit.SECONDS)).getCause());
+    }
+
+    @ParameterizedTest
+    @CsvSource({ "asyncPut,STORED", "asyncPut,NOT_STORED", "asyncRemove,NOT_FOUND", "syncPut,NOT_STORED", "syncPut,NOT_FOUND", "syncRemove,NOT_FOUND" })
+    void originalCancellationAfterRedistributedNormalOrNegativeReplyPreservesDriverFailure(final String command, final String cloneReply) {
+        doAnswer(call -> {
+            final Operation original = call.getArgument(1);
+            final Operation clone = operationFactory.clone((KeyedOperation) original).iterator().next();
+            original.addClone(clone);
+            reply(clone, cloneReply);
+            original.cancel();
+            return null;
+        }).when(connection).enqueueOperation(any(), any());
+
+        switch (command) {
+            case "asyncPut" -> {
+                final Future<Boolean> write = client.asyncPut("a", "v", 0);
+                assertFalse(write.isCancelled());
+                assertEquals(Future.State.FAILED, write.state());
+                assertInstanceOf(CancellationException.class, assertThrows(ExecutionException.class, write::get).getCause());
+            }
+            case "asyncRemove" -> {
+                final Future<Boolean> remove = client.asyncRemove("a");
+                assertFalse(remove.isCancelled());
+                assertEquals(Future.State.FAILED, remove.state());
+                assertInstanceOf(CancellationException.class, assertThrows(ExecutionException.class, remove::get).getCause());
+            }
+            case "syncPut" -> {
+                if ("NOT_FOUND".equals(cloneReply)) {
+                    assertThrows(IllegalStateException.class, () -> client.put("a", "v", 0));
+                } else {
+                    assertThrows(CancellationException.class, () -> client.put("a", "v", 0));
+                }
+            }
+            case "syncRemove" -> assertThrows(CancellationException.class, () -> client.remove("a"));
+            default -> throw new IllegalArgumentException(command);
+        }
     }
 
     @Test
@@ -1001,6 +1081,23 @@ class SpyMemcachedBatchTest {
     }
 
     @Test
+    void sizedStoreOperationReleasesQueuedBufferEvenWhenTimeoutCallbackThrows() {
+        final StoreOperation.Callback callback = mock(StoreOperation.Callback.class);
+        final IllegalStateException callbackFailure = new IllegalStateException("timeout callback failed");
+        doAnswer(_ -> {
+            throw callbackFailure;
+        }).when(callback).receivedStatus(any());
+
+        final StoreOperation op = operationFactory.store(StoreType.replace, "a", 123_456, 2_000_000_000, new byte[128], callback);
+        assertEquals("SizedStoreOperation", op.getClass().getSimpleName(), op.getClass().getName());
+        op.initialize();
+        assertNotNull(op.getBuffer());
+        assertSame(callbackFailure, assertThrows(IllegalStateException.class, () -> op.isTimedOut(-1L)));
+        assertTrue(op.isTimedOut());
+        assertNull(op.getBuffer(), "buffer must still be released when delegate.isTimedOut(long) throws after setting timedout");
+    }
+
+    @Test
     void casDataCallbacksAreForwardedOnlyBeforeTerminalStatus() {
         final StoreOperation.Callback storeDelegate = mock(StoreOperation.Callback.class);
         final StoreOperation storeOp = operationFactory.store(StoreType.set, "a", 0, 60, new byte[] { 1 }, storeDelegate);
@@ -1165,6 +1262,50 @@ class SpyMemcachedBatchTest {
         assertFalse(synchronousRequest.isDone(), "a second wait would have expired and completed the request as timed out");
     }
 
+    @Test
+    void wrappedCancellationFromOverriddenResultOfRecoversUnexpectedCompletedStatus() {
+        doAnswer(call -> {
+            reply(call.getArgument(1), "EXISTS");
+            return null;
+        }).when(connection).enqueueOperation(any(), any());
+        synchronousFailure = new RuntimeException(new CancellationException("wrapped cancellation"));
+
+        assertThrowsExactly(IllegalStateException.class, () -> client.put("a", "v", 0));
+    }
+
+    @Test
+    void cancelledOrNegativeSynchronousMutationKeepsItsOriginalWaitFailure() {
+        doAnswer(call -> {
+            final Operation op = call.getArgument(1);
+            op.cancel();
+            return null;
+        }).when(connection).enqueueOperation(any(), any());
+        assertThrows(CancellationException.class, () -> client.remove("a"));
+
+        recreateTwoNodeClient(25);
+        final AtomicReference<Operation> sent = new AtomicReference<>();
+        doAnswer(call -> {
+            final Operation op = call.getArgument(1);
+            op.setHandlingNode(a);
+            sent.set(op);
+            return null;
+        }).when(connection).enqueueOperation(any(), any());
+        final AtomicReference<String> lateReply = new AtomicReference<>("STORED");
+        doAnswer(_ -> {
+            reply(sent.get(), lateReply.get());
+            return null;
+        }).when(a).setContinuousTimeout(true);
+
+        // A normal success or expected negative reply arriving as the wait expires must not be upgraded.
+        assertInstanceOf(TimeoutException.class, assertThrows(RuntimeException.class, () -> client.put("a", "v", 0)).getCause());
+        lateReply.set("NOT_STORED");
+        assertInstanceOf(TimeoutException.class, assertThrows(RuntimeException.class, () -> client.add("a", "v", 0)).getCause());
+        assertInstanceOf(TimeoutException.class, assertThrows(RuntimeException.class, () -> client.asyncAdd("a", "v", 0).get()).getCause());
+        lateReply.set("NOT_FOUND");
+        assertInstanceOf(TimeoutException.class, assertThrows(RuntimeException.class, () -> client.remove("a")).getCause());
+        assertInstanceOf(TimeoutException.class, assertThrows(RuntimeException.class, () -> client.asyncRemove("a").get()).getCause());
+    }
+
     @ParameterizedTest
     @CsvSource({ "incr,9223372036854775808,true", "decr,18446744073709551615,true", "incr,18446744073709551616,false", "decr,invalid,false" })
     void counterReplyArrivingAsTheWaitExpiresKeepsItsDiagnosis(final String command, final String line, final boolean overflow) {
@@ -1261,6 +1402,39 @@ class SpyMemcachedBatchTest {
         assertInstanceOf(IllegalStateException.class, assertThrows(ExecutionException.class, () -> read.get(1, TimeUnit.SECONDS)).getCause());
         assertEquals(Future.State.FAILED, read.state());
         assertThrows(IllegalStateException.class, () -> client.getBulk(List.of("a", "b", "c")));
+    }
+
+    @Test
+    void bulkReadServerErrorTakesPrecedenceOverEarlierInvalidValueRejection() {
+        doAnswer(call -> {
+            final Map<MemcachedNode, Operation> nodes = call.getArgument(0);
+            reply(nodes.get(a), "VALUE foreign 0 1\r\nx\r\nLOCK_ERROR");
+            return null;
+        }).when(connection).addOperations(any());
+
+        final Future<?> read = client.asyncGetBulk("a");
+        assertInstanceOf(OperationException.class, assertThrows(ExecutionException.class, read::get).getCause());
+    }
+
+    @Test
+    void bulkReadInvalidValueRejectionSurvivesNotFoundStatusAndSkipsSubsequentValues() {
+        final SerializingTranscoder transcoder = mockSerializingTranscoder(CachedData.MAX_SIZE);
+        recreateTwoNodeClient(DistributedCacheClient.DEFAULT_TIMEOUT, transcoder);
+        doAnswer(call -> {
+            final Map<MemcachedNode, Operation> nodes = call.getArgument(0);
+            final GetOperation.Callback callback = (GetOperation.Callback) nodes.get(a).getCallback();
+            callback.gotData("foreign", 0, new byte[] { 1 });
+            // A subsequent VALUE after an earlier rejection must be ignored without invoking the transcoder.
+            callback.gotData("a", 0, new byte[] { 2 });
+            callback.receivedStatus(new OperationStatus(false, "NOT_FOUND", StatusCode.ERR_NOT_FOUND));
+            callback.complete();
+            return null;
+        }).when(connection).addOperations(any());
+
+        final Future<?> read = client.asyncGetBulk("a");
+        assertInstanceOf(IllegalStateException.class, assertThrows(ExecutionException.class, read::get).getCause());
+        verify(transcoder, never()).asyncDecode(any());
+        verify(transcoder, never()).decode(any());
     }
 
     @Test
@@ -1864,6 +2038,53 @@ class SpyMemcachedBatchTest {
         assertTrue(secondCloneRef.get().isCancelled(), "stalled sibling clone must be cancelled");
     }
 
+    @Test
+    void cloneGetFallsBackToSuperForNonFirstReplyAndMultiKeyClonedCallbacks() {
+        final GetOperation.Callback plainCallback = mock(GetOperation.Callback.class);
+        final GetOperation plainOp = new AsciiOperationFactory().get("a", plainCallback);
+        final Collection<Operation> plainClones = operationFactory.clone(plainOp);
+        assertEquals(1, plainClones.size());
+        assertEquals(List.of("a"), List.copyOf(((KeyedOperation) plainClones.iterator().next()).getKeys()));
+
+        // Obtain a real SingleGetReply wrapping ClonedBulkGetCallback from a redistributed bulk read.
+        final AtomicReference<OperationCallback> clonedCallback = new AtomicReference<>();
+        when(connection.getLocator().getPrimary("a2")).thenReturn(a);
+        doAnswer(call -> {
+            final Map<MemcachedNode, Operation> nodes = call.getArgument(0);
+            final Operation clone = operationFactory.clone((KeyedOperation) nodes.get(a)).iterator().next();
+            clonedCallback.set(clone.getCallback());
+            return null;
+        }).when(connection).addOperations(any());
+        client.asyncGetBulk("a", "a2").cancel(true);
+
+        final GetOperation multiKeyClone = mock(GetOperation.class);
+        when(multiKeyClone.getState()).thenReturn(OperationState.WRITE_QUEUED);
+        when(multiKeyClone.getKeys()).thenReturn(List.of("a", "a2"));
+        when(multiKeyClone.getCallback()).thenReturn(clonedCallback.get());
+        final Collection<Operation> fallbackClones = operationFactory.clone(multiKeyClone);
+        assertEquals(2, fallbackClones.size());
+    }
+
+    @Test
+    void pollingRedistributedBulkReadCountsOnlyOriginalNodeOperations() {
+        final AtomicReference<Operation> originalRef = new AtomicReference<>();
+        doAnswer(call -> {
+            final Map<MemcachedNode, Operation> nodes = call.getArgument(0);
+            final Operation original = nodes.get(a);
+            original.setHandlingNode(a);
+            originalRef.set(original);
+            final Operation clone = operationFactory.clone((KeyedOperation) original).iterator().next();
+            original.addClone(clone);
+            return null;
+        }).when(connection).addOperations(any());
+
+        final Future<?> read = client.asyncGetBulk("a");
+        final CheckedOperationTimeoutException timeout = assertThrows(CheckedOperationTimeoutException.class, () -> read.get(0, TimeUnit.NANOSECONDS));
+        assertEquals(List.of(originalRef.get()), List.copyOf(timeout.getOperations()));
+        verify(a).setContinuousTimeout(true);
+        assertTrue(read.cancel(true));
+    }
+
     // Bulk read cancellation, polling and partial enqueue
 
     @Test
@@ -1883,6 +2104,26 @@ class SpyMemcachedBatchTest {
         assertFalse(read.cancel(true));
         assertThrows(CancellationException.class, read::get);
         assertEquals(Future.State.CANCELLED, read.state());
+    }
+
+    @Test
+    void cancellingWrittenBulkReadMarksFutureCancelledWhenDelegateReturnsFalse() {
+        final AtomicReference<Operation> sent = new AtomicReference<>();
+        doAnswer(call -> {
+            final Map<MemcachedNode, Operation> nodes = call.getArgument(0);
+            final Operation op = nodes.get(a);
+            op.initialize();
+            op.writing();
+            op.writeComplete();
+            sent.set(op);
+            return null;
+        }).when(connection).addOperations(any());
+
+        final Future<?> read = client.asyncGetBulk("a");
+        assertTrue(read.cancel(true));
+        assertTrue(sent.get().isCancelled());
+        assertTrue(read.isCancelled());
+        assertThrows(CancellationException.class, read::get);
     }
 
     @ParameterizedTest
@@ -2114,6 +2355,28 @@ class SpyMemcachedBatchTest {
         assertTrue(read.cancel(true));
         verify(a).setContinuousTimeout(true);
         verify(a, never()).setContinuousTimeout(false);
+    }
+
+    @Test
+    void bulkPollAfterStatusReceiptDoesNotUndoServerTimeoutReset() throws Exception {
+        final AtomicReference<Operation> sent = new AtomicReference<>();
+        doAnswer(call -> {
+            final Map<MemcachedNode, Operation> nodes = call.getArgument(0);
+            final Operation op = nodes.get(a);
+            op.setHandlingNode(a);
+            sent.set(op);
+            // Deliver terminal status (clearing reply.pending) before complete() marks reply.completed.
+            op.getCallback().receivedStatus(new OperationStatus(true, "END", StatusCode.SUCCESS));
+            return null;
+        }).when(connection).addOperations(any());
+
+        final Future<Map<String, Object>> read = client.asyncGetBulk("a");
+        assertThrows(TimeoutException.class, () -> read.get(0, TimeUnit.NANOSECONDS));
+        verify(a).setContinuousTimeout(false);
+        verify(a, never()).setContinuousTimeout(true);
+
+        sent.get().getCallback().complete();
+        assertEquals(Map.of(), read.get(1, TimeUnit.SECONDS));
     }
 
     @Test
@@ -2405,6 +2668,163 @@ class SpyMemcachedBatchTest {
         }
         // Calling isDone(), isCancelled() or get() here could itself clean up the peer and hide the bug.
         awaitCondition("queued peer to be abandoned after timeout", () -> peer.get().isCancelled());
+        assertThrows(CancellationException.class, flush::get);
+    }
+
+    @Test
+    void timedTrackedFlushReturnsOutcomeRecordedAsTimeoutConstructs() throws Exception {
+        final AtomicReference<Operation> pending = new AtomicReference<>();
+        when(connection.broadcastOperation(any(), any())).thenAnswer(call -> {
+            final BroadcastOpFactory factory = call.getArgument(0);
+            final CountDownLatch latch = new CountDownLatch(1);
+            pending.set(factory.newOp(a, latch));
+            return latch;
+        });
+
+        final Future<Boolean> flush = client.asyncFlushAll();
+        try (var _ = mockConstruction(TimeoutException.class, (_, context) -> {
+            if (context.arguments().contains("Timed out waiting for a Memcached flush")) {
+                reply(pending.get(), "OK");
+                assertTrue(flush.get());
+            }
+        })) {
+            assertTrue(flush.get(0, TimeUnit.NANOSECONDS));
+        }
+        assertEquals(Future.State.SUCCESS, flush.state());
+    }
+
+    @Test
+    void timedTrackedFlushTimesOutRecordingReplyWhileCancelHoldsWriteLock() throws Exception {
+        final AtomicReference<Operation> first = new AtomicReference<>();
+        final AtomicReference<Operation> second = new AtomicReference<>();
+        when(connection.broadcastOperation(any(), any())).thenAnswer(call -> {
+            final BroadcastOpFactory factory = call.getArgument(0);
+            final CountDownLatch latch = new CountDownLatch(2);
+            first.set(factory.newOp(a, latch));
+            second.set(factory.newOp(b, latch));
+            return latch;
+        });
+
+        final Future<Boolean> flush = client.asyncFlushAll();
+        final FutureTask<Boolean> cancel = new FutureTask<>(() -> flush.cancel(true));
+        final Thread canceller = Thread.ofPlatform().daemon(true).unstarted(cancel);
+        try {
+            synchronized (first.get()) {
+                canceller.start();
+                awaitCondition("canceller holding write lock and blocked on first operation", () -> canceller.getState() == Thread.State.BLOCKED);
+                reply(first.get(), "OK");
+                reply(second.get(), "OK");
+                final TimeoutException timeout = assertThrows(TimeoutException.class, () -> flush.get(0, TimeUnit.NANOSECONDS));
+                assertTrue(timeout.getMessage().contains("cancellation of the Memcached flush"));
+            }
+            assertFalse(cancel.get(5, TimeUnit.SECONDS));
+        } finally {
+            canceller.join(5_000);
+        }
+        assertTrue(flush.get());
+    }
+
+    @Test
+    void timedTrackedFlushDriverCancellationTimesOutWhileCancelHoldsWriteLock() throws Exception {
+        final AtomicReference<Operation> first = new AtomicReference<>();
+        final AtomicReference<Operation> second = new AtomicReference<>();
+        when(connection.broadcastOperation(any(), any())).thenAnswer(call -> {
+            final BroadcastOpFactory factory = call.getArgument(0);
+            final CountDownLatch latch = new CountDownLatch(2);
+            first.set(factory.newOp(a, latch));
+            second.set(factory.newOp(b, latch));
+            return latch;
+        });
+
+        final Future<Boolean> flush = client.asyncFlushAll();
+        final FutureTask<Boolean> cancel = new FutureTask<>(() -> flush.cancel(true));
+        final Thread canceller = Thread.ofPlatform().daemon(true).unstarted(cancel);
+        try {
+            synchronized (second.get()) {
+                canceller.start();
+                awaitCondition("canceller cancelled first node and blocked on second operation",
+                        () -> first.get().isCancelled() && canceller.getState() == Thread.State.BLOCKED);
+                final TimeoutException timeout = assertThrows(TimeoutException.class, () -> flush.get(0, TimeUnit.NANOSECONDS));
+                assertTrue(timeout.getMessage().contains("cancellation of the Memcached flush"));
+            }
+            assertTrue(cancel.get(5, TimeUnit.SECONDS));
+        } finally {
+            canceller.join(5_000);
+        }
+        assertThrows(CancellationException.class, flush::get);
+    }
+
+    @Test
+    void timedFlushSuppressesUnexpectedDriverCleanupExecutionFailure() throws Exception {
+        final AtomicReference<Operation> first = new AtomicReference<>();
+        final AtomicReference<Operation> peer = new AtomicReference<>();
+        final AtomicBoolean failing = new AtomicBoolean();
+        final IOException cleanupFailure = new IOException("unexpected checked cleanup failure");
+        when(connection.broadcastOperation(any(), any())).thenAnswer(call -> {
+            final BroadcastOpFactory factory = call.getArgument(0);
+            final CountDownLatch latch = new CountDownLatch(2) {
+                @Override
+                public void countDown() {
+                    if (failing.get()) {
+                        sneakyThrow(cleanupFailure);
+                    }
+                    super.countDown();
+                }
+            };
+            first.set(factory.newOp(a, latch));
+            peer.set(factory.newOp(b, latch));
+            return latch;
+        });
+
+        final Future<Boolean> flush = client.asyncFlushAll();
+        first.get().cancel();
+        failing.set(true);
+        final CancellationException cancelled = assertThrows(CancellationException.class, () -> flush.get(5, TimeUnit.SECONDS));
+        assertTrue(peer.get().isCancelled());
+        assertArrayEquals(new Throwable[] { cleanupFailure }, cancelled.getSuppressed());
+    }
+
+    @SuppressWarnings("unchecked")
+    private static <E extends Throwable> void sneakyThrow(final Throwable failure) throws E {
+        throw (E) failure;
+    }
+
+    @Test
+    void timedTrackedFlushTimesOutRecordingDriverCancellationWhileCancelHoldsWriteLock() throws Exception {
+        final AtomicReference<Operation> first = new AtomicReference<>();
+        final AtomicReference<Operation> peer = new AtomicReference<>();
+        when(connection.broadcastOperation(any(), any())).thenAnswer(call -> {
+            final BroadcastOpFactory factory = call.getArgument(0);
+            final CountDownLatch latch = new CountDownLatch(2);
+            first.set(factory.newOp(a, latch));
+            peer.set(factory.newOp(b, latch));
+            return latch;
+        });
+
+        final Future<Boolean> flush = client.asyncFlushAll();
+        first.get().cancel();
+        final FutureTask<TimeoutException> timedRead = new FutureTask<>(
+                () -> assertThrows(TimeoutException.class, () -> flush.get(200, TimeUnit.MILLISECONDS)));
+        final FutureTask<Boolean> cancel = new FutureTask<>(() -> flush.cancel(true));
+        final Thread reader = Thread.ofPlatform().daemon(true).unstarted(timedRead);
+        final Thread canceller = Thread.ofPlatform().daemon(true).unstarted(cancel);
+        try {
+            synchronized (peer.get()) {
+                reader.start();
+                // Wait until reader has started driverCleanup, released readLock, and is waiting in cleanup.task.get().
+                awaitCondition("timed flush reader waiting on driver cleanup task", () -> reader.getState() == Thread.State.TIMED_WAITING);
+                canceller.start();
+                // NodeFlushFuture.isCancelled() scans queued peers under writeLock and blocks on peer's monitor.
+                awaitCondition("canceller holding write lock while scanning peers", () -> canceller.getState() == Thread.State.BLOCKED);
+                final TimeoutException timeout = timedRead.get(5, TimeUnit.SECONDS);
+                assertTrue(timeout.getMessage().contains("cancellation of the Memcached flush"));
+            }
+            assertFalse(cancel.get(5, TimeUnit.SECONDS));
+        } finally {
+            reader.join(5_000);
+            canceller.join(5_000);
+        }
+        awaitCondition("peer flush operation cancelled", () -> peer.get().isCancelled());
         assertThrows(CancellationException.class, flush::get);
     }
 

@@ -5,9 +5,14 @@
 package com.landawn.abacus.cache;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
+import static org.junit.jupiter.api.Assertions.assertSame;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
+import java.io.IOException;
+import java.io.InputStream;
 import java.lang.reflect.Method;
+import java.util.concurrent.atomic.AtomicReference;
+import java.util.stream.Stream;
 
 import org.apache.logging.log4j.Level;
 import org.apache.logging.log4j.core.LogEvent;
@@ -15,6 +20,7 @@ import org.apache.logging.log4j.core.filter.AbstractFilter;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.parallel.ResourceLock;
 import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.MethodSource;
 import org.junit.jupiter.params.provider.ValueSource;
 
 import com.landawn.abacus.LogCapture;
@@ -81,10 +87,78 @@ class KryoFallbackTest {
         }
     }
 
+    @ParameterizedTest
+    @MethodSource("initializationFailures")
+    @ResourceLock(LogCapture.RESOURCE)
+    void fallbackWarningAttachesTheRecoveredInitializationFailure(final Throwable failure) throws Exception {
+        final Method warn = warnIfInstalledMethod(new FailingKryoInitClassLoader(failure));
+        final AtomicReference<Throwable> loggedCause = new AtomicReference<>();
+        try (LogCapture logs = new LogCapture(KryoFallback.class, Level.WARN)) {
+            logs.addFilter(new AbstractFilter() {
+                @Override
+                public Result filter(final LogEvent event) {
+                    loggedCause.set(event.getThrown());
+                    return Result.NEUTRAL;
+                }
+            });
+
+            warn.invoke(null);
+            assertEquals(1, logs.messages().size());
+            assertTrue(logs.messages().get(0).contains("--add-opens=java.base/java.io=ALL-UNNAMED"));
+            assertSame(failure, loggedCause.get());
+        }
+    }
+
+    private static Stream<Throwable> initializationFailures() {
+        return Stream.of(new IllegalStateException("Kryo cannot access java.io"), new LinkageError("Kryo initialization failed"));
+    }
+
     private static Method warnIfInstalledMethod(final ClassLoader loader) throws ReflectiveOperationException {
         final Class<?> fallback = Class.forName(KryoFallback.class.getName(), true, loader);
         final Method warn = fallback.getDeclaredMethod("warnIfInstalled");
         warn.setAccessible(true);
         return warn;
+    }
+
+    private static final class FailingKryoInitClassLoader extends ClassLoader {
+        private final Throwable failure;
+
+        FailingKryoInitClassLoader(final Throwable failure) {
+            super(IsolatedCacheClassLoader.class.getClassLoader());
+            this.failure = failure;
+        }
+
+        @Override
+        protected Class<?> loadClass(final String name, final boolean resolve) throws ClassNotFoundException {
+            if ("com.landawn.abacus.parser.ParserFactory".equals(name)) {
+                if (failure instanceof RuntimeException runtimeException) {
+                    throw runtimeException;
+                }
+                if (failure instanceof Error error) {
+                    throw error;
+                }
+            }
+            if (!name.startsWith("com.landawn.abacus.")) {
+                return super.loadClass(name, resolve);
+            }
+            synchronized (getClassLoadingLock(name)) {
+                Class<?> type = findLoadedClass(name);
+                if (type == null) {
+                    try (InputStream input = getParent().getResourceAsStream(name.replace('.', '/') + ".class")) {
+                        if (input == null) {
+                            throw new ClassNotFoundException(name);
+                        }
+                        final byte[] bytes = input.readAllBytes();
+                        type = defineClass(name, bytes, 0, bytes.length, KryoFallback.class.getProtectionDomain());
+                    } catch (final IOException e) {
+                        throw new ClassNotFoundException(name, e);
+                    }
+                }
+                if (resolve) {
+                    resolveClass(type);
+                }
+                return type;
+            }
+        }
     }
 }
