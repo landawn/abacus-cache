@@ -5,6 +5,7 @@
 package com.landawn.abacus.cache;
 
 import static org.junit.jupiter.api.Assertions.assertArrayEquals;
+import static org.junit.jupiter.api.Assertions.assertDoesNotThrow;
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertNotNull;
@@ -15,20 +16,19 @@ import static org.junit.jupiter.api.Assertions.assertTrue;
 import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.Mockito.doThrow;
 import static org.mockito.Mockito.mock;
-
-import java.util.concurrent.atomic.AtomicBoolean;
+import static org.mockito.Mockito.verify;
 
 import org.junit.jupiter.api.Test;
 import org.mockito.MockedStatic;
 import org.mockito.Mockito;
 
-/** Unsafe allocation, bounds checks, cleanup and fluent builder configuration. */
+/** Unsafe allocation, uninitialized-region checks, cleanup and fluent builder configuration. */
 class OffHeapCacheTest {
 
     // Construction
 
     @Test
-    void constructorFailureAfterAllocateDeallocatesNativeMemoryWithoutNpe() {
+    void constructorFailureAfterAllocateReleasesNativeMemoryAndStore() {
         // Initialize the shared scheduler before Runtime is mocked: its static initializer registers
         // a shutdown hook through Runtime too, and would fail inside the mocked scope.
         assertNotNull(AbstractOffHeapCache.SCHEDULED_EXECUTOR);
@@ -37,28 +37,7 @@ class OffHeapCacheTest {
         final IllegalStateException shutdownFailure = new IllegalStateException("JVM shutting down");
         doThrow(shutdownFailure).when(runtime).addShutdownHook(any(Thread.class));
 
-        final AtomicBoolean storeClosed = new AtomicBoolean();
-        final OffHeapStore<String> store = new OffHeapStore<>() {
-            @Override
-            public byte[] get(final String key) {
-                return null;
-            }
-
-            @Override
-            public boolean put(final String key, final byte[] value) {
-                return false;
-            }
-
-            @Override
-            public boolean remove(final String key) {
-                return false;
-            }
-
-            @Override
-            public void close() {
-                storeClosed.set(true);
-            }
-        };
+        final OffHeapStore<String> store = mock(OffHeapStore.class);
 
         try (MockedStatic<Runtime> runtimes = Mockito.mockStatic(Runtime.class)) {
             runtimes.when(Runtime::getRuntime).thenReturn(runtime);
@@ -68,29 +47,11 @@ class OffHeapCacheTest {
             assertSame(shutdownFailure, thrown);
             // deallocate() runs inside super(...) before OffHeapCache field initializers; must not throw NPE.
             assertEquals(0, thrown.getSuppressed().length);
-            assertTrue(storeClosed.get());
+            verify(store).close();
         }
     }
 
     // Allocation and deallocation
-
-    /**
-     * Documented {@code allocate} contract: {@code Unsafe.allocateMemory} rejects a negative size
-     * with {@link IllegalArgumentException}, and the rejected call leaves the live cache untouched.
-     */
-    @Test
-    void allocateNegativeSizeThrowsIllegalArgumentException() {
-        final OffHeapCache<String, byte[]> cache = OffHeapCache.<String, byte[]> builder().capacityInMB(1).build();
-
-        try {
-            final byte[] value = { 1, 2, 3 };
-            assertTrue(cache.put("k", value));
-            assertThrows(IllegalArgumentException.class, () -> cache.allocate(-1L));
-            assertArrayEquals(value, cache.getOrNull("k"));
-        } finally {
-            cache.close();
-        }
-    }
 
     @Test
     void allocateRejectsNegativeAndOverflowingSizesConsistently() {
@@ -105,59 +66,16 @@ class OffHeapCacheTest {
     void deallocateBeforeAllocationIsHarmlessAndCopyRejectsUninitializedRegion() {
         final OffHeapCache<?, ?> uninitialized = Mockito.mock(OffHeapCache.class, Mockito.CALLS_REAL_METHODS);
 
-        org.junit.jupiter.api.Assertions.assertDoesNotThrow(uninitialized::deallocate);
+        assertDoesNotThrow(uninitialized::deallocate);
         assertThrows(IllegalStateException.class, () -> uninitialized.copyToMemory(0L, new byte[0], 0, 0));
         assertThrows(IllegalStateException.class, () -> uninitialized.copyFromMemory(0L, new byte[0], 0, 0));
-    }
-
-    // Native copies
-
-    @Test
-    void copyHooksRejectNegativeOffsetsOutOfBoundsAndPostDeallocateAccess() {
-        final OffHeapCache<String, byte[]> cache = OffHeapCache.<String, byte[]> builder().capacityInMB(1).evictDelay(0).build();
-        final long end = cache.baseAddress + cache.capacityInBytes;
-
-        try {
-            // Negative array offsets (e.g. -1..-16) must throw IndexOutOfBoundsException rather than
-            // accessing the byte[] JVM object header via Unsafe.
-            assertThrows(IndexOutOfBoundsException.class, () -> cache.copyToMemory(cache.baseAddress, new byte[8], -1, 1));
-            assertThrows(IndexOutOfBoundsException.class, () -> cache.copyToMemory(cache.baseAddress, new byte[8], -16, 4));
-            assertThrows(IndexOutOfBoundsException.class, () -> cache.copyFromMemory(cache.baseAddress, new byte[8], -1, 1));
-            assertThrows(IndexOutOfBoundsException.class, () -> cache.copyFromMemory(cache.baseAddress, new byte[8], -16, 4));
-
-            // Out-of-range array length / native pointer bounds.
-            assertThrows(IndexOutOfBoundsException.class, () -> cache.copyToMemory(cache.baseAddress, new byte[4], 2, 3));
-            assertThrows(IndexOutOfBoundsException.class, () -> cache.copyFromMemory(cache.baseAddress, new byte[4], 2, 3));
-            assertThrows(IndexOutOfBoundsException.class, () -> cache.copyToMemory(cache.baseAddress - 1, new byte[1], 0, 1));
-            assertThrows(IndexOutOfBoundsException.class, () -> cache.copyToMemory(end, new byte[1], 0, 1));
-            assertThrows(IndexOutOfBoundsException.class, () -> cache.copyFromMemory(end, new byte[1], 0, 1));
-
-            // Valid boundary write/read at last byte.
-            cache.copyToMemory(end - 1, new byte[] { 42 }, 0, 1);
-            final byte[] out = new byte[1];
-            cache.copyFromMemory(end - 1, out, 0, 1);
-            assertEquals(42, out[0]);
-        } finally {
-            cache.close();
-        }
-
-        // Post-deallocate access and double deallocate fail deterministically.
-        assertThrows(IllegalStateException.class, () -> cache.copyToMemory(cache.baseAddress, new byte[1], 0, 1));
-        assertThrows(IllegalStateException.class, () -> cache.copyFromMemory(cache.baseAddress, new byte[1], 0, 1));
-        assertThrows(IllegalStateException.class, cache::deallocate);
-
-        // Bounds are checked before deallocation, the precedence ForeignMemoryOffHeapCache's
-        // MemorySegment.copy applies: an out-of-range copy reports IndexOutOfBoundsException on both.
-        assertThrows(IndexOutOfBoundsException.class, () -> cache.copyToMemory(end, new byte[1], 0, 1));
-        assertThrows(IndexOutOfBoundsException.class, () -> cache.copyFromMemory(end, new byte[1], 0, 1));
-        assertThrows(IndexOutOfBoundsException.class, () -> cache.copyToMemory(cache.baseAddress, new byte[1], -1, 1));
     }
 
     // Builder
 
     /** The hand-written fluent setters and the Lombok fluent getters agree, as for ForeignMemoryOffHeapCache. */
     @Test
-    void builderExplicitSettersAndGettersConfigureCacheCleanly() {
+    void builderSettersAndGettersConfigureCache() {
         final OffHeapCache.Builder<String, byte[]> builder = OffHeapCache.<String, byte[]> builder()
                 .capacityInMB(1)
                 .maxBlockSizeInBytes(4096)

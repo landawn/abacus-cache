@@ -12,6 +12,7 @@ import static org.junit.jupiter.api.Assertions.assertTrue;
 
 import java.util.Arrays;
 import java.util.Collection;
+import java.util.List;
 import java.util.concurrent.Executors;
 import java.util.concurrent.atomic.AtomicInteger;
 
@@ -67,10 +68,11 @@ class AbstractDistributedCacheClientTest {
         assertEquals(seconds, client.toSeconds(millis));
     }
 
-    @Test
-    void toSecondsOverflow() {
-        // (Integer.MAX_VALUE + 1) * 1000 milliseconds -> seconds exceeds Integer.MAX_VALUE.
-        assertThrows(IllegalArgumentException.class, () -> client.toSeconds((Integer.MAX_VALUE + 1L) * 1000L));
+    @ParameterizedTest
+    @ValueSource(longs = { 2_147_483_647_001L, 2_147_483_648_000L, Long.MAX_VALUE })
+    void toSecondsOverflow(final long millis) {
+        // Rounding up milliseconds to whole seconds exceeds Integer.MAX_VALUE.
+        assertThrows(IllegalArgumentException.class, () -> client.toSeconds(millis));
     }
 
     // Key validation
@@ -87,20 +89,19 @@ class AbstractDistributedCacheClientTest {
         assertDoesNotThrow(() -> AbstractDistributedCacheClient.checkBulkKeys("k1", "k2"));
         assertThrows(IllegalArgumentException.class, () -> AbstractDistributedCacheClient.checkBulkKeys((String[]) null));
         assertThrows(IllegalArgumentException.class, () -> AbstractDistributedCacheClient.checkBulkKeys("k1", null));
-        assertThrows(IllegalArgumentException.class, () -> AbstractDistributedCacheClient.checkBulkKeys("k1", "bad\uDC00"));
-    }
-
-    @Test
-    void checkBulkKeysValidatesTheCollectionAndItsElements() {
-        assertDoesNotThrow(() -> AbstractDistributedCacheClient.checkBulkKeys(java.util.List.of("c1", "c2")));
-        assertThrows(IllegalArgumentException.class, () -> AbstractDistributedCacheClient.checkBulkKeys((Collection<String>) null));
-        assertThrows(IllegalArgumentException.class, () -> AbstractDistributedCacheClient.checkBulkKeys(Arrays.asList("c1", null)));
     }
 
     @Test
     void checkBulkKeysReportsTheElementAndCharacterIndices() {
         final IllegalArgumentException ex = assertThrows(IllegalArgumentException.class, () -> AbstractDistributedCacheClient.checkBulkKeys("ok", "bad\uDC00"));
         assertTrue(ex.getMessage().contains("index 1") && ex.getMessage().contains("index: 3"), ex::getMessage);
+    }
+
+    @Test
+    void checkBulkKeysValidatesTheCollectionAndItsElements() {
+        assertDoesNotThrow(() -> AbstractDistributedCacheClient.checkBulkKeys(List.of("c1", "c2")));
+        assertThrows(IllegalArgumentException.class, () -> AbstractDistributedCacheClient.checkBulkKeys((Collection<String>) null));
+        assertThrows(IllegalArgumentException.class, () -> AbstractDistributedCacheClient.checkBulkKeys(Arrays.asList("c1", null)));
     }
 
     // Failure reporting and inspection

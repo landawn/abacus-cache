@@ -4,6 +4,7 @@
 
 package com.landawn.abacus.cache;
 
+import static org.junit.jupiter.api.Assertions.assertAll;
 import static org.junit.jupiter.api.Assertions.assertArrayEquals;
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
@@ -16,13 +17,16 @@ import static org.junit.jupiter.api.Assertions.assertTimeoutPreemptively;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 import static org.junit.jupiter.api.Assumptions.assumeTrue;
 
+import java.io.BufferedOutputStream;
 import java.io.IOException;
 import java.io.NotSerializableException;
 import java.io.OutputStream;
 import java.io.Serializable;
 import java.lang.management.ManagementFactory;
 import java.lang.reflect.Constructor;
+import java.lang.reflect.Field;
 import java.lang.reflect.InvocationTargetException;
+import java.lang.reflect.Method;
 import java.nio.charset.StandardCharsets;
 import java.sql.Timestamp;
 import java.time.Duration;
@@ -56,6 +60,7 @@ import com.landawn.abacus.exception.UncheckedIOException;
 import com.landawn.abacus.parser.KryoParser;
 import com.landawn.abacus.parser.KryoSerConfig;
 import com.landawn.abacus.parser.ParserFactory;
+import com.sun.management.ThreadMXBean;
 
 import net.spy.memcached.CachedData;
 
@@ -127,7 +132,7 @@ class KryoTranscoderTest {
         /** The caller-supplied-parser constructors: round-trip through a custom parser, and null rejection. */
         @Test
         void constructorCustomParser() {
-            final com.landawn.abacus.parser.KryoParser parser = com.landawn.abacus.parser.ParserFactory.createKryoParser();
+            final KryoParser parser = ParserFactory.createKryoParser();
 
             final KryoTranscoder<String> defaultSize = new KryoTranscoder<>(parser);
             assertEquals(CachedData.MAX_SIZE, defaultSize.getMaxSize());
@@ -137,7 +142,7 @@ class KryoTranscoderTest {
             assertEquals(1024, customSize.getMaxSize());
             assertEquals("round-trip", customSize.decode(customSize.encode("round-trip")));
 
-            assertThrows(IllegalArgumentException.class, () -> new KryoTranscoder<String>((com.landawn.abacus.parser.KryoParser) null));
+            assertThrows(IllegalArgumentException.class, () -> new KryoTranscoder<String>((KryoParser) null));
             assertThrows(IllegalArgumentException.class, () -> new KryoTranscoder<String>(1024, null));
         }
     }
@@ -379,9 +384,9 @@ class KryoTranscoderTest {
 
         @Test
         void largeFixedWidthArraysAllocateOnlyOnePayloadAndRejectOversizeBeforeCopying() {
-            final java.lang.management.ThreadMXBean platform = ManagementFactory.getThreadMXBean();
-            assumeTrue(platform instanceof com.sun.management.ThreadMXBean);
-            final com.sun.management.ThreadMXBean allocations = (com.sun.management.ThreadMXBean) platform;
+            final var platform = ManagementFactory.getThreadMXBean();
+            assumeTrue(platform instanceof ThreadMXBean);
+            final ThreadMXBean allocations = (ThreadMXBean) platform;
             assumeTrue(allocations.isThreadAllocatedMemorySupported() && allocations.isThreadAllocatedMemoryEnabled());
 
             final int bytes = 2 * 1024 * 1024;
@@ -409,7 +414,17 @@ class KryoTranscoderTest {
             assertThrows(IllegalArgumentException.class, () -> new KryoTranscoder<>(1).encode(new byte[0]));
         }
 
-        private void assertSingleAllocation(final com.sun.management.ThreadMXBean allocations, final Object value) {
+        @Test
+        void defaultTranscoderHonorsGlobalByteArraySerializerEvenForEmptyArrays() throws ReflectiveOperationException {
+            runIsolated(ByteArrayRegistrationChecks.class);
+        }
+
+        @Test
+        void existingTranscoderRechecksTheByteArraySerializerAfterRegistrationChanges() throws ReflectiveOperationException {
+            runIsolated(LateByteArrayRegistrationChecks.class);
+        }
+
+        private void assertSingleAllocation(final ThreadMXBean allocations, final Object value) {
             final KryoTranscoder<Object> writer = new KryoTranscoder<>();
             final int encodedSize = writer.encode(value).getData().length;
             final KryoTranscoder<Object> tooSmall = new KryoTranscoder<>(encodedSize - 1);
@@ -487,21 +502,17 @@ class KryoTranscoderTest {
         }
 
         @Test
-        void encodeExceedsMaxSize() {
-            // Tiny limit so any non-trivial object exceeds it.
-            final KryoTranscoder<String> tx = new KryoTranscoder<>(8);
-            final String big = "this string is definitely larger than 8 bytes after kryo encoding";
-            assertThrows(IllegalArgumentException.class, () -> tx.encode(big));
-        }
-
-        @Test
-        void nestedOversizedPayloadStillReportsTheSizeLimitAsAnArgumentError() {
+        void nestedOversizedPayloadAbortsEarlyAndReportsSizeReachedAndLimit() {
             final AtomicInteger chunksWritten = new AtomicInteger();
-            final KryoParser parser = chunkedParser(chunksWritten);
-            final KryoTranscoder<Object> transcoder = new KryoTranscoder<>(64, parser);
+            final KryoTranscoder<Object> transcoder = new KryoTranscoder<>(64, chunkedParser(chunksWritten));
 
-            assertThrows(IllegalArgumentException.class, () -> transcoder.encode(new PayloadHolder()));
+            // The holder's field serializer wraps the rejection in a KryoException before encode unwraps it.
+            final IllegalArgumentException e = assertThrows(IllegalArgumentException.class, () -> transcoder.encode(new PayloadHolder()));
             assertTrue(chunksWritten.get() < ChunkedPayload.CHUNKS, "Kryo's field-serializer exception wrapping must not disable early size enforcement");
+            final Matcher matcher = Pattern.compile("Encoded data size \\(at least (\\d+) bytes\\) exceeds maxSize \\(64 bytes\\)").matcher(e.getMessage());
+            assertTrue(matcher.matches(), e.getMessage());
+            assertTrue(Long.parseLong(matcher.group(1)) > 64, e.getMessage());
+            assertEquals(0, e.getSuppressed().length, "a wrapped rejection must not be suppressed into itself");
         }
 
         @Test
@@ -541,19 +552,7 @@ class KryoTranscoderTest {
                     () -> new KryoTranscoder<>(64, parser).encode(new ChunkedPayload()));
             // Regression: the write after the swallowed rejection (KryoParser's final flush) threw a
             // cause-less copy of the rejection, which encode attached to the rejection as suppressed.
-            assertEquals(0, e.getSuppressed().length, java.util.Arrays.toString(e.getSuppressed()));
-        }
-
-        @Test
-        void sizeRejectionReportsTheSizeReachedAndTheLimit() {
-            final KryoTranscoder<Object> transcoder = new KryoTranscoder<>(64, chunkedParser(new AtomicInteger()));
-
-            // The holder's field serializer wraps the rejection in a KryoException before encode unwraps it.
-            final IllegalArgumentException e = assertThrows(IllegalArgumentException.class, () -> transcoder.encode(new PayloadHolder()));
-            final Matcher matcher = Pattern.compile("Encoded data size \\(at least (\\d+) bytes\\) exceeds maxSize \\(64 bytes\\)").matcher(e.getMessage());
-            assertTrue(matcher.matches(), e.getMessage());
-            assertTrue(Long.parseLong(matcher.group(1)) > 64, e.getMessage());
-            assertEquals(0, e.getSuppressed().length, "a wrapped rejection must not be suppressed into itself");
+            assertEquals(0, e.getSuppressed().length, Arrays.toString(e.getSuppressed()));
         }
     }
 
@@ -563,7 +562,7 @@ class KryoTranscoderTest {
         /** Object-array cycles use Kryo's array serializer, which does not wrap the stack overflow. */
         @Test
         void encodeSelfReferentialObjectArrayPropagatesStackOverflowError() {
-            final KryoTranscoder<Object> tx = new KryoTranscoder<>(com.landawn.abacus.parser.ParserFactory.createKryoParser());
+            final KryoTranscoder<Object> tx = new KryoTranscoder<>(ParserFactory.createKryoParser());
             final Object[] cycle = new Object[1];
             cycle[0] = cycle;
 
@@ -745,25 +744,6 @@ class KryoTranscoderTest {
         }
 
         @Test
-        void filterOutputStreamInTryWithResourcesDoesNotSelfSuppressOnSizeRejection() throws Exception {
-            final Class<?> streamType = Class.forName(KryoTranscoder.class.getName() + "$SizeLimitedOutputStream");
-            final Constructor<?> ctor = streamType.getDeclaredConstructor(int.class);
-            ctor.setAccessible(true);
-            final OutputStream underlying = (OutputStream) ctor.newInstance(16);
-
-            final IllegalArgumentException primary = assertThrows(IllegalArgumentException.class, () -> {
-                try (java.io.BufferedOutputStream buffered = new java.io.BufferedOutputStream(underlying, 8)) {
-                    buffered.write(new byte[12]); // flushes 12 bytes (fits in 16)
-                    buffered.write(new byte[6]); // buffered locally (6 <= 8)
-                    buffered.write(new byte[10]); // flushes 6 (12 + 6 = 18 > 16 -> throws sizeFailure), then close() flushes again!
-                }
-            });
-
-            assertTrue(primary.getMessage().contains("exceeds maxSize (16 bytes)"), primary.getMessage());
-            assertEquals(1, primary.getSuppressed().length, "close() flush failure must be attached cleanly without self-suppression");
-        }
-
-        @Test
         void serializerReturningAfterItCatchesTheFirstSizeRejectionDoesNotPublishPartialBytes() throws Exception {
             final KryoParser parser = Mockito.mock(KryoParser.class);
             final AtomicReference<IllegalArgumentException> rejected = new AtomicReference<>();
@@ -782,44 +762,52 @@ class KryoTranscoderTest {
     class OutputBufferGrowth {
 
         @Test
-        void singleByteWritesAndGrowingChunksJoinAccuratelyUpToExactMaxSize() throws Exception {
-            final Class<?> streamType = Class.forName(KryoTranscoder.class.getName() + "$SizeLimitedOutputStream");
-            final Constructor<?> ctor = streamType.getDeclaredConstructor(int.class);
-            ctor.setAccessible(true);
-            final java.lang.reflect.Method toByteArray = streamType.getDeclaredMethod("toByteArray");
-            toByteArray.setAccessible(true);
-            final java.lang.reflect.Field activeChunkField = streamType.getDeclaredField("activeChunk");
-            activeChunkField.setAccessible(true);
+        void filterOutputStreamInTryWithResourcesDoesNotSelfSuppressOnSizeRejection() throws Exception {
+            final OutputStream underlying = newSizeLimitedOutputStream(16);
 
+            final IllegalArgumentException primary = assertThrows(IllegalArgumentException.class, () -> {
+                try (BufferedOutputStream buffered = new BufferedOutputStream(underlying, 8)) {
+                    buffered.write(new byte[12]); // flushes 12 bytes (fits in 16)
+                    buffered.write(new byte[6]); // buffered locally (6 <= 8)
+                    buffered.write(new byte[10]); // flushes 6 (12 + 6 = 18 > 16 -> throws sizeFailure), then close() flushes again!
+                }
+            });
+
+            assertTrue(primary.getMessage().contains("exceeds maxSize (16 bytes)"), primary.getMessage());
+            assertEquals(1, primary.getSuppressed().length, "close() flush failure must be attached cleanly without self-suppression");
+        }
+
+        @Test
+        void singleByteWritesAndGrowingChunksJoinAccuratelyUpToExactMaxSize() throws Exception {
             final byte[] expected = new byte[25_000];
             new Random(7).nextBytes(expected);
 
-            final OutputStream stream = (OutputStream) ctor.newInstance(expected.length);
-            assertArrayEquals(new byte[0], (byte[]) toByteArray.invoke(stream));
+            final OutputStream stream = newSizeLimitedOutputStream(expected.length);
+            assertArrayEquals(new byte[0], toByteArray(stream));
             // Mix single-byte writes and multi-chunk writes across growing chunk boundaries.
             for (int i = 0; i < 100; i++) {
                 stream.write(expected[i] & 0xFF);
             }
-            assertArrayEquals(Arrays.copyOf(expected, 100), (byte[]) toByteArray.invoke(stream), "only the written part of the chunk belongs to the payload");
+            assertArrayEquals(Arrays.copyOf(expected, 100), toByteArray(stream), "only the written part of the chunk belongs to the payload");
             for (int pos = 100; pos < expected.length; pos += 4096) {
                 stream.write(expected, pos, Math.min(4096, expected.length - pos));
             }
-            assertArrayEquals(expected, (byte[]) toByteArray.invoke(stream));
+            assertArrayEquals(expected, toByteArray(stream));
 
             // One extra byte past maxSize must be rejected.
             assertThrows(IllegalArgumentException.class, () -> stream.write(1));
-            assertNull(activeChunkField.get(stream), "A rejected payload must release its chunks even if a serializer ignores the failure");
+            assertNull(activeChunk(stream), "A rejected payload must release its chunks even if a serializer ignores the failure");
             assertThrows(IllegalArgumentException.class, () -> stream.write(2));
 
             // A single multi-chunk write after an initial byte write must cap the newly allocated
             // activeChunk at the exact remaining budget (10_000 - 8192 = 1808) rather than over-allocating.
             final byte[] tenK = new byte[10_000];
             new Random(11).nextBytes(tenK);
-            final OutputStream cappedStream = (OutputStream) ctor.newInstance(tenK.length);
+            final OutputStream cappedStream = newSizeLimitedOutputStream(tenK.length);
             cappedStream.write(tenK[0] & 0xFF);
             cappedStream.write(tenK, 1, tenK.length - 1);
-            assertEquals(1808, ((byte[]) activeChunkField.get(cappedStream)).length);
-            assertArrayEquals(tenK, (byte[]) toByteArray.invoke(cappedStream));
+            assertEquals(1808, activeChunk(cappedStream).length);
+            assertArrayEquals(tenK, toByteArray(cappedStream));
         }
 
         @Test
@@ -835,12 +823,10 @@ class KryoTranscoderTest {
                 }
 
                 stream.write(bytes, boundary, 2);
-                final java.lang.reflect.Field activeChunk = stream.getClass().getDeclaredField("activeChunk");
-                activeChunk.setAccessible(true);
-                assertEquals(2, ((byte[]) activeChunk.get(stream)).length);
+                assertEquals(2, activeChunk(stream).length);
                 // A custom serializer can flush early and then continue.
                 stream.write(bytes[boundary + 2]);
-                assertTrue(((byte[]) activeChunk.get(stream)).length <= 8192);
+                assertTrue(activeChunk(stream).length <= 8192);
                 return null;
             }).when(parser).serialize(ArgumentMatchers.any(), ArgumentMatchers.any(KryoSerConfig.class), ArgumentMatchers.any(OutputStream.class));
 
@@ -878,17 +864,11 @@ class KryoTranscoderTest {
 
         @Test
         void singleByteWritesAtChunkBoundaryGrowNormallyInsteadOfAllocatingOneByteChunk() throws Exception {
-            final Class<?> streamClass = Class.forName(KryoTranscoder.class.getName() + "$SizeLimitedOutputStream");
-            final var ctor = streamClass.getDeclaredConstructor(int.class);
-            ctor.setAccessible(true);
-            final java.io.OutputStream out = (java.io.OutputStream) ctor.newInstance(32_768);
+            final OutputStream out = newSizeLimitedOutputStream(32_768);
             for (int i = 0; i < 8_193; i++) {
                 out.write(i & 0xFF);
             }
-            final var activeChunkField = streamClass.getDeclaredField("activeChunk");
-            activeChunkField.setAccessible(true);
-            final byte[] activeChunk = (byte[]) activeChunkField.get(out);
-            assertEquals(16_384, activeChunk.length);
+            assertEquals(16_384, activeChunk(out).length);
         }
     }
 
@@ -951,11 +931,11 @@ class KryoTranscoderTest {
             for (int i = 0; i < 10_000; i++) {
                 final String counter = Integer.toString(i);
                 final CachedData cd = new CachedData(0, counter.getBytes(StandardCharsets.US_ASCII), CachedData.MAX_SIZE);
-                assertThrows(com.esotericsoftware.kryo.KryoException.class, () -> tx.decode(cd), counter);
+                assertThrows(KryoException.class, () -> tx.decode(cd), counter);
             }
 
             final CachedData maxCounter = new CachedData(0, "18446744073709551615".getBytes(StandardCharsets.US_ASCII), CachedData.MAX_SIZE);
-            assertThrows(com.esotericsoftware.kryo.KryoException.class, () -> tx.decode(maxCounter));
+            assertThrows(KryoException.class, () -> tx.decode(maxCounter));
         }
 
         @Test
@@ -1026,24 +1006,31 @@ class KryoTranscoderTest {
             final KryoException thrown = assertThrows(KryoException.class, () -> tx.decode(encoded));
             assertSame(missing, thrown.getCause());
         }
+    }
 
-        @Test
-        void decodeWrapsCorruptBigIntegerAndCollectionIllegalArgumentExceptions() {
-            final KryoTranscoder<Object> tx = new KryoTranscoder<>();
-            final byte[] bigIntEncoded = tx.encode(java.math.BigInteger.ZERO).getData();
-            final CachedData badBigInt = new CachedData(0, new byte[] { bigIntEncoded[0], 1 }, CachedData.MAX_SIZE);
-            assertThrows(KryoException.class, () -> tx.decode(badBigInt));
+    // ParserFactory has no unregister operation. Run each registration scenario in its own loader.
+    private static void runIsolated(final Class<? extends Runnable> scenario) throws ReflectiveOperationException {
+        final Class<?> checks = Class.forName(scenario.getName(), true, new IsolatedCacheClassLoader(true));
+        ((Runnable) checks.getConstructor().newInstance()).run();
+    }
 
-            final byte[] listEncoded = tx.encode(new java.util.ArrayList<>()).getData();
-            final byte[] badListBytes;
-            try (Output out = new Output(listEncoded.length + 8)) {
-                out.write(listEncoded, 0, listEncoded.length - 1);
-                out.writeVarIntFlag(false, Integer.MIN_VALUE + 1, true);
-                badListBytes = out.toBytes();
-            }
-            final CachedData badList = new CachedData(0, badListBytes, CachedData.MAX_SIZE);
-            assertThrows(KryoException.class, () -> tx.decode(badList));
-        }
+    private static OutputStream newSizeLimitedOutputStream(final int maxSize) throws ReflectiveOperationException {
+        final Class<?> streamType = Class.forName(KryoTranscoder.class.getName() + "$SizeLimitedOutputStream");
+        final Constructor<?> ctor = streamType.getDeclaredConstructor(int.class);
+        ctor.setAccessible(true);
+        return (OutputStream) ctor.newInstance(maxSize);
+    }
+
+    private static byte[] toByteArray(final OutputStream stream) throws ReflectiveOperationException {
+        final Method method = stream.getClass().getDeclaredMethod("toByteArray");
+        method.setAccessible(true);
+        return (byte[]) method.invoke(stream);
+    }
+
+    private static byte[] activeChunk(final OutputStream stream) throws ReflectiveOperationException {
+        final Field field = stream.getClass().getDeclaredField("activeChunk");
+        field.setAccessible(true);
+        return (byte[]) field.get(stream);
     }
 
     private static KryoParser chunkedParser(final AtomicInteger chunksWritten) {
@@ -1079,5 +1066,66 @@ class KryoTranscoderTest {
         private static final long serialVersionUID = 1L;
         @SuppressWarnings("serial")
         public Object field = new Object();
+    }
+
+    public static final class ByteArrayRegistrationChecks implements Runnable {
+        @Override
+        public void run() {
+            final AtomicInteger writes = new AtomicInteger();
+            ParserFactory.registerKryo(byte[].class, new Serializer<byte[]>() {
+                @Override
+                public void write(final Kryo kryo, final Output output, final byte[] value) {
+                    // Simulate an application serializer with a per-message sequence number.
+                    output.writeInt(writes.incrementAndGet());
+                    output.writeInt(value.length);
+                    output.writeBytes(value);
+                }
+
+                @Override
+                public byte[] read(final Kryo kryo, final Input input, final Class<? extends byte[]> type) {
+                    input.readInt();
+                    return input.readBytes(input.readInt());
+                }
+            });
+            final KryoTranscoder<byte[]> transcoder = new KryoTranscoder<>();
+            // The large-array reservation also applies only to the stock encoding.
+            for (final byte[] value : new byte[][] { {}, {}, { 1, 2, 3 }, new byte[16_384] }) {
+                assertArrayEquals(value, transcoder.decode(transcoder.encode(value)));
+            }
+            assertEquals(4, writes.get());
+        }
+    }
+
+    public static final class LateByteArrayRegistrationChecks implements Runnable {
+        @Override
+        public void run() {
+            final KryoTranscoder<byte[]> transcoder = new KryoTranscoder<>(64);
+            final byte[] empty = {};
+            assertArrayEquals(empty, transcoder.decode(transcoder.encode(empty)));
+            final byte[] large = new byte[16_384];
+
+            // An explicit ID changes the header width while retaining Kryo's stock serializer.
+            ParserFactory.registerKryo(byte[].class, 40_000);
+            final byte[] expected = ParserFactory.createKryoParser().encode(large);
+            assertArrayEquals(expected, new KryoTranscoder<byte[]>(expected.length).encode(large).getData());
+            assertThrows(IllegalArgumentException.class, () -> new KryoTranscoder<byte[]>(expected.length - 1).encode(large));
+
+            // This application stores only zero-filled buffers. Even large arrays have a tiny representation.
+            final AtomicInteger writes = new AtomicInteger();
+            ParserFactory.registerKryo(byte[].class, new Serializer<byte[]>() {
+                @Override
+                public void write(final Kryo kryo, final Output output, final byte[] value) {
+                    writes.incrementAndGet();
+                    output.writeInt(value.length);
+                }
+
+                @Override
+                public byte[] read(final Kryo kryo, final Input input, final Class<? extends byte[]> type) {
+                    return new byte[input.readInt()];
+                }
+            });
+            assertAll(() -> assertArrayEquals(empty, transcoder.decode(transcoder.encode(empty))),
+                    () -> assertArrayEquals(large, transcoder.decode(transcoder.encode(large))), () -> assertEquals(2, writes.get()));
+        }
     }
 }

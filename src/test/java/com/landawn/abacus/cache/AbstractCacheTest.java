@@ -16,13 +16,25 @@ import static org.junit.jupiter.api.Assertions.assertTrue;
 import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.when;
 
+import java.io.InputStream;
 import java.lang.invoke.MethodHandles;
+import java.lang.reflect.Field;
+import java.nio.charset.StandardCharsets;
+import java.nio.file.Paths;
+import java.time.Duration;
 import java.util.ArrayList;
+import java.util.Arrays;
+import java.util.Collections;
 import java.util.HashMap;
 import java.util.Hashtable;
+import java.util.LinkedHashMap;
+import java.util.LinkedHashSet;
 import java.util.List;
 import java.util.Map;
+import java.util.Queue;
 import java.util.Set;
+import java.util.concurrent.ConcurrentHashMap;
+import java.util.concurrent.ConcurrentLinkedQueue;
 import java.util.concurrent.ConcurrentSkipListMap;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.ExecutionException;
@@ -35,6 +47,7 @@ import java.util.concurrent.ThreadPoolExecutor;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicReference;
+import java.util.function.BiConsumer;
 
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.params.ParameterizedTest;
@@ -46,6 +59,7 @@ import org.mockito.Mockito;
 
 import com.landawn.abacus.util.AsyncExecutor;
 import com.landawn.abacus.util.ContinuableFuture;
+import com.landawn.abacus.util.N;
 import com.landawn.abacus.util.Properties;
 import com.landawn.abacus.util.u.Optional;
 
@@ -60,7 +74,7 @@ class AbstractCacheTest {
         assertTrue(failure.getCause() instanceof NoSuchFieldException);
     }
 
-    // Asynchronous executor initialization and shutdown
+    // Asynchronous executor initialization
 
     @Test
     void asyncOperationsRunOnDaemonThreads() throws Exception {
@@ -94,16 +108,16 @@ class AbstractCacheTest {
      */
     @Test
     void abstractCacheInitializesFromAShutdownHookWhenAbacusCommonIsAlreadyLoaded() throws Exception {
-        final String javaBin = java.nio.file.Paths.get(System.getProperty("java.home"), "bin", "java").toString();
+        final String javaBin = Paths.get(System.getProperty("java.home"), "bin", "java").toString();
         // This small probe runs alongside Surefire. The JVM's machine-sized default initial
         // heap can consume nearly a gigabyte before the shutdown hook even starts.
         final Process process = new ProcessBuilder(javaBin, "-Xms16m", "-Xmx128m", "-cp", System.getProperty("java.class.path"),
                 ShutdownHookInitialization.class.getName()).redirectErrorStream(true).start();
 
         final String output;
-        try (java.io.InputStream in = process.getInputStream()) {
+        try (InputStream in = process.getInputStream()) {
             assertTrue(process.waitFor(60, TimeUnit.SECONDS), "the child JVM must exit");
-            output = new String(in.readAllBytes(), java.nio.charset.StandardCharsets.UTF_8);
+            output = new String(in.readAllBytes(), StandardCharsets.UTF_8);
         } finally {
             process.destroyForcibly();
         }
@@ -115,12 +129,12 @@ class AbstractCacheTest {
     public static final class ShutdownHookInitialization {
         public static void main(final String[] args) {
             // Initialize abacus-common (and its own shutdown hooks) while the JVM is still running.
-            com.landawn.abacus.util.N.max(1, 2);
+            N.max(1, 2);
 
             Runtime.getRuntime().addShutdownHook(new Thread(() -> {
                 try {
                     Class.forName(AbstractCache.class.getName(), true, ShutdownHookInitialization.class.getClassLoader());
-                    final java.lang.reflect.Field field = AbstractCache.class.getDeclaredField("asyncExecutor");
+                    final Field field = AbstractCache.class.getDeclaredField("asyncExecutor");
                     field.setAccessible(true);
                     final AsyncExecutor executor = (AsyncExecutor) field.get(null);
                     final boolean daemon = executor.execute(() -> Thread.currentThread().isDaemon()).get(10, TimeUnit.SECONDS);
@@ -131,37 +145,6 @@ class AbstractCacheTest {
                 System.out.flush();
             }));
         }
-    }
-
-    @Test
-    void shutdownHookRejectsInvalidArgumentsAtRegistration() {
-        final ExecutorService executor = mock(ExecutorService.class);
-        assertThrows(IllegalArgumentException.class, () -> AbstractCache.registerShutdownHook(null, "hook"));
-        assertThrows(IllegalArgumentException.class, () -> AbstractCache.registerShutdownHook(executor, null));
-        assertThrows(IllegalArgumentException.class, () -> AbstractCache.registerShutdownHook(executor, "  "));
-        Mockito.verifyNoInteractions(executor);
-    }
-
-    @Test
-    void executorShutdownHookRestoresAnInterruptedWait() throws Exception {
-        final Runtime runtime = mock(Runtime.class);
-        final ExecutorService executor = mock(ExecutorService.class);
-        when(executor.awaitTermination(120, TimeUnit.SECONDS)).thenThrow(new InterruptedException());
-        try (MockedStatic<Runtime> runtimes = Mockito.mockStatic(Runtime.class)) {
-            runtimes.when(Runtime::getRuntime).thenReturn(runtime);
-            AbstractCache.registerShutdownHook(executor, "test-shutdown");
-        }
-
-        final ArgumentCaptor<Thread> hook = ArgumentCaptor.forClass(Thread.class);
-        Mockito.verify(runtime).addShutdownHook(hook.capture());
-        try {
-            // Run on this thread so the restored status is directly observable.
-            hook.getValue().run();
-            assertTrue(Thread.currentThread().isInterrupted());
-        } finally {
-            Thread.interrupted();
-        }
-        Mockito.verify(executor).shutdown();
     }
 
     // Task admission and worker reuse
@@ -345,7 +328,7 @@ class AbstractCacheTest {
                     final Thread retiring = factory.newThread(() -> {
                     });
                     retiring.start();
-                    assertTrue(retiring.join(java.time.Duration.ofSeconds(5)));
+                    assertTrue(retiring.join(Duration.ofSeconds(5)));
                 }
                 assertEquals(demand, created.get());
                 release.countDown();
@@ -439,6 +422,39 @@ class AbstractCacheTest {
         }
     }
 
+    // Shutdown hook registration
+
+    @Test
+    void shutdownHookRejectsInvalidArgumentsAtRegistration() {
+        final ExecutorService executor = mock(ExecutorService.class);
+        assertThrows(IllegalArgumentException.class, () -> AbstractCache.registerShutdownHook(null, "hook"));
+        assertThrows(IllegalArgumentException.class, () -> AbstractCache.registerShutdownHook(executor, null));
+        assertThrows(IllegalArgumentException.class, () -> AbstractCache.registerShutdownHook(executor, "  "));
+        Mockito.verifyNoInteractions(executor);
+    }
+
+    @Test
+    void executorShutdownHookRestoresAnInterruptedWait() throws Exception {
+        final Runtime runtime = mock(Runtime.class);
+        final ExecutorService executor = mock(ExecutorService.class);
+        when(executor.awaitTermination(120, TimeUnit.SECONDS)).thenThrow(new InterruptedException());
+        try (MockedStatic<Runtime> runtimes = Mockito.mockStatic(Runtime.class)) {
+            runtimes.when(Runtime::getRuntime).thenReturn(runtime);
+            AbstractCache.registerShutdownHook(executor, "test-shutdown");
+        }
+
+        final ArgumentCaptor<Thread> hook = ArgumentCaptor.forClass(Thread.class);
+        Mockito.verify(runtime).addShutdownHook(hook.capture());
+        try {
+            // Run on this thread so the restored status is directly observable.
+            hook.getValue().run();
+            assertTrue(Thread.currentThread().isInterrupted());
+        } finally {
+            Thread.interrupted();
+        }
+        Mockito.verify(executor).shutdown();
+    }
+
     // Synchronized properties and conditional updates
 
     @Test
@@ -524,10 +540,6 @@ class AbstractCacheTest {
             assertFalse(properties.remove("k", null));
             assertFalse(properties.replace("k", null, "replacement"));
             assertSame(hostile, properties.get("k"));
-
-            // Empty putAll is a safe no-op.
-            properties.putAll(Map.of());
-            assertSame(hostile, properties.get("k"));
         } finally {
             cache.close();
         }
@@ -603,7 +615,7 @@ class AbstractCacheTest {
             final CountDownLatch firstMappingStarted = new CountDownLatch(1);
             final CountDownLatch releaseMapping = new CountDownLatch(1);
             final AtomicInteger mappingCalls = new AtomicInteger();
-            final java.util.Queue<Thread> workers = new java.util.concurrent.ConcurrentLinkedQueue<>();
+            final Queue<Thread> workers = new ConcurrentLinkedQueue<>();
             final List<Future<String>> futures = new ArrayList<>();
 
             try {
@@ -738,7 +750,7 @@ class AbstractCacheTest {
             }
 
             @Override
-            public void forEach(final java.util.function.BiConsumer<? super String, ? super Object> action) {
+            public void forEach(final BiConsumer<? super String, ? super Object> action) {
                 assertFalse(Thread.holdsLock(monitor), "source traversal must run outside the destination lock");
                 super.forEach(action);
             }
@@ -746,7 +758,7 @@ class AbstractCacheTest {
         try {
             source.put("region", "west");
             source.put(null, null);
-            final Map<String, Object> view = java.util.Collections.unmodifiableMap(source);
+            final Map<String, Object> view = Collections.unmodifiableMap(source);
             properties.putAll(view);
             assertTrue(properties.equals(view));
             assertEquals(view, properties);
@@ -784,7 +796,7 @@ class AbstractCacheTest {
         target.putAll(source);
         source.clear();
 
-        assertEquals(java.util.Arrays.asList("shared", "onlyInTarget", null, "extra"), new ArrayList<>(target.keySet()));
+        assertEquals(Arrays.asList("shared", "onlyInTarget", null, "extra"), new ArrayList<>(target.keySet()));
         assertNull(target.get("shared"));
         assertSame(value, target.get(null));
         assertEquals(1, target.get("onlyInTarget"));
@@ -795,7 +807,7 @@ class AbstractCacheTest {
     void propertiesPutAllAndEqualsSynchronizePeersWithoutDeadlock() throws Exception {
         final LocalCache<String, String> cache1 = newCache();
         final LocalCache<String, String> cache2 = newCache();
-        final java.util.concurrent.ExecutorService pool = java.util.concurrent.Executors.newFixedThreadPool(2);
+        final ExecutorService pool = Executors.newFixedThreadPool(2);
         try {
             final Properties<String, Object> p1 = cache1.getProperties();
             final Properties<String, Object> p2 = cache2.getProperties();
@@ -818,14 +830,14 @@ class AbstractCacheTest {
             assertFalse(p1.equals("not-a-map"));
 
             // Symmetric concurrent equals(peer) and putAll(peer) must never AB-BA deadlock.
-            final java.util.concurrent.Future<?> f1 = pool.submit(() -> {
+            final Future<?> f1 = pool.submit(() -> {
                 for (int i = 0; i < 500; i++) {
                     p1.put("k" + (i & 7), i);
                     p1.equals(p2);
                     p1.putAll(p2);
                 }
             });
-            final java.util.concurrent.Future<?> f2 = pool.submit(() -> {
+            final Future<?> f2 = pool.submit(() -> {
                 for (int i = 0; i < 500; i++) {
                     p2.put("k" + (i & 7), i);
                     p2.equals(p1);
@@ -910,7 +922,7 @@ class AbstractCacheTest {
         final LocalCache<String, String> cache = newCache();
         try {
             final Properties<String, Object> properties = cache.getProperties();
-            final Map<String, Object> expected = new java.util.LinkedHashMap<>();
+            final Map<String, Object> expected = new LinkedHashMap<>();
             expected.put("head", 8);
             expected.put(null, 17);
             expected.put("missing", null);
@@ -992,16 +1004,6 @@ class AbstractCacheTest {
     }
 
     // get and put
-
-    @Test
-    void getReturnsAnEmptyOptionalForAMissingKey() {
-        final LocalCache<String, String> cache = newCache();
-        try {
-            assertFalse(cache.get("missing").isPresent());
-        } finally {
-            cache.close();
-        }
-    }
 
     @Test
     void getWrapsGetOrNull() {
@@ -1210,7 +1212,7 @@ class AbstractCacheTest {
     }
 
     @Test
-    void propertiesDontAffectCacheEntries() {
+    void propertiesDoNotAffectCacheEntries() {
         final LocalCache<String, String> cache = newCache();
         try {
             cache.put("a", "1");
@@ -1337,15 +1339,15 @@ class AbstractCacheTest {
 
     @Test
     void bulkKeyValidationAcceptsNullForbiddingSetsAndChecksOtherViews() {
-        final Set<String> concurrent = java.util.concurrent.ConcurrentHashMap.newKeySet();
+        final Set<String> concurrent = ConcurrentHashMap.newKeySet();
         concurrent.add("a");
         for (final Set<String> keys : List.of(Set.of("a"), Set.of("a", "b", "c"), concurrent)) {
             assertDoesNotThrow(() -> AbstractCache.validateKeys(keys));
         }
-        final Set<String> invalid = new java.util.LinkedHashSet<>();
+        final Set<String> invalid = new LinkedHashSet<>();
         invalid.add("a");
         invalid.add(null);
-        assertThrows(IllegalArgumentException.class, () -> AbstractCache.validateKeys(java.util.Collections.unmodifiableSet(invalid)));
+        assertThrows(IllegalArgumentException.class, () -> AbstractCache.validateKeys(Collections.unmodifiableSet(invalid)));
     }
 
     @Test

@@ -14,6 +14,7 @@ import com.landawn.abacus.logging.Logger;
 import com.landawn.abacus.logging.LoggerFactory;
 import com.landawn.abacus.pool.ActivityPrint;
 import com.landawn.abacus.util.function.TriFunction;
+import com.landawn.abacus.util.function.TriPredicate;
 
 /** Cache fixtures with controllable copy, installation and cleanup behavior. */
 final class OffHeapTestCaches {
@@ -145,9 +146,8 @@ final class OffHeapTestCaches {
     static final class InstallFailingOffHeapCache<K, V> extends OffHeapCache<K, V> {
         private volatile boolean armed;
 
-        InstallFailingOffHeapCache(final OffHeapStore<K> offHeapStore,
-                final com.landawn.abacus.util.function.TriPredicate<ActivityPrint, Integer, Long> promotionTester,
-                final com.landawn.abacus.util.function.TriFunction<? super K, ? super V, Integer, Integer> storeSelector) {
+        InstallFailingOffHeapCache(final OffHeapStore<K> offHeapStore, final TriPredicate<ActivityPrint, Integer, Long> promotionTester,
+                final TriFunction<? super K, ? super V, Integer, Integer> storeSelector) {
             super(1, DEFAULT_MAX_BLOCK_SIZE, 0, 0, 0, DEFAULT_VACATING_FACTOR, null, null, offHeapStore, false, promotionTester, storeSelector);
         }
 

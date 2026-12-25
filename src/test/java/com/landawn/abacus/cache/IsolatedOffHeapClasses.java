@@ -119,6 +119,14 @@ final class IsolatedOffHeapClasses implements AutoCloseable {
         return (Cache<String, Object>) builder.getClass().getMethod("build").invoke(builder);
     }
 
+    @SuppressWarnings("unchecked")
+    Cache<String, Object> newCacheWithStore(final OffHeapStore<String> store) throws ReflectiveOperationException {
+        final Object builder = type("OffHeapCache").getMethod("builder").invoke(null);
+        builder.getClass().getMethod("capacityInMB", int.class).invoke(builder, 1);
+        builder.getClass().getMethod("offHeapStore", OffHeapStore.class).invoke(builder, store);
+        return (Cache<String, Object>) builder.getClass().getMethod("build").invoke(builder);
+    }
+
     AtomicBoolean vacating(final Cache<?, ?> cache) throws ReflectiveOperationException {
         return (AtomicBoolean) field("vacating").get(cache);
     }

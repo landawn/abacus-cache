@@ -18,6 +18,7 @@ import static org.junit.jupiter.api.Assertions.assertNotNull;
 import static org.junit.jupiter.api.Assertions.assertNull;
 import static org.junit.jupiter.api.Assertions.assertSame;
 import static org.junit.jupiter.api.Assertions.assertThrows;
+import static org.junit.jupiter.api.Assertions.assertTimeoutPreemptively;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.ArgumentMatchers.anyString;
@@ -34,11 +35,19 @@ import static org.mockito.Mockito.when;
 import java.io.IOException;
 import java.lang.reflect.Field;
 import java.lang.reflect.Method;
+import java.time.Duration;
 import java.util.ArrayList;
+import java.util.Arrays;
+import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
+import java.util.Random;
 import java.util.concurrent.ConcurrentHashMap;
+import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
+import java.util.concurrent.atomic.AtomicInteger;
+import java.util.function.BiConsumer;
+import java.util.function.IntToLongFunction;
 
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.params.ParameterizedTest;
@@ -46,6 +55,7 @@ import org.junit.jupiter.params.provider.ValueSource;
 import org.mockito.Mockito;
 
 import com.landawn.abacus.cache.OffHeapTestCaches.HeapOffHeapCache;
+import com.landawn.abacus.cache.OffHeapTestKeys.HashedKey;
 import com.landawn.abacus.cache.OffHeapTestKeys.ThrowingHashKey;
 import com.landawn.abacus.logging.Logger;
 import com.landawn.abacus.logging.LoggerFactory;
@@ -226,7 +236,7 @@ class OffHeapCacheEvictionTest {
     void vacateReCheckReleasesGateWithoutSchedulingWhenAPassFinishesAfterTheDebounceCheck() throws Exception {
         final Field lastFinishedField = AbstractOffHeapCache.class.getDeclaredField("lastVacateFinishedNanos");
         lastFinishedField.setAccessible(true);
-        final java.util.concurrent.atomic.AtomicInteger clockReads = new java.util.concurrent.atomic.AtomicInteger();
+        final AtomicInteger clockReads = new AtomicInteger();
 
         final HeapOffHeapCache cache = new HeapOffHeapCache(LoggerFactory.getLogger(HeapOffHeapCache.class)) {
             @Override
@@ -249,9 +259,7 @@ class OffHeapCacheEvictionTest {
                 assertTrue(cache.put("key" + i, new byte[100]));
             }
 
-            final Field vacatingField = AbstractOffHeapCache.class.getDeclaredField("vacating");
-            vacatingField.setAccessible(true);
-            final AtomicBoolean vacating = (AtomicBoolean) vacatingField.get(cache);
+            final AtomicBoolean vacating = vacatingGateOf(cache);
             final Method vacate = AbstractOffHeapCache.class.getDeclaredMethod("vacate");
             vacate.setAccessible(true);
 
@@ -293,9 +301,7 @@ class OffHeapCacheEvictionTest {
                     isA(IOException.class));
             assertEquals(0, occupant.remainingFailures());
 
-            final Field vacatingField = AbstractOffHeapCache.class.getDeclaredField("vacating");
-            vacatingField.setAccessible(true);
-            final AtomicBoolean vacating = (AtomicBoolean) vacatingField.get(cache);
+            final AtomicBoolean vacating = vacatingGateOf(cache);
 
             awaitCondition("vacation gate released", () -> !vacating.get());
 
@@ -336,35 +342,6 @@ class OffHeapCacheEvictionTest {
 
     // Expired entries and disk mappings
 
-    @Test
-    void vacateSweepsExpiredEntriesWithoutEvictingLiveWorkingSetWhenEvictDelayIsZero() throws Exception {
-        final OffHeapCache<String, byte[]> cache = OffHeapCache.<String, byte[]> builder().capacityInMB(1).evictDelay(0).vacatingFactor(0.2f).build();
-        try {
-            // Fill 80 slots with soon-expired entries and 48 slots with long-lived live entries (128 * 8192 = 1 MB).
-            for (int i = 0; i < 80; i++) {
-                assertTrue(cache.put("exp-" + i, new byte[8192], 10_000L, 10_000L));
-                setActivityTime(entriesOf(cache).get("exp-" + i).activityPrint, "createdTime", 0L);
-            }
-            for (int i = 0; i < 48; i++) {
-                assertTrue(cache.put("live-" + i, new byte[8192], 600_000L, 600_000L));
-            }
-
-            // Segment is full -> triggers vacate(), which sweeps the 80 expired entries (>= 20% of memory)
-            // and therefore spares all 48 live entries!
-            assertFalse(cache.put("trigger", new byte[8192]));
-            final AtomicBoolean vacating = vacatingGateOf(cache);
-            awaitCondition("vacate pass finished", () -> !vacating.get());
-            assertEquals(48, cache.size());
-            assertEquals(80L, cache.stats().evictionCount(), "only the expired entries may be removed");
-
-            for (int i = 0; i < 48; i++) {
-                org.junit.jupiter.api.Assertions.assertNotNull(cache.getOrNull("live-" + i), "live entry must be preserved: live-" + i);
-            }
-        } finally {
-            cache.close();
-        }
-    }
-
     /**
      * Regression: the vacate pass swept expired DISK entries as well, so under memory pressure it
      * first waited on {@code OffHeapStore.remove} (disk I/O) for entries whose removal frees no
@@ -374,7 +351,7 @@ class OffHeapCacheEvictionTest {
     @Test
     void vacateSweepLeavesExpiredDiskEntriesToMaintenanceAndReads() throws Exception {
         final Map<String, byte[]> disk = new ConcurrentHashMap<>();
-        final java.util.concurrent.atomic.AtomicInteger storeRemovals = new java.util.concurrent.atomic.AtomicInteger();
+        final AtomicInteger storeRemovals = new AtomicInteger();
         final OffHeapStore<String> store = new OffHeapStore<>() {
             @Override
             public byte[] get(final String key) {
@@ -428,7 +405,7 @@ class OffHeapCacheEvictionTest {
     }
 
     @Test
-    void vacationPreservesDiskEntriesWhileRelievingMemoryPressure() {
+    void vacatePreservesDiskEntriesWhileRelievingMemoryPressure() {
         final Map<String, byte[]> backing = new ConcurrentHashMap<>();
         final OffHeapCache<String, byte[]> cache = OffHeapCache.<String, byte[]> builder()
                 .capacityInMB(1)
@@ -456,14 +433,16 @@ class OffHeapCacheEvictionTest {
      * Regression: when the vacate pass's expiry sweep freed part of the vacatingFactor share but not
      * all of it, the pass still evicted a full share of the entries left, ignoring what the sweep
      * freed: with 25 expired entries of 128, it swept those 25 and then evicted 20 live ones. The
-     * expired entries now count toward the share.
+     * expired entries now count toward the share (and sweeping >= 25 spares the entire live working
+     * set even with {@code evictDelay == 0}).
      */
     @ParameterizedTest
-    @ValueSource(ints = { 24, 25 })
+    @ValueSource(ints = { 24, 25, 80 })
     void vacateCountsSweptExpiredEntriesTowardItsShare(final int expired) throws Exception {
         final OffHeapCache<String, byte[]> cache = OffHeapCache.<String, byte[]> builder().capacityInMB(1).evictDelay(0).vacatingFactor(0.2f).build();
         try {
-            // A full segment has 128 slots. The 20% target is 25 entries, so a sweep can fall one short.
+            // A full segment has 128 slots. The 20% target is 25 entries, so a sweep can fall short,
+            // match exactly, or exceed the target without evicting any live entries.
             for (int i = 0; i < expired; i++) {
                 assertTrue(cache.put("exp-" + i, new byte[8192], 10_000L, 10_000L));
                 setActivityTime(entriesOf(cache).get("exp-" + i).activityPrint, "createdTime", 0L);
@@ -482,14 +461,16 @@ class OffHeapCacheEvictionTest {
             final AtomicBoolean vacating = vacatingGateOf(cache);
             awaitCondition("vacate pass finished", () -> !vacating.get());
 
-            if (expired == 25) {
+            final int expectedEvictions = Math.max(25, expired);
+            final int expectedSurvivors = 128 - expectedEvictions;
+            if (expired >= 25) {
                 verify(activity, Mockito.never()).getAccessCount(); // No candidate snapshot once expiry meets the target.
             } else {
                 assertFalse(cache.containsKey("live-103"), "only the oldest live entry should fill the shortfall");
             }
-            assertEquals(25L, cache.stats().evictionCount());
-            assertEquals(103, cache.size());
-            for (int i = 0; i < 103; i++) {
+            assertEquals(expectedEvictions, cache.stats().evictionCount());
+            assertEquals(expectedSurvivors, cache.size());
+            for (int i = 0; i < expectedSurvivors; i++) {
                 assertNotNull(cache.getOrNull("live-" + i), "live entry must be preserved: live-" + i);
             }
         } finally {
@@ -553,6 +534,35 @@ class OffHeapCacheEvictionTest {
             assertEquals(103, cache.size());
             assertFalse(cache.containsKey("k7"));
             assertFalse(cache.containsKey("k70"));
+        } finally {
+            cache.close();
+        }
+    }
+
+    /** Least-recently-accessed order holds for entries idle for weeks too: the older of two old entries goes. */
+    @Test
+    void victimsAreChosenByAgeEvenAmongEntriesIdleForWeeks() throws Exception {
+        // vacatingFactor 0.005 of 128 entries rounds to a single victim.
+        final OffHeapCache<HashedKey, byte[]> cache = OffHeapCache.<HashedKey, byte[]> builder().capacityInMB(1).evictDelay(0).vacatingFactor(0.005f).build();
+        final HashedKey idle26Days = new HashedKey(5);
+        final HashedKey idle60Days = new HashedKey(100);
+
+        try {
+            final long now = System.currentTimeMillis();
+            for (int i = 0; i < 128; i++) {
+                final HashedKey key = i == 5 ? idle26Days : i == 100 ? idle60Days : new HashedKey(i);
+                assertTrue(cache.put(key, new byte[8192]));
+                final long idleDays = key == idle26Days ? 26 : key == idle60Days ? 60 : 1;
+                setActivityTime(entriesOf(cache).get(key).activityPrint, "lastAccessTime", now - TimeUnit.DAYS.toMillis(idleDays));
+            }
+
+            assertFalse(cache.put(new HashedKey(1_000), new byte[8192]), "the segment is full: this put fails and schedules a vacate");
+            final AtomicBoolean vacating = vacatingGateOf(cache);
+            awaitCondition("vacate pass finished", () -> !vacating.get());
+
+            assertEquals(1L, cache.stats().evictionCount());
+            assertFalse(cache.containsKey(idle60Days), "the entry idle for 60 days is the least recently accessed");
+            assertTrue(cache.containsKey(idle26Days));
         } finally {
             cache.close();
         }
@@ -631,7 +641,7 @@ class OffHeapCacheEvictionTest {
         final Class<?> type = Class.forName(AbstractOffHeapCache.class.getName() + "$EvictionCandidates");
         final var constructor = type.getDeclaredConstructor(int.class);
         constructor.setAccessible(true);
-        final var snapshot = (java.util.function.BiConsumer<String, AbstractOffHeapCache.Entry<byte[]>>) constructor.newInstance(1);
+        final var snapshot = (BiConsumer<String, AbstractOffHeapCache.Entry<byte[]>>) constructor.newInstance(1);
         final Field count = type.getDeclaredField("count");
         count.setAccessible(true);
 
@@ -658,8 +668,8 @@ class OffHeapCacheEvictionTest {
     void evictionCandidateSelectionStaysFastAndCorrectOnAdversarialAccessOrders() {
         final int n = 200_000;
         final int k = n / 5;
-        final java.util.Random random = new java.util.Random(42);
-        final Map<String, java.util.function.IntToLongFunction> orders = new java.util.LinkedHashMap<>();
+        final Random random = new Random(42);
+        final Map<String, IntToLongFunction> orders = new LinkedHashMap<>();
         orders.put("two ascending halves", i -> i < n / 2 ? i : i - n / 2);
         orders.put("two ascending halves with millisecond plateaus", i -> (i < n / 2 ? i : i - n / 2) / 20);
         orders.put("organ pipe", i -> i < n / 2 ? i : n - i);
@@ -668,16 +678,15 @@ class OffHeapCacheEvictionTest {
         orders.put("all equal", i -> 7L);
         orders.put("random", i -> random.nextInt(1_000_000));
 
-        for (final Map.Entry<String, java.util.function.IntToLongFunction> order : orders.entrySet()) {
+        for (final Map.Entry<String, IntToLongFunction> order : orders.entrySet()) {
             final long[] accessTimes = new long[n];
             for (int i = 0; i < n; i++) {
                 accessTimes[i] = order.getValue().applyAsLong(i);
             }
             final long[] sorted = accessTimes.clone();
-            java.util.Arrays.sort(sorted);
+            Arrays.sort(sorted);
 
-            org.junit.jupiter.api.Assertions.assertTimeoutPreemptively(java.time.Duration.ofSeconds(5),
-                    () -> AbstractOffHeapCache.selectSmallest(accessTimes, n, k), order.getKey());
+            assertTimeoutPreemptively(Duration.ofSeconds(5), () -> AbstractOffHeapCache.selectSmallest(accessTimes, n, k), order.getKey());
 
             assertEquals(sorted[k - 1], accessTimes[k - 1], () -> order.getKey() + ": the k-th smallest must end up at index k - 1");
             for (int i = 0; i < k; i++) {
@@ -686,7 +695,7 @@ class OffHeapCacheEvictionTest {
             for (int i = k; i < n; i++) {
                 assertTrue(accessTimes[i] >= accessTimes[k - 1], order.getKey());
             }
-            java.util.Arrays.sort(accessTimes);
+            Arrays.sort(accessTimes);
             assertArrayEquals(sorted, accessTimes, () -> order.getKey() + ": the selection must only permute the values");
         }
     }

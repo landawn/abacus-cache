@@ -43,6 +43,7 @@ import com.landawn.abacus.cache.OffHeapTestCaches.PromotionCopyOffHeapCache;
 import com.landawn.abacus.cache.OffHeapTestKeys.HashedKey;
 import com.landawn.abacus.cache.OffHeapTestKeys.ThrowingHashKey;
 import com.landawn.abacus.cache.OffHeapTestSupport.FailingReclamationBitSet;
+import com.landawn.abacus.logging.LoggerFactory;
 import com.landawn.abacus.pool.ActivityPrint;
 import com.landawn.abacus.type.ByteBufferType;
 
@@ -61,7 +62,7 @@ class OffHeapCachePromotionTest {
     @Test
     void promotionHonorsDiskOnlyRoutingButStillPromotesDefaultRoutedSpills() {
         final Map<String, byte[]> backing = new ConcurrentHashMap<>();
-        final Map<String, java.util.concurrent.atomic.AtomicInteger> testerCalls = new ConcurrentHashMap<>();
+        final Map<String, AtomicInteger> testerCalls = new ConcurrentHashMap<>();
         final Map<Integer, String> keyBySize = new ConcurrentHashMap<>();
 
         // 1 MB = one segment: the memory-only filler dedicates it to the 64-byte class, so the
@@ -77,7 +78,7 @@ class OffHeapCachePromotionTest {
                     return "filler".equals(key) ? 1 : "pinned".equals(key) ? 2 : 0;
                 })
                 .testerForLoadingItemFromDiskToMemory((activity, size, elapsed) -> {
-                    testerCalls.computeIfAbsent(keyBySize.get(size), k -> new java.util.concurrent.atomic.AtomicInteger()).incrementAndGet();
+                    testerCalls.computeIfAbsent(keyBySize.get(size), k -> new AtomicInteger()).incrementAndGet();
                     return true;
                 })
                 .build();
@@ -131,11 +132,13 @@ class OffHeapCachePromotionTest {
                 })
                 .build();
         try {
-            final byte[] oversized = new byte[AbstractOffHeapCache.SEGMENT_SIZE + 128];
+            final byte[] oversized = new byte[AbstractOffHeapCache.SEGMENT_SIZE + 1];
             oversized[0] = 42;
             assertTrue(cache.put("huge", oversized));
             assertArrayEquals(oversized, cache.getOrNull("huge"));
             assertEquals(0, predicateCalls.get(), "doomed promotion of an oversized entry must not invoke the promotion predicate");
+            assertEquals(1L, cache.stats().sizeOnDisk());
+            assertArrayEquals(oversized, backing.get("huge"));
         } finally {
             cache.close();
         }
@@ -143,44 +146,12 @@ class OffHeapCachePromotionTest {
 
     // Copying and lifetime
 
-    /** Promotion of a small disk-stored value back into a single memory slot. */
-    @Test
-    void diskToMemoryPromotionSingleSlot() {
+    /** Promotion of single-slot and multi-slot disk-stored values back into native memory. */
+    @ParameterizedTest
+    @ValueSource(ints = { 256, 20_000 })
+    void diskToMemoryPromotionMigratesSingleAndMultiSlotEntries(final int payloadSize) {
         final Map<String, byte[]> backing = new ConcurrentHashMap<>();
-        final byte[] data = new byte[256];
-        for (int i = 0; i < data.length; i++) {
-            data[i] = (byte) (i + 1);
-        }
-        final OffHeapCache<String, byte[]> cache = OffHeapCache.<String, byte[]> builder()
-                .capacityInMB(8)
-                .evictDelay(0)
-                .defaultLiveTime(600_000)
-                .defaultMaxIdleTime(600_000)
-                .offHeapStore(newInMemoryStore(backing))
-                .storeSelector((k, v, size) -> 2) // disk only on put
-                .testerForLoadingItemFromDiskToMemory((activityPrint, size, elapsed) -> true)
-                .build();
-        try {
-            assertTrue(cache.put("k", data));
-            markSpilled(cache, "k"); // promotable like a default-routed spill
-            assertEquals(1L, cache.stats().sizeOnDisk());
-
-            // First get reads from disk and promotes the value into a memory slot.
-            assertArrayEquals(data, cache.getOrNull("k"));
-            // After promotion the on-disk copy is retired.
-            assertEquals(0L, cache.stats().sizeOnDisk());
-            // Value is still readable from memory.
-            assertArrayEquals(data, cache.getOrNull("k"));
-        } finally {
-            cache.close();
-        }
-    }
-
-    /** Promotion of a large disk-stored value back into multiple memory slots. */
-    @Test
-    void diskToMemoryPromotionMultiSlot() {
-        final Map<String, byte[]> backing = new ConcurrentHashMap<>();
-        final byte[] data = new byte[20_000];
+        final byte[] data = new byte[payloadSize];
         for (int i = 0; i < data.length; i++) {
             data[i] = (byte) (i * 17 + 3);
         }
@@ -194,14 +165,16 @@ class OffHeapCachePromotionTest {
                 .testerForLoadingItemFromDiskToMemory((activityPrint, size, elapsed) -> true)
                 .build();
         try {
-            assertTrue(cache.put("big", data));
-            markSpilled(cache, "big"); // promotable like a default-routed spill
+            assertTrue(cache.put("k", data));
+            markSpilled(cache, "k"); // promotable like a default-routed spill
             assertEquals(1L, cache.stats().sizeOnDisk());
 
-            // First get reads from disk and promotes the value into multiple memory slots.
-            assertArrayEquals(data, cache.getOrNull("big"));
+            // First get reads from disk and promotes the value into memory.
+            assertArrayEquals(data, cache.getOrNull("k"));
+            // After promotion the on-disk copy is retired.
             assertEquals(0L, cache.stats().sizeOnDisk());
-            assertArrayEquals(data, cache.getOrNull("big"));
+            // Value is still readable from memory.
+            assertArrayEquals(data, cache.getOrNull("k"));
         } finally {
             cache.close();
         }
@@ -237,14 +210,30 @@ class OffHeapCachePromotionTest {
         }
     }
 
-    @Test
-    void promotionDoesNotReviveEntryWhoseIdleTimeExpiresDuringCopy() throws Exception {
-        assertPromotionDoesNotReviveEntry("lastAccessTime");
-    }
+    @ParameterizedTest
+    @ValueSource(strings = { "lastAccessTime", "createdTime" })
+    void promotionDoesNotReviveEntryExpiringDuringCopy(final String expiryField) throws Exception {
+        final Map<String, byte[]> backing = new ConcurrentHashMap<>();
+        final PromotionCopyOffHeapCache cache = new PromotionCopyOffHeapCache(backing);
+        try {
+            assertTrue(cache.put("key", new byte[] { 1, 2, 3 }));
+            markSpilled(cache, "key"); // promotable like a default-routed spill
+            final ActivityPrint original = entriesOf(cache).get("key").activityPrint;
+            // Advance the entry's elapsed time at the native-copy boundary without wall-clock sleeps.
+            cache.duringCopy = () -> setActivityTime(original, expiryField, 0L);
 
-    @Test
-    void promotionDoesNotReviveEntryWhoseTtlExpiresDuringCopy() throws Exception {
-        assertPromotionDoesNotReviveEntry("createdTime");
+            assertArrayEquals(new byte[] { 1, 2, 3 }, cache.getOrNull("key"), "the read began while the entry was live");
+            assertFalse(cache.containsKey("key"), "promotion must not give the expired entry a fresh clock");
+            assertEquals(1L, cache.stats().sizeOnDisk(), "an expired promotion must retain the original disk mapping until cleanup");
+            assertEquals(0L, cache.stats().occupiedMemory());
+            assertTrue(cache.stats().occupiedSlots().isEmpty(), "abandoned promotion slots must be released and reclaimed");
+            assertNull(cache.getOrNull("key"));
+            assertEquals(0, cache.size());
+            assertEquals(1L, cache.stats().evictionCountFromDisk());
+            assertTrue(backing.isEmpty());
+        } finally {
+            cache.close();
+        }
     }
 
     /**
@@ -348,7 +337,7 @@ class OffHeapCachePromotionTest {
     // Failure and rollback
 
     @ParameterizedTest
-    @ValueSource(strings = { "full", "oversized", "expired" })
+    @ValueSource(strings = { "full", "expired" })
     void rejectedPromotionStillReturnsTheValueReadFromDisk(final String reason) {
         final Map<String, byte[]> backing = new ConcurrentHashMap<>();
         final OffHeapCache<String, byte[]> cache = OffHeapCache.<String, byte[]> builder()
@@ -371,7 +360,7 @@ class OffHeapCachePromotionTest {
             if ("full".equals(reason)) {
                 assertTrue(cache.put("memory", new byte[AbstractOffHeapCache.SEGMENT_SIZE]));
             }
-            final byte[] value = new byte["oversized".equals(reason) ? AbstractOffHeapCache.SEGMENT_SIZE + 1 : 16];
+            final byte[] value = new byte[16];
             value[0] = 42;
             assertTrue(cache.put("disk", value));
             markSpilled(cache, "disk"); // promotable like a default-routed spill
@@ -473,7 +462,6 @@ class OffHeapCachePromotionTest {
     }
 
     /** Reclamation may fail after releasing slots; its exception must not trigger another release. */
-    @SuppressWarnings("unchecked")
     @Test
     void rejectedPromotionReclamationFailureDoesNotReleaseSlotsTwice() throws Exception {
         final Map<String, byte[]> backing = new ConcurrentHashMap<>();
@@ -528,31 +516,14 @@ class OffHeapCachePromotionTest {
     @Test
     void concurrentReadsOfHotDiskEntryRunSingleFlightPromotion() throws Exception {
         final Map<String, byte[]> disk = new ConcurrentHashMap<>();
-        final OffHeapStore<String> store = new OffHeapStore<>() {
-            @Override
-            public byte[] get(final String key) {
-                return disk.get(key);
-            }
-
-            @Override
-            public boolean put(final String key, final byte[] value) {
-                disk.put(key, value);
-                return true;
-            }
-
-            @Override
-            public boolean remove(final String key) {
-                return disk.remove(key) != null;
-            }
-        };
 
         final CountDownLatch copyEntered = new CountDownLatch(1);
         final CountDownLatch releaseCopy = new CountDownLatch(1);
         final AtomicInteger promotionCopies = new AtomicInteger();
 
         final AbstractOffHeapCache<String, byte[]> cache = new AbstractOffHeapCache<>(1, AbstractOffHeapCache.DEFAULT_MAX_BLOCK_SIZE, 0, 60_000L, 60_000L,
-                AbstractOffHeapCache.DEFAULT_VACATING_FACTOR, null, null, store, false, (ap, size, readMs) -> true, (k, v, s) -> 2,
-                com.landawn.abacus.logging.LoggerFactory.getLogger(AbstractOffHeapCacheTest.class)) {
+                AbstractOffHeapCache.DEFAULT_VACATING_FACTOR, null, null, newInMemoryStore(disk), false, (ap, size, readMs) -> true, (k, v, s) -> 2,
+                LoggerFactory.getLogger(OffHeapCachePromotionTest.class)) {
             private final byte[] mem = new byte[SEGMENT_SIZE];
 
             @Override
@@ -616,23 +587,6 @@ class OffHeapCachePromotionTest {
     @Test
     void delayedReaderDoesNotCopyAnAlreadyPromotedDiskEntryAgain() throws Exception {
         final Map<String, byte[]> disk = new ConcurrentHashMap<>();
-        final OffHeapStore<String> store = new OffHeapStore<>() {
-            @Override
-            public byte[] get(final String key) {
-                return disk.get(key);
-            }
-
-            @Override
-            public boolean put(final String key, final byte[] value) {
-                disk.put(key, value);
-                return true;
-            }
-
-            @Override
-            public boolean remove(final String key) {
-                return disk.remove(key) != null;
-            }
-        };
 
         final AtomicInteger testerCalls = new AtomicInteger();
         final CountDownLatch firstReaderInPredicate = new CountDownLatch(1);
@@ -640,7 +594,7 @@ class OffHeapCachePromotionTest {
         final AtomicInteger promotionCopies = new AtomicInteger();
 
         final AbstractOffHeapCache<String, byte[]> cache = new AbstractOffHeapCache<>(1, AbstractOffHeapCache.DEFAULT_MAX_BLOCK_SIZE, 0, 60_000L, 60_000L,
-                AbstractOffHeapCache.DEFAULT_VACATING_FACTOR, null, null, store, false, (ap, size, readMs) -> {
+                AbstractOffHeapCache.DEFAULT_VACATING_FACTOR, null, null, newInMemoryStore(disk), false, (ap, size, readMs) -> {
                     if (testerCalls.incrementAndGet() == 1) {
                         // The first reader pauses here, after reading the disk bytes.
                         firstReaderInPredicate.countDown();
@@ -651,7 +605,7 @@ class OffHeapCachePromotionTest {
                         }
                     }
                     return true;
-                }, (k, v, s) -> 2, com.landawn.abacus.logging.LoggerFactory.getLogger(AbstractOffHeapCacheTest.class)) {
+                }, (k, v, s) -> 2, LoggerFactory.getLogger(OffHeapCachePromotionTest.class)) {
             private final byte[] mem = new byte[SEGMENT_SIZE];
 
             @Override
@@ -746,11 +700,13 @@ class OffHeapCachePromotionTest {
                 assertEquals(2L, cache.stats().putCount(), "stale promotion must not count a remove/reinsert of the replacement as another put");
                 assertArrayEquals(replacement, cache.getOrNull("k"));
             } finally {
+                releaseFirstPromotion.countDown();
                 cache.close();
             }
         } finally {
             releaseFirstPromotion.countDown();
             executor.shutdownNow();
+            executor.awaitTermination(5, TimeUnit.SECONDS);
         }
     }
 
@@ -793,32 +749,7 @@ class OffHeapCachePromotionTest {
         } finally {
             key.release.countDown();
             executor.shutdownNow();
-            cache.close();
-        }
-    }
-
-    // Fixtures
-
-    private static void assertPromotionDoesNotReviveEntry(final String expiryField) throws Exception {
-        final Map<String, byte[]> backing = new ConcurrentHashMap<>();
-        final PromotionCopyOffHeapCache cache = new PromotionCopyOffHeapCache(backing);
-        try {
-            assertTrue(cache.put("key", new byte[] { 1, 2, 3 }));
-            markSpilled(cache, "key"); // promotable like a default-routed spill
-            final ActivityPrint original = entriesOf(cache).get("key").activityPrint;
-            // Advance the entry's elapsed time at the native-copy boundary without wall-clock sleeps.
-            cache.duringCopy = () -> setActivityTime(original, expiryField, 0L);
-
-            assertArrayEquals(new byte[] { 1, 2, 3 }, cache.getOrNull("key"), "the read began while the entry was live");
-            assertFalse(cache.containsKey("key"), "promotion must not give the expired entry a fresh clock");
-            assertEquals(1L, cache.stats().sizeOnDisk(), "an expired promotion must retain the original disk mapping until cleanup");
-            assertEquals(0L, cache.stats().occupiedMemory());
-            assertTrue(cache.stats().occupiedSlots().isEmpty(), "abandoned promotion slots must be released and reclaimed");
-            assertNull(cache.getOrNull("key"));
-            assertEquals(0, cache.size());
-            assertEquals(1L, cache.stats().evictionCountFromDisk());
-            assertTrue(backing.isEmpty());
-        } finally {
+            executor.awaitTermination(5, TimeUnit.SECONDS);
             cache.close();
         }
     }

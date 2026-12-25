@@ -5,6 +5,7 @@
 package com.landawn.abacus.cache;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
+import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
@@ -24,7 +25,7 @@ class OffHeapCacheStatsTest {
     // Record construction and validation
 
     @Test
-    void recordAllZerosOk() {
+    void constructorAcceptsAllZeroComponents() {
         final MinMaxAvg z = new MinMaxAvg(0, 0, 0);
         final OffHeapCacheStats stats = new OffHeapCacheStats(0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, z, z, 0, Map.of());
         assertEquals(0, stats.capacity());
@@ -68,14 +69,6 @@ class OffHeapCacheStatsTest {
                 () -> new OffHeapCacheStats(0, 0, 0, Long.MIN_VALUE, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, z, z, 0, Map.of()));
         assertTrue(overflowedPutCount.getMessage().contains("putCount=" + Long.MIN_VALUE), overflowedPutCount.getMessage());
         assertTrue(overflowedPutCount.getMessage().contains("putCountToDisk=0"), overflowedPutCount.getMessage());
-
-        final IllegalArgumentException negativeDiskData = assertThrows(IllegalArgumentException.class,
-                () -> new OffHeapCacheStats(0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, -7, z, z, 0, Map.of()));
-        assertTrue(negativeDiskData.getMessage().endsWith("dataSizeOnDisk=-7"), negativeDiskData.getMessage());
-
-        final IllegalArgumentException negativeSegmentSize = assertThrows(IllegalArgumentException.class,
-                () -> new OffHeapCacheStats(0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, z, z, -3, Map.of()));
-        assertEquals("OffHeapCacheStats segmentSize must be non-negative, but was: -3", negativeSegmentSize.getMessage());
     }
 
     /**
@@ -99,7 +92,7 @@ class OffHeapCacheStatsTest {
     }
 
     @Test
-    void recordPreservesNullPointerExceptionForNullSlotComponents() {
+    void constructorRejectsNullOccupiedSlotsEntriesWithNullPointerException() {
         final MinMaxAvg z = new MinMaxAvg(0, 0, 0);
         final Map<Integer, Map<Integer, Integer>> slots = new LinkedHashMap<>();
         slots.put(null, Map.of());
@@ -173,7 +166,7 @@ class OffHeapCacheStatsTest {
             final OffHeapCacheStats stats = cache.stats();
             final Map<Integer, Map<Integer, Integer>> slots = stats.occupiedSlots();
             assertEquals(Map.of(64, Map.of(0, 1), 1024, Map.of(1, 1)), slots);
-            assertTrue(!slots.getClass().getName().contains("TrustedOccupiedSlots"), slots.getClass().getName());
+            assertFalse(slots.getClass().getName().contains("TrustedOccupiedSlots"), slots.getClass().getName());
             assertThrows(UnsupportedOperationException.class, () -> slots.put(128, Map.of()));
             assertThrows(UnsupportedOperationException.class, () -> slots.get(64).put(4, 5));
             assertThrows(UnsupportedOperationException.class, () -> slots.entrySet().iterator().next().setValue(Map.of()));
@@ -181,7 +174,7 @@ class OffHeapCacheStatsTest {
             final OffHeapCacheStats rebuilt = new OffHeapCacheStats(stats.capacity(), stats.size(), stats.sizeOnDisk(), stats.putCount(),
                     stats.putCountToDisk(), stats.getCount(), stats.hitCount(), stats.hitCountFromDisk(), stats.missCount(), stats.evictionCount(),
                     stats.evictionCountFromDisk(), stats.allocatedMemory(), stats.occupiedMemory(), stats.dataSize(), stats.dataSizeOnDisk(),
-                    stats.writeToDiskTimeStats(), stats.readFromDiskTimeStats(), stats.segmentSize(), new java.util.HashMap<>(slots));
+                    stats.writeToDiskTimeStats(), stats.readFromDiskTimeStats(), stats.segmentSize(), new HashMap<>(slots));
             assertEquals(rebuilt, stats);
             assertEquals(rebuilt.hashCode(), stats.hashCode());
         } finally {
@@ -235,7 +228,7 @@ class OffHeapCacheStatsTest {
         assertThrows(UnsupportedOperationException.class, () -> empty.put(64, Map.of()));
         final Map<Integer, Map<Integer, Integer>> marked = OffHeapCacheStats.wrapTrustedOccupiedSlots(Map.of(64, Map.of(0, 2)));
         assertEquals(1, marked.size());
-        assertTrue(!marked.isEmpty());
+        assertFalse(marked.isEmpty());
         assertTrue(marked.containsKey(64));
         assertEquals(Map.of(0, 2), marked.get(64));
     }

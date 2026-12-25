@@ -4,6 +4,10 @@
 
 package com.landawn.abacus.cache;
 
+import static com.landawn.abacus.cache.OffHeapTestStores.newInMemoryStore;
+import static com.landawn.abacus.cache.OffHeapTestSupport.entriesOf;
+import static com.landawn.abacus.cache.OffHeapTestSupport.lifecycleLockOf;
+import static com.landawn.abacus.cache.OffHeapTestSupport.vacatingGateOf;
 import static org.junit.jupiter.api.Assertions.assertArrayEquals;
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
@@ -13,6 +17,7 @@ import static org.junit.jupiter.api.Assertions.assertTrue;
 
 import java.lang.reflect.Field;
 import java.util.ArrayList;
+import java.util.Arrays;
 import java.util.HashMap;
 import java.util.HashSet;
 import java.util.List;
@@ -26,9 +31,15 @@ import java.util.concurrent.Future;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.locks.ReentrantReadWriteLock;
+import java.util.function.Supplier;
+import java.util.stream.IntStream;
+import java.util.stream.Stream;
 
+import org.junit.jupiter.api.Test;
 import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.Arguments;
 import org.junit.jupiter.params.provider.EnumSource;
+import org.junit.jupiter.params.provider.MethodSource;
 
 /**
  * Randomized put/get/remove/clear traffic over both backends, mixing single-slot and multi-chunk
@@ -60,7 +71,7 @@ class OffHeapCacheRandomizedTest {
             final Map<String, byte[]> backing = new ConcurrentHashMap<>();
             // Even seeds use the default block size and odd seeds a custom one, so both layouts run.
             final int maxBlockSize = seed % 2 == 0 ? 0 : 1024 * (1 + random.nextInt(64));
-            final OffHeapStore<String> store = store(backing, new Random(seed * 31L));
+            final OffHeapStore<String> store = flakyStore(backing, new Random(seed * 31L));
             final AbstractOffHeapCache<String, byte[]> cache = backend == OffHeapBackend.UNSAFE
                     ? OffHeapCache.<String, byte[]> builder()
                             .capacityInMB(4)
@@ -132,103 +143,110 @@ class OffHeapCacheRandomizedTest {
         }
     }
 
-    /** Concurrent writers, readers, removers, and clears over a few keys, with expiry and maintenance. */
-    @ParameterizedTest
-    @EnumSource(OffHeapBackend.class)
-    void concurrentRandomTrafficNeverReturnsATornValueAndKeepsAccountingConsistent(final OffHeapBackend backend) throws Exception {
-        // The payload check below can only catch another key's value if no two keys share a payload,
-        // at any length (byte 0 holds the key's index).
+    /** Verifies that no two keys share a concurrent-test payload pattern at any length. */
+    @Test
+    void payloadPatternIsUniquePerKeyAcrossSizes() {
+        // The concurrent payload check can only catch another key's value if no two keys share a
+        // payload, at any length (byte 0 holds the key's index).
         for (final int size : new int[] { 1, 2, 16, 8192 }) {
             for (int a = 0; a < 30; a++) {
                 for (int b = a + 1; b < 30; b++) {
                     final int keyA = a;
                     final int keyB = b;
-                    assertFalse(java.util.stream.IntStream.range(0, size).allMatch(i -> payloadByte(keyA, size, i) == payloadByte(keyB, size, i)),
+                    assertFalse(IntStream.range(0, size).allMatch(i -> payloadByte(keyA, size, i) == payloadByte(keyB, size, i)),
                             () -> "keys " + keyA + " and " + keyB + " share a payload pattern at size " + size);
                 }
             }
         }
+    }
 
-        for (int round = 0; round < 3; round++) {
-            final Map<String, byte[]> backing = new ConcurrentHashMap<>();
-            final OffHeapStore<String> store = store(backing, null);
-            final long evictDelay = round == 1 ? 1 : 0;
-            final long liveTime = round == 2 ? 5 : 0;
-            final AbstractOffHeapCache<String, byte[]> cache = backend == OffHeapBackend.UNSAFE
-                    ? OffHeapCache.<String, byte[]> builder()
-                            .capacityInMB(3)
-                            .evictDelay(evictDelay)
-                            .defaultLiveTime(liveTime)
-                            .offHeapStore(store)
-                            .storeSelector((key, value, size) -> Math.floorMod(key.hashCode() + size, 4) == 0 ? 2 : 0)
-                            .testerForLoadingItemFromDiskToMemory((activity, size, readMillis) -> true)
-                            .build()
-                    : ForeignMemoryOffHeapCache.<String, byte[]> builder()
-                            .capacityInMB(3)
-                            .evictDelay(evictDelay)
-                            .defaultLiveTime(liveTime)
-                            .offHeapStore(store)
-                            .storeSelector((key, value, size) -> Math.floorMod(key.hashCode() + size, 4) == 0 ? 2 : 0)
-                            .testerForLoadingItemFromDiskToMemory((activity, size, readMillis) -> true)
-                            .build();
-            final ExecutorService pool = Executors.newFixedThreadPool(6);
+    /** Concurrent writers, readers, removers, and clears over a few keys, with expiry and maintenance. */
+    @ParameterizedTest(name = "{0}, evictDelay={1}, liveTime={2}")
+    @MethodSource("concurrentConfigs")
+    void concurrentRandomTrafficNeverReturnsATornValueAndKeepsAccountingConsistent(final OffHeapBackend backend, final long evictDelay, final long liveTime)
+            throws Exception {
+        final Map<String, byte[]> backing = new ConcurrentHashMap<>();
+        final OffHeapStore<String> store = newInMemoryStore(backing);
+        final long seedBase = (evictDelay > 0 ? 1 : liveTime > 0 ? 2 : 0) * 100L;
+        final AbstractOffHeapCache<String, byte[]> cache = backend == OffHeapBackend.UNSAFE
+                ? OffHeapCache.<String, byte[]> builder()
+                        .capacityInMB(3)
+                        .evictDelay(evictDelay)
+                        .defaultLiveTime(liveTime)
+                        .offHeapStore(store)
+                        .storeSelector((key, value, size) -> Math.floorMod(key.hashCode() + size, 4) == 0 ? 2 : 0)
+                        .testerForLoadingItemFromDiskToMemory((activity, size, readMillis) -> true)
+                        .build()
+                : ForeignMemoryOffHeapCache.<String, byte[]> builder()
+                        .capacityInMB(3)
+                        .evictDelay(evictDelay)
+                        .defaultLiveTime(liveTime)
+                        .offHeapStore(store)
+                        .storeSelector((key, value, size) -> Math.floorMod(key.hashCode() + size, 4) == 0 ? 2 : 0)
+                        .testerForLoadingItemFromDiskToMemory((activity, size, readMillis) -> true)
+                        .build();
+        final ExecutorService pool = Executors.newFixedThreadPool(6);
 
-            try {
-                final List<Future<?>> workers = new ArrayList<>();
+        try {
+            final List<Future<?>> workers = new ArrayList<>();
 
-                for (int t = 0; t < 6; t++) {
-                    final Random random = new Random(round * 100L + t);
+            for (int t = 0; t < 6; t++) {
+                final Random random = new Random(seedBase + t);
 
-                    workers.add(pool.submit(() -> {
-                        for (int op = 0; op < 1500; op++) {
-                            final int keyIndex = random.nextInt(30);
-                            final String key = "k" + keyIndex;
-                            final int action = random.nextInt(10);
+                workers.add(pool.submit(() -> {
+                    for (int op = 0; op < 1500; op++) {
+                        final int keyIndex = random.nextInt(30);
+                        final String key = "k" + keyIndex;
+                        final int action = random.nextInt(10);
 
-                            if (action < 5) {
-                                // Every byte depends on the key, the value's length, and its position,
-                                // so a torn, reordered, or other key's value shows up without a shared model.
-                                final int size = 1 + (random.nextInt(4) == 0 ? random.nextInt(300_000) : random.nextInt(9000));
-                                final byte[] value = new byte[size];
-                                for (int i = 0; i < size; i++) {
-                                    value[i] = payloadByte(keyIndex, size, i);
-                                }
-                                cache.put(key, value);
-                            } else if (action < 8) {
-                                final byte[] read = cache.getOrNull(key);
+                        if (action < 5) {
+                            // Every byte depends on the key, the value's length, and its position,
+                            // so a torn, reordered, or other key's value shows up without a shared model.
+                            final int size = 1 + (random.nextInt(4) == 0 ? random.nextInt(300_000) : random.nextInt(9000));
+                            final byte[] value = new byte[size];
+                            for (int i = 0; i < size; i++) {
+                                value[i] = payloadByte(keyIndex, size, i);
+                            }
+                            cache.put(key, value);
+                        } else if (action < 8) {
+                            final byte[] read = cache.getOrNull(key);
 
-                                if (read != null) {
-                                    for (int i = 0; i < read.length; i++) {
-                                        if (read[i] != payloadByte(keyIndex, read.length, i)) {
-                                            throw new AssertionError("torn or foreign value for " + key + " (" + read.length + " bytes, byte " + i + ")");
-                                        }
+                            if (read != null) {
+                                for (int i = 0; i < read.length; i++) {
+                                    if (read[i] != payloadByte(keyIndex, read.length, i)) {
+                                        throw new AssertionError("torn or foreign value for " + key + " (" + read.length + " bytes, byte " + i + ")");
                                     }
                                 }
-                            } else if (action < 9) {
-                                cache.remove(key);
-                            } else if (random.nextInt(50) == 0) {
-                                cache.clear();
                             }
+                        } else if (action < 9) {
+                            cache.remove(key);
+                        } else if (random.nextInt(50) == 0) {
+                            cache.clear();
                         }
+                    }
 
-                        return null;
-                    }));
-                }
-
-                for (final Future<?> worker : workers) {
-                    worker.get(60, TimeUnit.SECONDS);
-                }
-
-                assertConsistent(cache, backing);
-                cache.clear();
-                assertConsistent(cache, backing);
-                assertTrue(cache.stats().occupiedSlots().isEmpty(), () -> "segments left after clear(): " + cache.stats().occupiedSlots());
-            } finally {
-                pool.shutdownNow();
-                pool.awaitTermination(5, TimeUnit.SECONDS);
-                cache.close();
+                    return null;
+                }));
             }
+
+            for (final Future<?> worker : workers) {
+                worker.get(60, TimeUnit.SECONDS);
+            }
+
+            assertConsistent(cache, backing);
+            cache.clear();
+            assertConsistent(cache, backing);
+            assertTrue(cache.stats().occupiedSlots().isEmpty(), () -> "segments left after clear(): " + cache.stats().occupiedSlots());
+        } finally {
+            pool.shutdownNow();
+            assertTrue(pool.awaitTermination(5, TimeUnit.SECONDS));
+            cache.close();
         }
+    }
+
+    private static Stream<Arguments> concurrentConfigs() {
+        return Arrays.stream(OffHeapBackend.values())
+                .flatMap(backend -> Stream.of(Arguments.of(backend, 0L, 0L), Arguments.of(backend, 1L, 0L), Arguments.of(backend, 0L, 5L)));
     }
 
     private static int route(final String key, final byte[] value, final int size) {
@@ -251,8 +269,8 @@ class OffHeapCacheRandomizedTest {
         }
     }
 
-    /** A map-backed store; with a {@code random}, about 10% of its writes are rejected and 10% throw. */
-    private static OffHeapStore<String> store(final Map<String, byte[]> backing, final Random random) {
+    /** A map-backed store where about 10% of writes are rejected and 10% throw. */
+    private static OffHeapStore<String> flakyStore(final Map<String, byte[]> backing, final Random random) {
         return new OffHeapStore<>() {
             @Override
             public byte[] get(final String key) {
@@ -261,14 +279,12 @@ class OffHeapCacheRandomizedTest {
 
             @Override
             public boolean put(final String key, final byte[] value) {
-                if (random != null) {
-                    final int roll = random.nextInt(10);
+                final int roll = random.nextInt(10);
 
-                    if (roll == 0) {
-                        return false;
-                    } else if (roll == 1) {
-                        throw new IllegalStateException(STORE_FAILURE);
-                    }
+                if (roll == 0) {
+                    return false;
+                } else if (roll == 1) {
+                    throw new IllegalStateException(STORE_FAILURE);
                 }
 
                 backing.put(key, value);
@@ -287,19 +303,13 @@ class OffHeapCacheRandomizedTest {
      * pass runs meanwhile, compares the statistics with the entry index and the store contents.
      */
     private static void assertConsistent(final AbstractOffHeapCache<String, byte[]> cache, final Map<String, byte[]> backing) throws Exception {
-        final AtomicBoolean vacating = (AtomicBoolean) field("vacating").get(cache);
-        final long deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(20);
+        awaitNoVacatePass(cache);
 
-        while (vacating.get() && System.nanoTime() - deadline < 0) {
-            Thread.sleep(1);
-        }
-
-        final ReentrantReadWriteLock lifecycleLock = (ReentrantReadWriteLock) field("lifecycleLock").get(cache);
+        final ReentrantReadWriteLock lifecycleLock = lifecycleLockOf(cache);
         lifecycleLock.writeLock().lock();
 
         try {
-            @SuppressWarnings("unchecked")
-            final Map<String, AbstractOffHeapCache.Entry<byte[]>> entries = (Map<String, AbstractOffHeapCache.Entry<byte[]>>) field("entries").get(cache);
+            final Map<String, AbstractOffHeapCache.Entry<byte[]>> entries = entriesOf(cache);
             final OffHeapCacheStats stats = cache.stats();
             // Each dedicated segment's slot size, from the allocator's own per-segment counts.
             final Map<Integer, Integer> slotSizeOfSegment = new HashMap<>();
@@ -421,17 +431,13 @@ class OffHeapCacheRandomizedTest {
 
     /** Whether {@code key} is mapped to any entry not yet freed. */
     private static boolean isMapped(final AbstractOffHeapCache<String, byte[]> cache, final String key) throws ReflectiveOperationException {
-        @SuppressWarnings("unchecked")
-        final Map<String, AbstractOffHeapCache.Entry<byte[]>> entries = (Map<String, AbstractOffHeapCache.Entry<byte[]>>) field("entries").get(cache);
-        final AbstractOffHeapCache.Entry<byte[]> entry = entries.get(key);
+        final AbstractOffHeapCache.Entry<byte[]> entry = entriesOf(cache).get(key);
         return entry != null && !entry.freed;
     }
 
     /** Whether {@code key} currently maps to a live disk-backed entry. */
     private static boolean isOnDisk(final AbstractOffHeapCache<String, byte[]> cache, final String key) throws ReflectiveOperationException {
-        @SuppressWarnings("unchecked")
-        final Map<String, AbstractOffHeapCache.Entry<byte[]>> entries = (Map<String, AbstractOffHeapCache.Entry<byte[]>>) field("entries").get(cache);
-        final AbstractOffHeapCache.Entry<byte[]> entry = entries.get(key);
+        final AbstractOffHeapCache.Entry<byte[]> entry = entriesOf(cache).get(key);
         return entry != null && !entry.freed && !entry.isMemory();
     }
 
@@ -447,7 +453,7 @@ class OffHeapCacheRandomizedTest {
      * @return the eviction count now
      */
     private static long reconcile(final AbstractOffHeapCache<String, byte[]> cache, final Map<String, Stored> model, final long evictionsSeen,
-            final java.util.function.Supplier<String> where) throws Exception {
+            final Supplier<String> where) throws Exception {
         awaitNoVacatePass(cache);
 
         final long evictions = cache.stats().evictionCount();
@@ -463,8 +469,7 @@ class OffHeapCacheRandomizedTest {
         assertEquals(evictions - evictionsSeen, lost.size(), () -> where.get() + ": mappings lost " + lost + " do not match the evictions counted");
         lost.forEach(model::remove);
 
-        @SuppressWarnings("unchecked")
-        final Map<String, AbstractOffHeapCache.Entry<byte[]>> entries = (Map<String, AbstractOffHeapCache.Entry<byte[]>>) field("entries").get(cache);
+        final Map<String, AbstractOffHeapCache.Entry<byte[]>> entries = entriesOf(cache);
         for (final String key : entries.keySet()) {
             assertTrue(!isMapped(cache, key) || model.containsKey(key), () -> where.get() + ": " + key + " is mapped but was never stored");
         }
@@ -473,12 +478,14 @@ class OffHeapCacheRandomizedTest {
     }
 
     private static void awaitNoVacatePass(final AbstractOffHeapCache<String, byte[]> cache) throws Exception {
-        final AtomicBoolean vacating = (AtomicBoolean) field("vacating").get(cache);
+        final AtomicBoolean vacating = vacatingGateOf(cache);
         final long deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(20);
 
         while (vacating.get() && System.nanoTime() - deadline < 0) {
             Thread.sleep(1);
         }
+
+        assertFalse(vacating.get(), "vacate pass did not finish within timeout");
     }
 
     private static long occupiedMemoryOf(final int size, final int maxBlockSize) {

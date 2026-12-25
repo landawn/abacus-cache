@@ -9,21 +9,24 @@ import static org.junit.jupiter.api.Assertions.assertDoesNotThrow;
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertNotNull;
+import static org.junit.jupiter.api.Assertions.assertNull;
 import static org.junit.jupiter.api.Assertions.assertSame;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
+import static org.mockito.ArgumentMatchers.any;
+import static org.mockito.Mockito.doThrow;
+import static org.mockito.Mockito.mock;
+import static org.mockito.Mockito.verify;
 
 import java.lang.foreign.Arena;
 import java.lang.reflect.Field;
 import java.nio.ByteBuffer;
 import java.nio.charset.StandardCharsets;
-import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicInteger;
 
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.ValueSource;
-import org.mockito.ArgumentMatchers;
 import org.mockito.MockedStatic;
 import org.mockito.Mockito;
 
@@ -44,32 +47,11 @@ class ForeignMemoryOffHeapCacheTest {
         // a shutdown hook through Runtime too.
         assertNotNull(AbstractOffHeapCache.SCHEDULED_EXECUTOR);
 
-        final Runtime runtime = Mockito.mock(Runtime.class);
+        final Runtime runtime = mock(Runtime.class);
         final IllegalStateException shutdownFailure = new IllegalStateException("JVM shutting down");
-        Mockito.doThrow(shutdownFailure).when(runtime).addShutdownHook(ArgumentMatchers.any(Thread.class));
+        doThrow(shutdownFailure).when(runtime).addShutdownHook(any(Thread.class));
 
-        final AtomicBoolean storeClosed = new AtomicBoolean();
-        final OffHeapStore<String> store = new OffHeapStore<>() {
-            @Override
-            public byte[] get(final String key) {
-                return null;
-            }
-
-            @Override
-            public boolean put(final String key, final byte[] value) {
-                return false;
-            }
-
-            @Override
-            public boolean remove(final String key) {
-                return false;
-            }
-
-            @Override
-            public void close() {
-                storeClosed.set(true);
-            }
-        };
+        final OffHeapStore<String> store = mock(OffHeapStore.class);
 
         final Arena arena = Arena.ofShared();
 
@@ -84,7 +66,7 @@ class ForeignMemoryOffHeapCacheTest {
             assertSame(shutdownFailure, thrown);
             assertEquals(0, thrown.getSuppressed().length);
             assertFalse(arena.scope().isAlive(), "the arena allocated before the failure must be closed");
-            assertTrue(storeClosed.get());
+            verify(store).close();
         } finally {
             if (arena.scope().isAlive()) {
                 arena.close();
@@ -105,42 +87,6 @@ class ForeignMemoryOffHeapCacheTest {
         final OutOfMemoryError oom = assertThrows(OutOfMemoryError.class, () -> uninitialized.allocate(Long.MAX_VALUE));
         assertEquals(0, oom.getSuppressed().length);
         assertThrows(IllegalArgumentException.class, () -> uninitialized.allocate(-1L));
-    }
-
-    /**
-     * Re-invoking {@link ForeignMemoryOffHeapCache#allocate(long)} on an already-allocated cache
-     * must fail fast with {@link IllegalStateException} rather than leaking the live {@link Arena}.
-     */
-    @Test
-    void allocateOnAlreadyAllocatedCacheThrowsIllegalStateExceptionAndPreservesLiveSegment() {
-        final ForeignMemoryOffHeapCache<String, byte[]> cache = ForeignMemoryOffHeapCache.<String, byte[]> builder().capacityInMB(1).build();
-
-        try {
-            final byte[] value = { 1, 2, 3 };
-            assertTrue(cache.put("k", value));
-
-            assertThrows(IllegalStateException.class, () -> cache.allocate(64L));
-            assertThrows(IllegalStateException.class, () -> cache.allocate(Long.MAX_VALUE));
-
-            assertArrayEquals(value, cache.getOrNull("k"));
-            assertTrue(cache.put("k2", new byte[] { 4, 5 }));
-            assertArrayEquals(new byte[] { 4, 5 }, cache.getOrNull("k2"));
-        } finally {
-            cache.close();
-        }
-    }
-
-    /**
-     * A capacity of {@code Integer.MAX_VALUE} MB (~2 PB) is impossible to satisfy, so construction
-     * must fail with {@link OutOfMemoryError} rather than return a half-built cache. (It fails while
-     * sizing the base-class segment table, before {@code allocate()} is reached; the arena-cleanup
-     * branch of {@code allocate()} itself is covered by
-     * {@link #allocateDirectFailureRethrowsWithoutLeakingArena()} and
-     * {@link #allocationFailureRetainsItsIdentityWhenArenaCleanupAlsoFails(boolean)}.)
-     */
-    @Test
-    void impossibleCapacityFailsConstructionWithOutOfMemoryError() {
-        assertThrows(OutOfMemoryError.class, () -> new ForeignMemoryOffHeapCache<String, byte[]>(Integer.MAX_VALUE));
     }
 
     @ParameterizedTest
@@ -193,44 +139,6 @@ class ForeignMemoryOffHeapCacheTest {
     }
 
     // Native copies
-
-    /**
-     * Documented copy-hook contract, shared with the {@code Unsafe} variant: every copy is bounds-checked
-     * against the arena's segment and the heap array, failing with {@link IndexOutOfBoundsException}
-     * without touching memory, and any access after {@code close()} fails with
-     * {@link IllegalStateException} instead of reading released memory.
-     */
-    @Test
-    void copyHooksRejectOutOfRangeAccessAndUseAfterClose() {
-        final ForeignMemoryOffHeapCache<String, byte[]> cache = ForeignMemoryOffHeapCache.<String, byte[]> builder().capacityInMB(1).build();
-        final long base = cache.baseAddress;
-        final long end = base + cache.capacityInBytes;
-
-        try {
-            cache.copyToMemory(end - 1, new byte[] { 7 }, 0, 1);
-
-            assertThrows(IndexOutOfBoundsException.class, () -> cache.copyToMemory(end - 1, new byte[2], 0, 2));
-            assertThrows(IndexOutOfBoundsException.class, () -> cache.copyFromMemory(end - 1, new byte[2], 0, 2));
-            assertThrows(IndexOutOfBoundsException.class, () -> cache.copyToMemory(base - 1, new byte[1], 0, 1));
-            assertThrows(IndexOutOfBoundsException.class, () -> cache.copyFromMemory(base - 1, new byte[1], 0, 1));
-            assertThrows(IndexOutOfBoundsException.class, () -> cache.copyToMemory(base, new byte[1], 0, -1));
-            assertThrows(IndexOutOfBoundsException.class, () -> cache.copyFromMemory(base, new byte[1], 0, -1));
-            assertThrows(IndexOutOfBoundsException.class, () -> cache.copyToMemory(base, new byte[1], 1, 1));
-            assertThrows(IndexOutOfBoundsException.class, () -> cache.copyFromMemory(base, new byte[1], -1, 1));
-
-            final byte[] last = new byte[1];
-            cache.copyFromMemory(end - 1, last, 0, 1);
-            assertArrayEquals(new byte[] { 7 }, last, "rejected copies must not have written anything");
-        } finally {
-            cache.close();
-        }
-
-        assertThrows(IllegalStateException.class, () -> cache.copyFromMemory(base, new byte[1], 0, 1));
-        assertThrows(IllegalStateException.class, () -> cache.copyToMemory(base, new byte[1], 0, 1));
-        // Bounds are checked before the arena's liveness, the precedence OffHeapCache shares.
-        assertThrows(IndexOutOfBoundsException.class, () -> cache.copyFromMemory(end, new byte[1], 0, 1));
-        assertThrows(IndexOutOfBoundsException.class, () -> cache.copyToMemory(end, new byte[1], 0, 1));
-    }
 
     @Test
     void directBuffersRespectTheSubclassCopyHook() {
@@ -317,7 +225,7 @@ class ForeignMemoryOffHeapCacheTest {
     // Builder
 
     @Test
-    void builderExplicitSettersAndGettersConfigureCacheCleanly() {
+    void builderSettersAndGettersConfigureCache() {
         final ForeignMemoryOffHeapCache.Builder<String, byte[]> builder = ForeignMemoryOffHeapCache.<String, byte[]> builder()
                 .capacityInMB(1)
                 .maxBlockSizeInBytes(4096)
@@ -334,8 +242,8 @@ class ForeignMemoryOffHeapCacheTest {
         assertEquals(120_000L, builder.defaultLiveTime());
         assertEquals(60_000L, builder.defaultMaxIdleTime());
         assertEquals(0.25f, builder.vacatingFactor());
-        assertEquals(null, builder.offHeapStore());
-        assertEquals(false, builder.statsTimeOnDisk());
+        assertNull(builder.offHeapStore());
+        assertFalse(builder.statsTimeOnDisk());
 
         final ForeignMemoryOffHeapCache<String, byte[]> cache = builder.build();
         try {

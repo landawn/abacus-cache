@@ -188,6 +188,64 @@ class OffHeapCacheInitializationTest {
 
     // Scheduling and lifecycle
 
+    /** A store that shares the rejecting executor can throw the very exception that scheduling then throws. */
+    @Test
+    @SuppressWarnings("unchecked")
+    void sharedStoreAndSchedulingFailureIsNotSuppressedOnItself() throws Exception {
+        final RejectedExecutionException rejected = new RejectedExecutionException("shared executor is full");
+        final OffHeapStore<String> store = Mockito.mock();
+        Mockito.when(store.put(any(), any())).thenThrow(rejected);
+        try (MockedConstruction<AsyncExecutor> executors = mockConstruction(AsyncExecutor.class);
+             IsolatedOffHeapClasses classes = new IsolatedOffHeapClasses()) {
+            final Cache<String, Object> cache = classes.newCacheWithStore(store);
+            try {
+                final AsyncExecutor executor = executors.constructed().getFirst();
+                Mockito.doThrow(rejected).when(executor).execute(any(Throwables.Runnable.class));
+                assertTrue(cache.put("occupant", new byte[1024 * 1024]));
+                assertSame(rejected, assertThrows(RejectedExecutionException.class, () -> cache.put("spill", new byte[1])));
+                Mockito.verify(executor).execute(any(Throwables.Runnable.class));
+                assertEquals(0, rejected.getSuppressed().length);
+            } finally {
+                cache.close();
+            }
+        }
+    }
+
+    @Test
+    @SuppressWarnings("unchecked")
+    void repeatedStoreAndSchedulingFailuresRetainOneRejectionAndAllowRetry() throws Exception {
+        final IllegalStateException unavailable = new IllegalStateException("store unavailable");
+        final OffHeapStore<String> store = Mockito.mock();
+        Mockito.when(store.put(any(), any())).thenThrow(unavailable);
+        try (MockedConstruction<AsyncExecutor> executors = mockConstruction(AsyncExecutor.class);
+             IsolatedOffHeapClasses classes = new IsolatedOffHeapClasses()) {
+            final Cache<String, Object> cache = classes.newCacheWithStore(store);
+            try {
+                final AsyncExecutor executor = executors.constructed().getFirst();
+                final AtomicInteger attempts = new AtomicInteger();
+                doAnswer(call -> {
+                    throw new RejectedExecutionException("rejected attempt " + attempts.incrementAndGet());
+                }).when(executor).execute(any(Throwables.Runnable.class));
+                assertTrue(cache.put("occupant", new byte[1024 * 1024]));
+                for (int i = 0; i < 10; i++) {
+                    assertSame(unavailable, assertThrows(IllegalStateException.class, () -> cache.put("spill", new byte[1])));
+                    assertFalse(classes.vacating(cache).get());
+                }
+                assertEquals(10, attempts.get());
+                assertEquals(1, unavailable.getSuppressed().length);
+                assertEquals("rejected attempt 1", unavailable.getSuppressed()[0].getMessage());
+                doAnswer(call -> {
+                    call.<Throwables.Runnable<?>> getArgument(0).run();
+                    return null;
+                }).when(executor).execute(any(Throwables.Runnable.class));
+                assertSame(unavailable, assertThrows(IllegalStateException.class, () -> cache.put("spill", new byte[1])));
+                assertTrue(cache.put("spill", new byte[1]));
+            } finally {
+                cache.close();
+            }
+        }
+    }
+
     @Test
     @SuppressWarnings("unchecked")
     void pendingVacationIsSingleFlightAndSafeAfterClose() throws Exception {
@@ -233,72 +291,6 @@ class OffHeapCacheInitializationTest {
                 assertTrue(tasks.isEmpty());
                 assertFalse(classes.vacating(cache).get());
                 assertEquals(1, cache.size());
-            } finally {
-                cache.close();
-            }
-        }
-    }
-
-    /** A store that shares the rejecting executor can throw the very exception that scheduling then throws. */
-    @Test
-    @SuppressWarnings("unchecked")
-    void sharedStoreAndSchedulingFailureIsNotSuppressedOnItself() throws Exception {
-        final RejectedExecutionException rejected = new RejectedExecutionException("shared executor is full");
-        final OffHeapStore<String> store = Mockito.mock();
-        Mockito.when(store.put(any(), any())).thenThrow(rejected);
-        try (MockedConstruction<AsyncExecutor> executors = mockConstruction(AsyncExecutor.class);
-             IsolatedOffHeapClasses classes = new IsolatedOffHeapClasses()) {
-            final Object builder = classes.type("OffHeapCache").getMethod("builder").invoke(null);
-            builder.getClass().getMethod("capacityInMB", int.class).invoke(builder, 1);
-            builder.getClass().getMethod("evictDelay", long.class).invoke(builder, 0L);
-            builder.getClass().getMethod("offHeapStore", OffHeapStore.class).invoke(builder, store);
-            final Cache<String, Object> cache = (Cache<String, Object>) builder.getClass().getMethod("build").invoke(builder);
-            try {
-                final AsyncExecutor executor = executors.constructed().getFirst();
-                Mockito.doThrow(rejected).when(executor).execute(any(Throwables.Runnable.class));
-                assertTrue(cache.put("occupant", new byte[1024 * 1024]));
-                assertSame(rejected, assertThrows(RejectedExecutionException.class, () -> cache.put("spill", new byte[1])));
-                Mockito.verify(executor).execute(any(Throwables.Runnable.class));
-                assertEquals(0, rejected.getSuppressed().length);
-            } finally {
-                cache.close();
-            }
-        }
-    }
-
-    @Test
-    @SuppressWarnings("unchecked")
-    void repeatedStoreAndSchedulingFailuresRetainOneRejectionAndAllowRetry() throws Exception {
-        final IllegalStateException unavailable = new IllegalStateException("store unavailable");
-        final OffHeapStore<String> store = Mockito.mock();
-        Mockito.when(store.put(any(), any())).thenThrow(unavailable);
-        try (MockedConstruction<AsyncExecutor> executors = mockConstruction(AsyncExecutor.class);
-             IsolatedOffHeapClasses classes = new IsolatedOffHeapClasses()) {
-            final Object builder = classes.type("OffHeapCache").getMethod("builder").invoke(null);
-            builder.getClass().getMethod("capacityInMB", int.class).invoke(builder, 1);
-            builder.getClass().getMethod("evictDelay", long.class).invoke(builder, 0L);
-            builder.getClass().getMethod("offHeapStore", OffHeapStore.class).invoke(builder, store);
-            final Cache<String, Object> cache = (Cache<String, Object>) builder.getClass().getMethod("build").invoke(builder);
-            try {
-                final AsyncExecutor executor = executors.constructed().getFirst();
-                final AtomicInteger attempts = new AtomicInteger();
-                doAnswer(call -> {
-                    throw new RejectedExecutionException("rejected attempt " + attempts.incrementAndGet());
-                }).when(executor).execute(any(Throwables.Runnable.class));
-                assertTrue(cache.put("occupant", new byte[1024 * 1024]));
-                for (int i = 0; i < 10; i++) {
-                    assertSame(unavailable, assertThrows(IllegalStateException.class, () -> cache.put("spill", new byte[1])));
-                    assertFalse(classes.vacating(cache).get());
-                }
-                assertEquals(10, attempts.get());
-                assertEquals(1, unavailable.getSuppressed().length);
-                assertEquals("rejected attempt 1", unavailable.getSuppressed()[0].getMessage());
-                doAnswer(call -> {
-                    call.<Throwables.Runnable<?>> getArgument(0).run();
-                    return null;
-                }).when(executor).execute(any(Throwables.Runnable.class));
-                assertSame(unavailable, assertThrows(IllegalStateException.class, () -> cache.put("spill", new byte[1])));
-                assertTrue(cache.put("spill", new byte[1]));
             } finally {
                 cache.close();
             }

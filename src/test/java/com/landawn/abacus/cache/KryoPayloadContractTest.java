@@ -29,25 +29,15 @@ class KryoPayloadContractTest {
 
     @ParameterizedTest
     @ValueSource(strings = { "6", "9", "64", "99", "9223372036854775807", "1", "-5", "42" })
-    void redisReadsRejectForeignCounters(final String counter) {
-        assertRedisReadsReject("jredis-review:counter", counter);
-    }
-
-    @ParameterizedTest
-    @MethodSource("foreignText")
-    void redisReadsRejectForeignText(final String text) {
-        assertRedisReadsReject("foreign", text);
-    }
-
-    @ParameterizedTest
-    @ValueSource(strings = { "6", "9", "64", "99", "1", "42" })
-    void memcachedRejectsForeignCounters(final String counter) {
+    void redisAndMemcachedRejectForeignCounters(final String counter) {
+        assertRedisReadsReject("foreign:counter", counter);
         assertMemcachedRejects(counter);
     }
 
     @ParameterizedTest
     @MethodSource("foreignText")
-    void memcachedRejectsForeignText(final String text) {
+    void redisAndMemcachedRejectForeignText(final String text) {
+        assertRedisReadsReject("foreign", text);
         assertMemcachedRejects(text);
     }
 

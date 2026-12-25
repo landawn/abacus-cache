@@ -33,7 +33,7 @@ import net.spy.memcached.FailureMode;
 
 class DistributedCacheIT {
 
-    private static final String SERVER_URL = com.landawn.abacus.cache.MemcachedTestSupport.serverUrl();
+    private static final String SERVER_URL = MemcachedTestSupport.serverUrl();
 
     /** Long-lived client used only to flush the servers between tests. */
     private static SpyMemcached<String> flushClient;
@@ -180,11 +180,11 @@ class DistributedCacheIT {
     // Removals
 
     @Test
-    void clearRemovesEntries() {
+    void removeDeletesEntry() {
         final DistributedCache<String, String> cache = new DistributedCache<>(newClient());
         try {
-            cache.put("k", "v", 0, 0);
-            cache.clear();
+            cache.put("k", "v", 60_000, 0);
+            cache.remove("k");
             assertNull(cache.getOrNull("k"));
         } finally {
             cache.close();
@@ -192,11 +192,11 @@ class DistributedCacheIT {
     }
 
     @Test
-    void removeDeletesEntry() {
+    void clearRemovesEntries() {
         final DistributedCache<String, String> cache = new DistributedCache<>(newClient());
         try {
-            cache.put("k", "v", 60_000, 0);
-            cache.remove("k");
+            cache.put("k", "v", 0, 0);
+            cache.clear();
             assertNull(cache.getOrNull("k"));
         } finally {
             cache.close();
@@ -259,22 +259,26 @@ class DistributedCacheIT {
             final ExecutorService pool = Executors.newFixedThreadPool(threadCount);
             final CountDownLatch start = new CountDownLatch(1);
             final List<Future<?>> futures = new ArrayList<>();
+            try {
+                for (int t = 0; t < threadCount; t++) {
+                    futures.add(pool.submit(() -> {
+                        assertTrue(start.await(10, TimeUnit.SECONDS));
+                        for (int i = 0; i < 2000; i++) {
+                            cache.getOrNull("k");
+                        }
+                        return null;
+                    }));
+                }
 
-            for (int t = 0; t < threadCount; t++) {
-                futures.add(pool.submit(() -> {
-                    assertTrue(start.await(10, TimeUnit.SECONDS));
-                    for (int i = 0; i < 2000; i++) {
-                        cache.getOrNull("k");
-                    }
-                    return null;
-                }));
+                start.countDown();
+                for (final Future<?> f : futures) {
+                    f.get();
+                }
+            } finally {
+                start.countDown();
+                pool.shutdownNow();
+                pool.awaitTermination(5, TimeUnit.SECONDS);
             }
-
-            start.countDown();
-            for (final Future<?> f : futures) {
-                f.get();
-            }
-            pool.shutdown();
 
             assertEquals(cap, failedCounter(cache), "failure counter must be capped at maxFailuresBeforeCircuitOpen under concurrency");
         } finally {

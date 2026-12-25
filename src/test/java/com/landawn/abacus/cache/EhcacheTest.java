@@ -7,14 +7,17 @@ package com.landawn.abacus.cache;
 import static com.landawn.abacus.cache.CacheAdapterFixtures.newUnderlyingCache;
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
+import static org.junit.jupiter.api.Assertions.assertNotNull;
 import static org.junit.jupiter.api.Assertions.assertNull;
 import static org.junit.jupiter.api.Assertions.assertSame;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 import static org.mockito.Mockito.mock;
+import static org.mockito.Mockito.never;
 import static org.mockito.Mockito.verify;
 import static org.mockito.Mockito.when;
 
+import java.lang.reflect.Field;
 import java.time.Duration;
 import java.util.ArrayList;
 import java.util.Arrays;
@@ -25,6 +28,7 @@ import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.Set;
+import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.CopyOnWriteArrayList;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.ExecutionException;
@@ -32,10 +36,13 @@ import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicLong;
 
 import org.ehcache.CacheManager;
+import org.ehcache.Status;
+import org.ehcache.UserManagedCache;
 import org.ehcache.config.builders.CacheConfigurationBuilder;
 import org.ehcache.config.builders.CacheManagerBuilder;
 import org.ehcache.config.builders.ExpiryPolicyBuilder;
 import org.ehcache.config.builders.ResourcePoolsBuilder;
+import org.ehcache.config.builders.UserManagedCacheBuilder;
 import org.ehcache.config.builders.WriteBehindConfigurationBuilder;
 import org.ehcache.config.units.MemoryUnit;
 import org.ehcache.impl.internal.TimeSourceConfiguration;
@@ -47,6 +54,7 @@ import org.junit.jupiter.api.Test;
 import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.ValueSource;
 import org.mockito.ArgumentMatchers;
+import org.mockito.Mockito;
 
 class EhcacheTest {
 
@@ -57,18 +65,41 @@ class EhcacheTest {
         assertThrows(IllegalArgumentException.class, () -> new Ehcache<String, String>(null));
     }
 
+    @Test
+    void constructorsDisablePerEntryDefaultExpirationLimits() {
+        try (CacheManager manager = CacheManagerBuilder.newCacheManagerBuilder().build(true)) {
+            final Ehcache<String, String> managed = new Ehcache<>(newUnderlyingCache(manager));
+            try {
+                assertEquals(0L, managed.defaultLiveTime);
+                assertEquals(0L, managed.defaultMaxIdleTime);
+            } finally {
+                managed.close();
+            }
+        }
+
+        final UserManagedCache<String, String> standalone = UserManagedCacheBuilder.newUserManagedCacheBuilder(String.class, String.class).build(true);
+        final Ehcache<String, String> owned = new Ehcache<>(standalone, true);
+        try {
+            assertEquals(0L, owned.defaultLiveTime);
+            assertEquals(0L, owned.defaultMaxIdleTime);
+        } finally {
+            owned.close();
+        }
+    }
+
     // getOrNull and read-through loading
 
     @Test
     void getOrNullReturnsTheStoredValueOrNullOnAMiss() {
-        final CacheManager cm = CacheManagerBuilder.newCacheManagerBuilder().build(true);
-        try {
+        try (CacheManager cm = CacheManagerBuilder.newCacheManagerBuilder().build(true)) {
             final Ehcache<String, String> wrapper = new Ehcache<>(newUnderlyingCache(cm));
-            wrapper.put("k", "v", 0, 0);
-            assertEquals("v", wrapper.getOrNull("k"));
-            assertNull(wrapper.getOrNull("missing"));
-        } finally {
-            cm.close();
+            try {
+                wrapper.put("k", "v", 0, 0);
+                assertEquals("v", wrapper.getOrNull("k"));
+                assertNull(wrapper.getOrNull("missing"));
+            } finally {
+                wrapper.close();
+            }
         }
     }
 
@@ -135,41 +166,24 @@ class EhcacheTest {
                 return tooLarge;
             }
         };
-        final CacheManager manager = CacheManagerBuilder.newCacheManagerBuilder().build(true);
-        try {
+        try (CacheManager manager = CacheManagerBuilder.newCacheManagerBuilder().build(true)) {
             final Ehcache<String, String> wrapper = new Ehcache<>(manager.createCache("small",
                     CacheConfigurationBuilder
                             .newCacheConfigurationBuilder(String.class, String.class, ResourcePoolsBuilder.newResourcePoolsBuilder().offheap(1, MemoryUnit.MB))
                             .withLoaderWriter(writer)));
+            try {
+                assertEquals(tooLarge, wrapper.getOrNull("read"));
+                assertEquals("delete read", writer.calls.getLast());
 
-            assertEquals(tooLarge, wrapper.getOrNull("read"));
-            assertEquals("delete read", writer.calls.getLast());
-
-            assertTrue(wrapper.put("written", tooLarge));
-            assertEquals("delete written", writer.calls.getLast());
-        } finally {
-            manager.close();
+                assertTrue(wrapper.put("written", tooLarge));
+                assertEquals("delete written", writer.calls.getLast());
+            } finally {
+                wrapper.close();
+            }
         }
     }
 
     // put and runtime type checks
-
-    /**
-     * Null values are now rejected up-front with {@link IllegalArgumentException} (consistent with the
-     * null-key contract), rather than surfacing as an unrelated {@code NullPointerException} from the
-     * underlying Ehcache. Applies to both {@code put} and {@code putIfAbsent}.
-     */
-    @Test
-    void putAndPutIfAbsentRejectNullValues() {
-        final CacheManager cm = CacheManagerBuilder.newCacheManagerBuilder().build(true);
-        try {
-            final Ehcache<String, String> wrapper = new Ehcache<>(newUnderlyingCache(cm));
-            assertThrows(IllegalArgumentException.class, () -> wrapper.put("k", null, 0, 0));
-            assertThrows(IllegalArgumentException.class, () -> wrapper.putIfAbsent("k", null));
-        } finally {
-            cm.close();
-        }
-    }
 
     /** Pins the documented ClassCastException for a key or value that does not match the configured types. */
     @Test
@@ -177,13 +191,16 @@ class EhcacheTest {
     void mismatchedKeyOrValueTypeIsRejectedWithClassCastException() {
         try (CacheManager manager = CacheManagerBuilder.newCacheManagerBuilder().build(true)) {
             final Ehcache raw = new Ehcache(manager.createCache("typed", heapConfig()));
-
-            assertThrows(ClassCastException.class, () -> raw.put(1, "v", 0, 0));
-            assertThrows(ClassCastException.class, () -> raw.put("k", 1, 0, 0));
-            assertThrows(ClassCastException.class, () -> raw.getOrNull(1));
-            assertThrows(ClassCastException.class, () -> raw.containsKey(1));
-            assertThrows(ClassCastException.class, () -> raw.remove(1));
-            assertNull(raw.getOrNull("k"), "a rejected write stores nothing");
+            try {
+                assertThrows(ClassCastException.class, () -> raw.put(1, "v", 0, 0));
+                assertThrows(ClassCastException.class, () -> raw.put("k", 1, 0, 0));
+                assertThrows(ClassCastException.class, () -> raw.getOrNull(1));
+                assertThrows(ClassCastException.class, () -> raw.containsKey(1));
+                assertThrows(ClassCastException.class, () -> raw.remove(1));
+                assertNull(raw.getOrNull("k"), "a rejected write stores nothing");
+            } finally {
+                raw.close();
+            }
         }
     }
 
@@ -210,7 +227,7 @@ class EhcacheTest {
     void missingEntryWriterFailureReachesTheCallerAndAsyncFuture() throws Exception {
         final CacheLoaderWriter<String, String> writer = mock(CacheLoaderWriter.class);
         final Exception failure = new Exception("delete failed");
-        org.mockito.Mockito.doThrow(failure).when(writer).delete("missing");
+        Mockito.doThrow(failure).when(writer).delete("missing");
         try (CacheManager manager = CacheManagerBuilder.newCacheManagerBuilder().build(true)) {
             final Ehcache<String, String> wrapper = new Ehcache<>(manager.createCache("deleteFailure", heapConfig().withLoaderWriter(writer)));
             try {
@@ -220,7 +237,7 @@ class EhcacheTest {
                 final ExecutionException asyncFailure = assertThrows(ExecutionException.class, () -> removal.get(5, TimeUnit.SECONDS));
                 assertTrue(asyncFailure.getCause() instanceof CacheWritingException);
                 assertSame(failure, asyncFailure.getCause().getCause());
-                verify(writer, org.mockito.Mockito.times(2)).delete("missing");
+                verify(writer, Mockito.times(2)).delete("missing");
             } finally {
                 wrapper.close();
             }
@@ -263,25 +280,39 @@ class EhcacheTest {
 
     @Test
     void putIfAbsentReturnsAndRetainsTheFirstValue() {
-        final CacheManager cm = CacheManagerBuilder.newCacheManagerBuilder().build(true);
-        try {
+        try (CacheManager cm = CacheManagerBuilder.newCacheManagerBuilder().build(true)) {
             final Ehcache<String, String> wrapper = new Ehcache<>(newUnderlyingCache(cm));
-            assertNull(wrapper.putIfAbsent("k", "v1"));
-            assertEquals("v1", wrapper.putIfAbsent("k", "v2"));
-            assertEquals("v1", wrapper.getOrNull("k"));
-        } finally {
-            cm.close();
+            try {
+                assertNull(wrapper.putIfAbsent("k", "v1"));
+                assertEquals("v1", wrapper.putIfAbsent("k", "v2"));
+                assertEquals("v1", wrapper.getOrNull("k"));
+            } finally {
+                wrapper.close();
+            }
         }
     }
 
     @Test
     void putIfAbsentRejectsANullKey() {
-        final CacheManager cm = CacheManagerBuilder.newCacheManagerBuilder().build(true);
-        try {
+        try (CacheManager cm = CacheManagerBuilder.newCacheManagerBuilder().build(true)) {
             final Ehcache<String, String> wrapper = new Ehcache<>(newUnderlyingCache(cm));
-            assertThrows(IllegalArgumentException.class, () -> wrapper.putIfAbsent(null, "v"));
-        } finally {
-            cm.close();
+            try {
+                assertThrows(IllegalArgumentException.class, () -> wrapper.putIfAbsent(null, "v"));
+            } finally {
+                wrapper.close();
+            }
+        }
+    }
+
+    @Test
+    void putIfAbsentRejectsNullValue() {
+        try (CacheManager cm = CacheManagerBuilder.newCacheManagerBuilder().build(true)) {
+            final Ehcache<String, String> wrapper = new Ehcache<>(newUnderlyingCache(cm));
+            try {
+                assertThrows(IllegalArgumentException.class, () -> wrapper.putIfAbsent("k", null));
+            } finally {
+                wrapper.close();
+            }
         }
     }
 
@@ -304,20 +335,48 @@ class EhcacheTest {
     /** A zero creation expiry makes putIfAbsent report "no previous mapping" without retaining the value. */
     @Test
     void putIfAbsentZeroCreationExpiryReturnsNullWithoutStoring() {
-        final CacheManager cm = CacheManagerBuilder.newCacheManagerBuilder().build(true);
-        try {
+        try (CacheManager cm = CacheManagerBuilder.newCacheManagerBuilder().build(true)) {
             final org.ehcache.Cache<String, String> underlying = cm.createCache("zeroExpiry",
                     CacheConfigurationBuilder.newCacheConfigurationBuilder(String.class, String.class, ResourcePoolsBuilder.heap(10))
-                            .withExpiry(org.ehcache.config.builders.ExpiryPolicyBuilder.timeToLiveExpiration(java.time.Duration.ZERO)));
+                            .withExpiry(ExpiryPolicyBuilder.timeToLiveExpiration(Duration.ZERO)));
             final Ehcache<String, String> wrapper = new Ehcache<>(underlying);
-            assertNull(wrapper.putIfAbsent("k", "v"));
-            assertNull(wrapper.getOrNull("k"));
-        } finally {
-            cm.close();
+            try {
+                assertNull(wrapper.putIfAbsent("k", "v"));
+                assertNull(wrapper.getOrNull("k"));
+            } finally {
+                wrapper.close();
+            }
         }
     }
 
     // Conditional removal and replacement
+
+    @Test
+    void conditionalRemoveAndReplaceUpdateMatchingValuesAndRejectNullArguments() {
+        try (CacheManager manager = CacheManagerBuilder.newCacheManagerBuilder().build(true)) {
+            final Ehcache<String, String> wrapper = new Ehcache<>(newUnderlyingCache(manager));
+            try {
+                assertNull(wrapper.replace("a", "1"));
+                wrapper.put("a", "1");
+                assertEquals("1", wrapper.replace("a", "2"));
+                assertFalse(wrapper.replace("a", "wrong", "3"));
+                assertTrue(wrapper.replace("a", "2", "3"));
+                assertFalse(wrapper.remove("a", "wrong"));
+                assertTrue(wrapper.remove("a", "3"));
+                assertNull(wrapper.getOrNull("a"));
+
+                assertThrows(IllegalArgumentException.class, () -> wrapper.remove(null, "1"));
+                assertThrows(IllegalArgumentException.class, () -> wrapper.remove("a", null));
+                assertThrows(IllegalArgumentException.class, () -> wrapper.replace(null, "1"));
+                assertThrows(IllegalArgumentException.class, () -> wrapper.replace("a", null));
+                assertThrows(IllegalArgumentException.class, () -> wrapper.replace(null, "1", "2"));
+                assertThrows(IllegalArgumentException.class, () -> wrapper.replace("a", null, "2"));
+                assertThrows(IllegalArgumentException.class, () -> wrapper.replace("a", "1", null));
+            } finally {
+                wrapper.close();
+            }
+        }
+    }
 
     @Test
     void conditionalOperationsCanLoadMissingKeysBeforeComparingOrWriting() {
@@ -344,20 +403,21 @@ class EhcacheTest {
 
     @Test
     void getAllReturnsBothStoredValues() {
-        final CacheManager cm = CacheManagerBuilder.newCacheManagerBuilder().build(true);
-        try {
+        try (CacheManager cm = CacheManagerBuilder.newCacheManagerBuilder().build(true)) {
             final Ehcache<String, String> wrapper = new Ehcache<>(newUnderlyingCache(cm));
-            wrapper.put("a", "1", 0, 0);
-            wrapper.put("b", "2", 0, 0);
+            try {
+                wrapper.put("a", "1", 0, 0);
+                wrapper.put("b", "2", 0, 0);
 
-            final Set<String> keys = new HashSet<>();
-            keys.add("a");
-            keys.add("b");
-            final Map<String, String> got = wrapper.getAll(keys);
-            assertEquals("1", got.get("a"));
-            assertEquals("2", got.get("b"));
-        } finally {
-            cm.close();
+                final Set<String> keys = new HashSet<>();
+                keys.add("a");
+                keys.add("b");
+                final Map<String, String> got = wrapper.getAll(keys);
+                assertEquals("1", got.get("a"));
+                assertEquals("2", got.get("b"));
+            } finally {
+                wrapper.close();
+            }
         }
     }
 
@@ -367,47 +427,50 @@ class EhcacheTest {
      */
     @Test
     void getAllAbsentKeyMappedToNull() {
-        final CacheManager cm = CacheManagerBuilder.newCacheManagerBuilder().build(true);
-        try {
+        try (CacheManager cm = CacheManagerBuilder.newCacheManagerBuilder().build(true)) {
             final Ehcache<String, String> wrapper = new Ehcache<>(newUnderlyingCache(cm));
-            wrapper.put("present", "1", 0, 0);
+            try {
+                wrapper.put("present", "1", 0, 0);
 
-            final Set<String> keys = new HashSet<>();
-            keys.add("present");
-            keys.add("missing");
-            final Map<String, String> got = wrapper.getAll(keys);
+                final Set<String> keys = new HashSet<>();
+                keys.add("present");
+                keys.add("missing");
+                final Map<String, String> got = wrapper.getAll(keys);
 
-            assertEquals("1", got.get("present"));
-            assertTrue(got.containsKey("missing"), "an absent key must appear in the result");
-            assertNull(got.get("missing"), "an absent key must be mapped to null");
-        } finally {
-            cm.close();
+                assertEquals("1", got.get("present"));
+                assertTrue(got.containsKey("missing"), "an absent key must appear in the result");
+                assertNull(got.get("missing"), "an absent key must be mapped to null");
+            } finally {
+                wrapper.close();
+            }
         }
     }
 
     /** Pins the documented read-only caveat: Ehcache answers an empty key set with an immutable empty map. */
     @Test
     void getAllEmptyKeysReturnsImmutableEmptyMap() {
-        final CacheManager cm = CacheManagerBuilder.newCacheManagerBuilder().build(true);
-        try {
+        try (CacheManager cm = CacheManagerBuilder.newCacheManagerBuilder().build(true)) {
             final Ehcache<String, String> wrapper = new Ehcache<>(newUnderlyingCache(cm));
-            final Map<String, String> got = wrapper.getAll(Collections.emptySet());
+            try {
+                final Map<String, String> got = wrapper.getAll(Collections.emptySet());
 
-            assertTrue(got.isEmpty());
-            assertThrows(UnsupportedOperationException.class, () -> got.put("k", "v"));
-        } finally {
-            cm.close();
+                assertTrue(got.isEmpty());
+                assertThrows(UnsupportedOperationException.class, () -> got.put("k", "v"));
+            } finally {
+                wrapper.close();
+            }
         }
     }
 
     @Test
     void getAllRejectsANullKeySet() {
-        final CacheManager cm = CacheManagerBuilder.newCacheManagerBuilder().build(true);
-        try {
+        try (CacheManager cm = CacheManagerBuilder.newCacheManagerBuilder().build(true)) {
             final Ehcache<String, String> wrapper = new Ehcache<>(newUnderlyingCache(cm));
-            assertThrows(IllegalArgumentException.class, () -> wrapper.getAll(null));
-        } finally {
-            cm.close();
+            try {
+                assertThrows(IllegalArgumentException.class, () -> wrapper.getAll(null));
+            } finally {
+                wrapper.close();
+            }
         }
     }
 
@@ -421,15 +484,16 @@ class EhcacheTest {
      */
     @Test
     void getAllNullElementThrowsIllegalArgumentException() {
-        final CacheManager cm = CacheManagerBuilder.newCacheManagerBuilder().build(true);
-        try {
+        try (CacheManager cm = CacheManagerBuilder.newCacheManagerBuilder().build(true)) {
             final Ehcache<String, String> wrapper = new Ehcache<>(newUnderlyingCache(cm));
-            final Set<String> keys = new HashSet<>();
-            keys.add("a");
-            keys.add(null);
-            assertThrows(IllegalArgumentException.class, () -> wrapper.getAll(keys));
-        } finally {
-            cm.close();
+            try {
+                final Set<String> keys = new HashSet<>();
+                keys.add("a");
+                keys.add(null);
+                assertThrows(IllegalArgumentException.class, () -> wrapper.getAll(keys));
+            } finally {
+                wrapper.close();
+            }
         }
     }
 
@@ -501,71 +565,75 @@ class EhcacheTest {
 
     @Test
     void putAllStoresBothMappings() {
-        final CacheManager cm = CacheManagerBuilder.newCacheManagerBuilder().build(true);
-        try {
+        try (CacheManager cm = CacheManagerBuilder.newCacheManagerBuilder().build(true)) {
             final Ehcache<String, String> wrapper = new Ehcache<>(newUnderlyingCache(cm));
-            final Map<String, String> entries = new HashMap<>();
-            entries.put("a", "1");
-            entries.put("b", "2");
-            wrapper.putAll(entries);
-            assertEquals("1", wrapper.getOrNull("a"));
-            assertEquals("2", wrapper.getOrNull("b"));
-        } finally {
-            cm.close();
+            try {
+                final Map<String, String> entries = new HashMap<>();
+                entries.put("a", "1");
+                entries.put("b", "2");
+                wrapper.putAll(entries);
+                assertEquals("1", wrapper.getOrNull("a"));
+                assertEquals("2", wrapper.getOrNull("b"));
+            } finally {
+                wrapper.close();
+            }
+        }
+    }
+
+    @Test
+    void putAllAcceptsNullForbiddingAndEmptyMaps() {
+        try (CacheManager cm = CacheManagerBuilder.newCacheManagerBuilder().build(true)) {
+            final Ehcache<String, String> wrapper = new Ehcache<>(newUnderlyingCache(cm));
+            try {
+                // Null-forbidding maps (ConcurrentHashMap, Map.of) bypass the redundant O(N) null scan.
+                final Map<String, String> chm = new ConcurrentHashMap<>();
+                chm.put("k1", "v1");
+                chm.put("k2", "v2");
+                wrapper.putAll(chm);
+                wrapper.putAll(Map.of("k3", "v3"));
+                wrapper.putAll(Map.of());
+                assertEquals("v1", wrapper.getOrNull("k1"));
+                assertEquals("v2", wrapper.getOrNull("k2"));
+                assertEquals("v3", wrapper.getOrNull("k3"));
+            } finally {
+                wrapper.close();
+            }
         }
     }
 
     @Test
     void putAllRejectsANullMap() {
-        final CacheManager cm = CacheManagerBuilder.newCacheManagerBuilder().build(true);
-        try {
+        try (CacheManager cm = CacheManagerBuilder.newCacheManagerBuilder().build(true)) {
             final Ehcache<String, String> wrapper = new Ehcache<>(newUnderlyingCache(cm));
-            assertThrows(IllegalArgumentException.class, () -> wrapper.putAll(null));
-        } finally {
-            cm.close();
+            try {
+                assertThrows(IllegalArgumentException.class, () -> wrapper.putAll(null));
+            } finally {
+                wrapper.close();
+            }
         }
     }
 
     @ParameterizedTest(name = "null key: {0}")
     @ValueSource(booleans = { false, true })
-    void putAllRejectsInvalidEntriesBeforeWritingAnything(final boolean nullKey) {
-        final CacheManager manager = CacheManagerBuilder.newCacheManagerBuilder().build(true);
+    @SuppressWarnings("unchecked")
+    void putAllRejectsInvalidEntriesBeforeDelegatingAndForwardsEmpty(final boolean nullKey) {
+        final org.ehcache.Cache<String, String> delegate = mock(org.ehcache.Cache.class);
+        final Ehcache<String, String> wrapper = new Ehcache<>(delegate);
         try {
-            final Ehcache<String, String> wrapper = new Ehcache<>(newUnderlyingCache(manager));
             final Map<String, String> entries = new LinkedHashMap<>();
             entries.put("valid", "value");
             entries.put(nullKey ? null : "invalid", nullKey ? "value" : null);
 
             final IllegalArgumentException failure = assertThrows(IllegalArgumentException.class, () -> wrapper.putAll(entries));
             assertEquals(nullKey ? "null key is found in entries" : "null value is found in entries", failure.getMessage());
-            assertNull(wrapper.getOrNull("valid"), "validation must finish before the first write");
+            verify(delegate, never()).putAll(ArgumentMatchers.any());
+            Mockito.verifyNoInteractions(delegate);
+
+            wrapper.putAll(Map.of());
+            verify(delegate).putAll(Map.of());
         } finally {
-            manager.close();
+            wrapper.close();
         }
-    }
-
-    @Test
-    @SuppressWarnings("unchecked")
-    void putAllSinglePassValidationRejectsNullKeyOrValueWithoutCallingDelegateAndForwardsEmpty() {
-        final org.ehcache.Cache<String, String> delegate = org.mockito.Mockito.mock(org.ehcache.Cache.class);
-        final Ehcache<String, String> wrapper = new Ehcache<>(delegate);
-
-        final Map<String, String> nullKeyMap = new java.util.LinkedHashMap<>();
-        nullKeyMap.put("a", "1");
-        nullKeyMap.put(null, "2");
-        final IllegalArgumentException nullKeyError = assertThrows(IllegalArgumentException.class, () -> wrapper.putAll(nullKeyMap));
-        assertTrue(nullKeyError.getMessage().contains("null key"));
-
-        final Map<String, String> nullValueMap = new java.util.LinkedHashMap<>();
-        nullValueMap.put("a", "1");
-        nullValueMap.put("b", null);
-        final IllegalArgumentException nullValueError = assertThrows(IllegalArgumentException.class, () -> wrapper.putAll(nullValueMap));
-        assertTrue(nullValueError.getMessage().contains("null value"));
-
-        org.mockito.Mockito.verify(delegate, org.mockito.Mockito.never()).putAll(ArgumentMatchers.any());
-
-        wrapper.putAll(Map.of());
-        org.mockito.Mockito.verify(delegate).putAll(Map.of());
     }
 
     @Test
@@ -584,22 +652,23 @@ class EhcacheTest {
                 return value;
             }
         };
-        final CacheManager manager = CacheManagerBuilder.newCacheManagerBuilder().build(true);
-        try {
+        try (CacheManager manager = CacheManagerBuilder.newCacheManagerBuilder().build(true)) {
             final Ehcache<String, String> wrapper = new Ehcache<>(manager.createCache("copied",
                     CacheConfigurationBuilder.newCacheConfigurationBuilder(String.class, String.class, ResourcePoolsBuilder.heap(10)).withValueCopier(copier)));
-            wrapper.putAll(Map.of("a", "old", "b", "old", "other", "old"));
+            try {
+                wrapper.putAll(Map.of("a", "old", "b", "old", "other", "old"));
 
-            // The bulk path hides the failure behind the resilience strategy, unlike a single put.
-            assertThrows(IllegalStateException.class, () -> wrapper.put("a", "uncopyable"));
-            assertEquals("old", wrapper.getOrNull("a"));
+                // The bulk path hides the failure behind the resilience strategy, unlike a single put.
+                assertThrows(IllegalStateException.class, () -> wrapper.put("a", "uncopyable"));
+                assertEquals("old", wrapper.getOrNull("a"));
 
-            wrapper.putAll(Map.of("a", "new", "b", "uncopyable"));
-            assertNull(wrapper.getOrNull("a"));
-            assertNull(wrapper.getOrNull("b"));
-            assertEquals("old", wrapper.getOrNull("other"));
-        } finally {
-            manager.close();
+                wrapper.putAll(Map.of("a", "new", "b", "uncopyable"));
+                assertNull(wrapper.getOrNull("a"));
+                assertNull(wrapper.getOrNull("b"));
+                assertEquals("old", wrapper.getOrNull("other"));
+            } finally {
+                wrapper.close();
+            }
         }
     }
 
@@ -607,47 +676,50 @@ class EhcacheTest {
 
     @Test
     void removeAllDeletesEveryRequestedEntry() {
-        final CacheManager cm = CacheManagerBuilder.newCacheManagerBuilder().build(true);
-        try {
+        try (CacheManager cm = CacheManagerBuilder.newCacheManagerBuilder().build(true)) {
             final Ehcache<String, String> wrapper = new Ehcache<>(newUnderlyingCache(cm));
-            wrapper.put("a", "1", 0, 0);
-            wrapper.put("b", "2", 0, 0);
-            final Set<String> keys = new HashSet<>();
-            keys.add("a");
-            keys.add("b");
-            wrapper.removeAll(keys);
-            assertNull(wrapper.getOrNull("a"));
-            assertNull(wrapper.getOrNull("b"));
-        } finally {
-            cm.close();
+            try {
+                wrapper.put("a", "1", 0, 0);
+                wrapper.put("b", "2", 0, 0);
+                final Set<String> keys = new HashSet<>();
+                keys.add("a");
+                keys.add("b");
+                wrapper.removeAll(keys);
+                assertNull(wrapper.getOrNull("a"));
+                assertNull(wrapper.getOrNull("b"));
+            } finally {
+                wrapper.close();
+            }
         }
     }
 
     @Test
     void removeAllRejectsANullKeySet() {
-        final CacheManager cm = CacheManagerBuilder.newCacheManagerBuilder().build(true);
-        try {
+        try (CacheManager cm = CacheManagerBuilder.newCacheManagerBuilder().build(true)) {
             final Ehcache<String, String> wrapper = new Ehcache<>(newUnderlyingCache(cm));
-            assertThrows(IllegalArgumentException.class, () -> wrapper.removeAll(null));
-        } finally {
-            cm.close();
+            try {
+                assertThrows(IllegalArgumentException.class, () -> wrapper.removeAll(null));
+            } finally {
+                wrapper.close();
+            }
         }
     }
 
     @Test
     void removeAllNullElementThrowsIllegalArgumentException() {
-        final CacheManager cm = CacheManagerBuilder.newCacheManagerBuilder().build(true);
-        try {
+        try (CacheManager cm = CacheManagerBuilder.newCacheManagerBuilder().build(true)) {
             final Ehcache<String, String> wrapper = new Ehcache<>(newUnderlyingCache(cm));
-            wrapper.put("a", "1", 0, 0);
-            final Set<String> keys = new HashSet<>();
-            keys.add("a");
-            keys.add(null);
-            assertThrows(IllegalArgumentException.class, () -> wrapper.removeAll(keys));
-            // Validation happens up front: nothing was removed.
-            assertEquals("1", wrapper.getOrNull("a"));
-        } finally {
-            cm.close();
+            try {
+                wrapper.put("a", "1", 0, 0);
+                final Set<String> keys = new HashSet<>();
+                keys.add("a");
+                keys.add(null);
+                assertThrows(IllegalArgumentException.class, () -> wrapper.removeAll(keys));
+                // Validation happens up front: nothing was removed.
+                assertEquals("1", wrapper.getOrNull("a"));
+            } finally {
+                wrapper.close();
+            }
         }
     }
 
@@ -681,34 +753,17 @@ class EhcacheTest {
 
     // keySet and size
 
-    @Test
-    void keySetUnsupported() {
-        final CacheManager cm = CacheManagerBuilder.newCacheManagerBuilder().build(true);
-        try {
-            final Ehcache<String, String> wrapper = new Ehcache<>(newUnderlyingCache(cm));
-            assertThrows(UnsupportedOperationException.class, wrapper::keySet);
-        } finally {
-            cm.close();
-        }
-    }
-
-    @Test
-    void sizeUnsupported() {
-        final CacheManager cm = CacheManagerBuilder.newCacheManagerBuilder().build(true);
-        try {
-            final Ehcache<String, String> wrapper = new Ehcache<>(newUnderlyingCache(cm));
-            assertThrows(UnsupportedOperationException.class, wrapper::size);
-        } finally {
-            cm.close();
-        }
-    }
-
     /** keySet and size are unsupported regardless of state, so closing does not turn them into IllegalStateException. */
     @Test
-    void keySetAndSizeStayUnsupportedAfterClose() {
+    void keySetAndSizeAreUnsupportedBeforeAndAfterClose() {
         try (CacheManager manager = CacheManagerBuilder.newCacheManagerBuilder().build(true)) {
             final Ehcache<String, String> wrapper = new Ehcache<>(newUnderlyingCache(manager));
-            wrapper.close();
+            try {
+                assertThrows(UnsupportedOperationException.class, wrapper::keySet);
+                assertThrows(UnsupportedOperationException.class, wrapper::size);
+            } finally {
+                wrapper.close();
+            }
 
             assertThrows(UnsupportedOperationException.class, wrapper::keySet);
             assertThrows(UnsupportedOperationException.class, wrapper::size);
@@ -722,20 +777,20 @@ class EhcacheTest {
      */
     @Test
     void clearRemovesDelegateEntriesAndKeepsTheWrapperOpen() {
-        final CacheManager cacheManager = CacheManagerBuilder.newCacheManagerBuilder().build(true);
-        try {
+        try (CacheManager cacheManager = CacheManagerBuilder.newCacheManagerBuilder().build(true)) {
             final org.ehcache.Cache<String, String> underlying = newUnderlyingCache(cacheManager);
-
             final Ehcache<String, String> wrapper = new Ehcache<>(underlying);
-            wrapper.put("x", "y", 0, 0);
-            assertEquals("y", underlying.get("x"));
+            try {
+                wrapper.put("x", "y", 0, 0);
+                assertEquals("y", underlying.get("x"));
 
-            wrapper.clear();
+                wrapper.clear();
 
-            assertFalse(wrapper.isClosed());
-            assertNull(underlying.get("x"));
-        } finally {
-            cacheManager.close();
+                assertFalse(wrapper.isClosed());
+                assertNull(underlying.get("x"));
+            } finally {
+                wrapper.close();
+            }
         }
     }
 
@@ -746,72 +801,43 @@ class EhcacheTest {
      */
     @Test
     void closeIsIdempotentAndNonDestructive() throws Exception {
-        final CacheManager cacheManager = CacheManagerBuilder.newCacheManagerBuilder().build(true);
-        try {
+        try (CacheManager cacheManager = CacheManagerBuilder.newCacheManagerBuilder().build(true)) {
             final org.ehcache.Cache<String, String> underlying = newUnderlyingCache(cacheManager);
-
             final Ehcache<String, String> wrapper = new Ehcache<>(underlying);
-            final java.util.concurrent.ConcurrentHashMap<String, String> chm = new java.util.concurrent.ConcurrentHashMap<>();
-            chm.put("a", "1");
-            chm.put("b", "2");
-            wrapper.putAll(chm);
+            try {
+                final ConcurrentHashMap<String, String> chm = new ConcurrentHashMap<>();
+                chm.put("a", "1");
+                chm.put("b", "2");
+                wrapper.putAll(chm);
 
-            final java.lang.reflect.Field implField = Ehcache.class.getDeclaredField("cacheImpl");
-            implField.setAccessible(true);
-            org.junit.jupiter.api.Assertions.assertNotNull(implField.get(wrapper));
+                final Field implField = Ehcache.class.getDeclaredField("cacheImpl");
+                implField.setAccessible(true);
+                assertNotNull(implField.get(wrapper));
 
-            wrapper.close();
-            wrapper.close(); // idempotent, no exception
+                wrapper.close();
+                wrapper.close(); // idempotent, no exception
 
-            assertNull(implField.get(wrapper), "close() must release the underlying Ehcache reference for GC");
-            assertTrue(wrapper.isClosed());
-            assertEquals("1", underlying.get("a"));
-            assertEquals("2", underlying.get("b"));
-        } finally {
-            cacheManager.close();
+                assertNull(implField.get(wrapper), "close() must release the underlying Ehcache reference for GC");
+                assertTrue(wrapper.isClosed());
+                assertEquals("1", underlying.get("a"));
+                assertEquals("2", underlying.get("b"));
+            } finally {
+                wrapper.close();
+            }
         }
     }
 
     @Test
-    void ownedDelegateSupportsConditionalUpdatesAndNullForbiddingMapsBeforeShutdown() {
-        final org.ehcache.UserManagedCache<String, String> managed = org.ehcache.config.builders.UserManagedCacheBuilder
-                .newUserManagedCacheBuilder(String.class, String.class)
-                .build(true);
+    void ownedUserManagedCacheIsClosedWhenWrapperCloses() {
+        final UserManagedCache<String, String> managed = UserManagedCacheBuilder.newUserManagedCacheBuilder(String.class, String.class).build(true);
         final Ehcache<String, String> cache = new Ehcache<>(managed, true);
         try {
-            assertEquals(0L, cache.defaultLiveTime);
-            assertEquals(0L, cache.defaultMaxIdleTime);
-
-            assertNull(cache.replace("a", "1"));
-            cache.put("a", "1");
-            assertEquals("1", cache.replace("a", "2"));
-            assertFalse(cache.replace("a", "wrong", "3"));
-            assertTrue(cache.replace("a", "2", "3"));
-            assertFalse(cache.remove("a", "wrong"));
-            assertTrue(cache.remove("a", "3"));
-            assertNull(cache.getOrNull("a"));
-
-            // Null-forbidding maps (ConcurrentHashMap, Map.of) bypass the redundant O(N) null scan.
-            final Map<String, String> chm = new java.util.concurrent.ConcurrentHashMap<>();
-            chm.put("k1", "v1");
-            chm.put("k2", "v2");
-            cache.putAll(chm);
-            cache.putAll(Map.of("k3", "v3"));
-            cache.putAll(Map.of());
-            assertEquals("v1", cache.getOrNull("k1"));
-            assertEquals("v3", cache.getOrNull("k3"));
-
-            assertThrows(IllegalArgumentException.class, () -> cache.remove(null, "1"));
-            assertThrows(IllegalArgumentException.class, () -> cache.remove("a", null));
-            assertThrows(IllegalArgumentException.class, () -> cache.replace(null, "1"));
-            assertThrows(IllegalArgumentException.class, () -> cache.replace("a", null));
-            assertThrows(IllegalArgumentException.class, () -> cache.replace(null, "1", "2"));
-            assertThrows(IllegalArgumentException.class, () -> cache.replace("a", null, "2"));
-            assertThrows(IllegalArgumentException.class, () -> cache.replace("a", "1", null));
+            cache.put("k", "v");
+            assertEquals("v", cache.getOrNull("k"));
         } finally {
             cache.close();
         }
-        assertEquals(org.ehcache.Status.UNINITIALIZED, managed.getStatus(), "closeOnClose=true must close the UserManagedCache");
+        assertEquals(Status.UNINITIALIZED, managed.getStatus(), "closeOnClose=true must close the UserManagedCache");
         cache.close();
         assertTrue(cache.isClosed());
     }
@@ -819,10 +845,10 @@ class EhcacheTest {
     @Test
     @SuppressWarnings("unchecked")
     void ownedDelegateCleanupFailureKeepsTheCallersPendingInterrupt() {
-        final org.ehcache.UserManagedCache<String, String> delegate = mock(org.ehcache.UserManagedCache.class);
+        final UserManagedCache<String, String> delegate = mock(UserManagedCache.class);
         final Ehcache<String, String> cache = new Ehcache<>(delegate, true);
         final IllegalStateException failure = new IllegalStateException("failed to close");
-        org.mockito.Mockito.doAnswer(call -> {
+        Mockito.doAnswer(call -> {
             Thread.interrupted();
             throw failure;
         }).when(delegate).close();
@@ -841,8 +867,7 @@ class EhcacheTest {
 
     @Test
     void closeRejectsSupportedEntryAndBulkOperations() {
-        final CacheManager cm = CacheManagerBuilder.newCacheManagerBuilder().build(true);
-        try {
+        try (CacheManager cm = CacheManagerBuilder.newCacheManagerBuilder().build(true)) {
             final Ehcache<String, String> wrapper = new Ehcache<>(newUnderlyingCache(cm));
             wrapper.close();
             assertThrows(IllegalStateException.class, () -> wrapper.getOrNull("k"));
@@ -854,8 +879,6 @@ class EhcacheTest {
             assertThrows(IllegalStateException.class, () -> wrapper.getAll(new HashSet<>()));
             assertThrows(IllegalStateException.class, () -> wrapper.putAll(new HashMap<>()));
             assertThrows(IllegalStateException.class, () -> wrapper.removeAll(new HashSet<>()));
-        } finally {
-            cm.close();
         }
     }
 
@@ -867,13 +890,17 @@ class EhcacheTest {
     void delegateRemovedFromItsManagerFailsWithIllegalStateWhileWrapperStaysOpen() {
         try (CacheManager manager = CacheManagerBuilder.newCacheManagerBuilder().build(true)) {
             final Ehcache<String, String> wrapper = new Ehcache<>(manager.createCache("retired", heapConfig()));
-            manager.removeCache("retired");
+            try {
+                manager.removeCache("retired");
 
-            assertFalse(wrapper.isClosed());
-            assertThrows(IllegalStateException.class, () -> wrapper.getOrNull("k"));
-            assertThrows(IllegalStateException.class, () -> wrapper.put("k", "v", 0, 0));
-            assertThrows(IllegalStateException.class, () -> wrapper.containsKey("k"));
-            assertThrows(IllegalStateException.class, wrapper::clear);
+                assertFalse(wrapper.isClosed());
+                assertThrows(IllegalStateException.class, () -> wrapper.getOrNull("k"));
+                assertThrows(IllegalStateException.class, () -> wrapper.put("k", "v", 0, 0));
+                assertThrows(IllegalStateException.class, () -> wrapper.containsKey("k"));
+                assertThrows(IllegalStateException.class, wrapper::clear);
+            } finally {
+                wrapper.close();
+            }
         }
     }
 
@@ -890,12 +917,15 @@ class EhcacheTest {
                 close();
             }
         };
-
-        assertThrows(IllegalStateException.class, () -> wrapper.getOrNull("key"));
-        assertTrue(wrapper.isClosed());
-        assertThrows(IllegalStateException.class, () -> wrapper.put("key", "later"));
-        assertThrows(IllegalStateException.class, () -> wrapper.setProperty("region", "east"));
-        org.mockito.Mockito.verifyNoInteractions(delegate);
+        try {
+            assertThrows(IllegalStateException.class, () -> wrapper.getOrNull("key"));
+            assertTrue(wrapper.isClosed());
+            assertThrows(IllegalStateException.class, () -> wrapper.put("key", "later"));
+            assertThrows(IllegalStateException.class, () -> wrapper.setProperty("region", "east"));
+            Mockito.verifyNoInteractions(delegate);
+        } finally {
+            wrapper.close();
+        }
     }
 
     // Fixtures

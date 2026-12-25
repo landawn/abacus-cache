@@ -16,6 +16,7 @@ import static com.landawn.abacus.cache.OffHeapTestSupport.vacatingGateOf;
 import static org.junit.jupiter.api.Assertions.assertArrayEquals;
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
+import static org.junit.jupiter.api.Assertions.assertInstanceOf;
 import static org.junit.jupiter.api.Assertions.assertNotNull;
 import static org.junit.jupiter.api.Assertions.assertNull;
 import static org.junit.jupiter.api.Assertions.assertTrue;
@@ -32,7 +33,6 @@ import static org.mockito.Mockito.verify;
 import static org.mockito.Mockito.when;
 
 import java.io.IOException;
-import java.lang.reflect.Method;
 import java.util.ArrayList;
 import java.util.List;
 import java.util.Map;
@@ -49,6 +49,7 @@ import org.junit.jupiter.api.Test;
 import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.CsvSource;
 import org.junit.jupiter.params.provider.ValueSource;
+import org.mockito.ArgumentCaptor;
 import org.mockito.MockedStatic;
 import org.mockito.Mockito;
 
@@ -172,15 +173,13 @@ class OffHeapCacheExpirationTest {
         try {
             assertTrue(cache.put("key", new byte[] { 9 }, 0L, 60_000L));
             final AbstractOffHeapCache.Entry<byte[]> entry = entriesOf(cache).get("key");
-            final Method maintenance = AbstractOffHeapCache.class.getDeclaredMethod("runMaintenance");
-            maintenance.setAccessible(true);
             final Future<?> sweep;
 
             synchronized (entry) {
                 setActivityTime(entry.activityPrint, "lastAccessTime", 0L);
                 sweep = executor.submit(() -> {
                     maintenanceThread.set(Thread.currentThread());
-                    maintenance.invoke(cache);
+                    runMaintenance(cache);
                     return null;
                 });
 
@@ -200,6 +199,7 @@ class OffHeapCacheExpirationTest {
             assertEquals(1, totalOccupiedSlots(cache.stats()));
         } finally {
             executor.shutdownNow();
+            executor.awaitTermination(5, TimeUnit.SECONDS);
             cache.close();
         }
     }
@@ -370,9 +370,9 @@ class OffHeapCacheExpirationTest {
             verify(logger).warn(startsWith("Failed to remove"), any(Throwable.class));
             verify(logger, times(0)).warn(startsWith("Off-heap cache maintenance pass failed"), eq(diagnostic));
             if (failPass) {
-                final var failure = org.mockito.ArgumentCaptor.forClass(Throwable.class);
+                final ArgumentCaptor<Throwable> failure = ArgumentCaptor.forClass(Throwable.class);
                 verify(logger).warn(startsWith("Off-heap cache maintenance pass failed"), failure.capture());
-                org.junit.jupiter.api.Assertions.assertInstanceOf(OutOfMemoryError.class, failure.getValue());
+                assertInstanceOf(OutOfMemoryError.class, failure.getValue());
                 assertEquals("forced reclamation failure", failure.getValue().getMessage());
                 assertEquals(failSuppression ? List.of() : List.of(diagnostic), List.of(failure.getValue().getSuppressed()));
             }
@@ -416,16 +416,17 @@ class OffHeapCacheExpirationTest {
 
     // Fixtures
 
-    private static void assertMaintenancePassSurvivesAndKeepsSweeping(final Throwable failure) throws InterruptedException {
+    private static void assertMaintenancePassSurvivesAndKeepsSweeping(final Throwable failure) throws Exception {
         final OffHeapCache<ThrowingHashKey, byte[]> cache = OffHeapCache.<ThrowingHashKey, byte[]> builder().capacityInMB(1).evictDelay(50).build();
         try {
             final ThrowingHashKey key = new ThrowingHashKey();
-            // Long enough that no pass can sweep the entry before the failure is armed.
-            assertTrue(cache.put(key, new byte[] { 1 }, 200, 0));
+            assertTrue(cache.put(key, new byte[] { 1 }, 60_000L, 0));
+            final ActivityPrint activity = entriesOf(cache).get(key).activityPrint;
 
             // A pass hashes only an expired entry: the next hashCode call comes from the sweep's
             // removeIfCurrent -> entries.computeIfPresent.
             key.throwOnNextHashCalls(1, failure);
+            setActivityTime(activity, "createdTime", 0L);
 
             awaitCondition("maintenance to record the eviction", () -> cache.stats().evictionCount() >= 1);
 

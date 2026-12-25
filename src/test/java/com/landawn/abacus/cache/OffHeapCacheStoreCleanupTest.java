@@ -4,6 +4,7 @@
 
 package com.landawn.abacus.cache;
 
+import static com.landawn.abacus.TestSupport.awaitCondition;
 import static com.landawn.abacus.cache.OffHeapTestStores.newIdentityStore;
 import static com.landawn.abacus.cache.OffHeapTestStores.newInMemoryStore;
 import static com.landawn.abacus.cache.OffHeapTestStores.newRemoveFailingStore;
@@ -31,11 +32,18 @@ import static org.mockito.Mockito.when;
 
 import java.io.IOException;
 import java.lang.reflect.Field;
+import java.util.AbstractSet;
 import java.util.ArrayList;
+import java.util.Arrays;
+import java.util.Collections;
 import java.util.IdentityHashMap;
+import java.util.Iterator;
+import java.util.LinkedHashSet;
 import java.util.List;
 import java.util.Map;
+import java.util.Set;
 import java.util.concurrent.ConcurrentHashMap;
+import java.util.concurrent.CopyOnWriteArrayList;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
@@ -44,6 +52,7 @@ import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicReference;
+import java.util.function.Predicate;
 
 import org.junit.jupiter.api.Test;
 
@@ -80,11 +89,12 @@ class OffHeapCacheStoreCleanupTest {
                     .storeSelector((k, v, size) -> 2)
                     .build();
 
+            Thread monitorHolder = null;
             try {
                 assertTrue(cache.put("k", new byte[] { 1 }));
 
                 final AbstractOffHeapCache.Entry<byte[]> priorEntry = entriesOf(cache).get("k");
-                final Thread monitorHolder = new Thread(() -> {
+                monitorHolder = new Thread(() -> {
                     synchronized (priorEntry) {
                         entryLocked.countDown();
                         try {
@@ -104,7 +114,7 @@ class OffHeapCacheStoreCleanupTest {
                     removingThread.set(Thread.currentThread());
                     cache.remove("k");
                 });
-                com.landawn.abacus.TestSupport.awaitCondition("remove to block on the entry monitor",
+                awaitCondition("remove to block on the entry monitor",
                         () -> removingThread.get() != null && removingThread.get().getState() == Thread.State.BLOCKED);
                 final byte[] newValue = { 2, 2 };
                 final AtomicReference<Thread> puttingThread = new AtomicReference<>();
@@ -112,8 +122,7 @@ class OffHeapCacheStoreCleanupTest {
                     puttingThread.set(Thread.currentThread());
                     return cache.put("k", newValue);
                 });
-                com.landawn.abacus.TestSupport.awaitCondition("put to block behind remove",
-                        () -> puttingThread.get() != null && puttingThread.get().getState() == Thread.State.BLOCKED);
+                awaitCondition("put to block behind remove", () -> puttingThread.get() != null && puttingThread.get().getState() == Thread.State.BLOCKED);
 
                 releaseEntry.countDown();
                 removeResult.get(5, TimeUnit.SECONDS);
@@ -124,11 +133,15 @@ class OffHeapCacheStoreCleanupTest {
                 assertArrayEquals(newValue, backing.get("k"), "the put's store bytes must survive the racing remove's disk cleanup");
             } finally {
                 releaseEntry.countDown();
+                if (monitorHolder != null) {
+                    monitorHolder.join(5_000L);
+                }
                 cache.close();
             }
         } finally {
             releaseEntry.countDown();
             executor.shutdownNow();
+            executor.awaitTermination(5, TimeUnit.SECONDS);
         }
     }
 
@@ -283,60 +296,6 @@ class OffHeapCacheStoreCleanupTest {
             cache.clear();
             assertTrue(stored.isEmpty(), "the new in-memory entry has no store bytes of its own to remove");
             assertEquals(0, cache.size());
-        } finally {
-            cache.close();
-        }
-    }
-
-    /**
-     * A store whose remove throws during the cleanup: the failure is suppressed on the put's own
-     * failure and the key is recorded, so the next clear() retries the removal instead of the bytes
-     * leaking for good.
-     */
-    @Test
-    void storeRemovalFailureDuringCleanupIsRetriedByTheNextClear() {
-        final Map<Object, byte[]> backing = new IdentityHashMap<>();
-        final AtomicInteger failingRemoves = new AtomicInteger();
-        final OffHeapStore<Object> identityStore = newIdentityStore(backing);
-        final OffHeapStore<Object> store = new OffHeapStore<>() {
-            @Override
-            public boolean put(final Object key, final byte[] value) {
-                return identityStore.put(key, value);
-            }
-
-            @Override
-            public byte[] get(final Object key) {
-                return identityStore.get(key);
-            }
-
-            @Override
-            public boolean remove(final Object key) {
-                if (failingRemoves.getAndUpdate(n -> Math.max(0, n - 1)) > 0) {
-                    throw new IllegalStateException("store remove failed");
-                }
-
-                return identityStore.remove(key);
-            }
-        };
-        final HeapOffHeapCache cache = new HeapOffHeapCache(LoggerFactory.getLogger(HeapOffHeapCache.class), store);
-        try {
-            for (int id = 0; id < 16; id++) {
-                assertTrue(cache.put(new CollidingComparableKey(id, Integer.MAX_VALUE), new byte[] { 1, 2, 3 }));
-            }
-
-            final CollidingComparableKey key = new CollidingComparableKey(16, Integer.MAX_VALUE);
-            assertFalse(cache.containsKey(key));
-            key.failOnlyComparison(key.comparisons() + 1); // only the tree insertion fails; the cleanup's lookup succeeds
-            failingRemoves.set(1);
-
-            final IllegalStateException failure = assertThrows(IllegalStateException.class, () -> cache.put(key, new byte[] { 4, 5, 6 }));
-            assertEquals("forced compareTo failure", failure.getMessage());
-            assertEquals(1, failure.getSuppressed().length);
-            assertEquals("store remove failed", failure.getSuppressed()[0].getMessage());
-            assertTrue(backing.containsKey(key));
-
-            cache.clear();
-            assertTrue(backing.isEmpty(), "clear() must retry the failed removal");
         } finally {
             cache.close();
         }
@@ -579,6 +538,7 @@ class OffHeapCacheStoreCleanupTest {
         } finally {
             releaseRetry.countDown();
             executor.shutdownNow();
+            executor.awaitTermination(5, TimeUnit.SECONDS);
             failOrphanRemovals.set(false);
             cache.close();
         }
@@ -600,9 +560,7 @@ class OffHeapCacheStoreCleanupTest {
         final int failedPuts = 2 * AbstractOffHeapCache.ORPHANED_STORE_KEYS_WARN_THRESHOLD + 52;
 
         try {
-            for (int id = 0; id < 16; id++) {
-                assertTrue(cache.put(new CollidingComparableKey(id, Integer.MAX_VALUE), new byte[] { 1, 2, 3 }));
-            }
+            putCollidingEntries(cache, 16);
 
             for (int i = 0; i < failedPuts; i++) {
                 final CollidingComparableKey key = new CollidingComparableKey(1_000 + i, Integer.MAX_VALUE);
@@ -634,9 +592,7 @@ class OffHeapCacheStoreCleanupTest {
         final Logger logger = mock(Logger.class);
         final HeapOffHeapCache cache = new HeapOffHeapCache(logger, newIdentityStore(backing));
         try {
-            for (int id = 0; id < 16; id++) {
-                assertTrue(cache.put(new CollidingComparableKey(id, Integer.MAX_VALUE), new byte[] { 1, 2, 3 }));
-            }
+            putCollidingEntries(cache, 16);
 
             final CollidingComparableKey key = new CollidingComparableKey(16, Integer.MAX_VALUE);
             assertFalse(cache.containsKey(key));
@@ -670,7 +626,7 @@ class OffHeapCacheStoreCleanupTest {
      */
     @Test
     void abortedOrphanRetryKeepsTheCurrentAndFirstEarlierRemovalFailure() throws Exception {
-        final List<String> removalOrder = new java.util.concurrent.CopyOnWriteArrayList<>();
+        final List<String> removalOrder = new CopyOnWriteArrayList<>();
         final OffHeapStore<String> failingStore = new OffHeapStore<>() {
             @Override
             public byte[] get(final String key) {
@@ -691,41 +647,13 @@ class OffHeapCacheStoreCleanupTest {
 
         final OffHeapCache<String, byte[]> cache = OffHeapCache.<String, byte[]> builder().capacityInMB(1).evictDelay(0).offHeapStore(failingStore).build();
         try {
-            final java.util.Set<String> backing = new java.util.LinkedHashSet<>(List.of("k1", "k2", "k3"));
-            final java.util.concurrent.atomic.AtomicInteger adds = new java.util.concurrent.atomic.AtomicInteger();
-
-            final Field orphansField = AbstractOffHeapCache.class.getDeclaredField("orphanedStoreKeys");
-            orphansField.setAccessible(true);
-            orphansField.set(cache, new java.util.AbstractSet<String>() {
-                @Override
-                public boolean add(final String e) {
-                    if (adds.incrementAndGet() == 3) {
-                        throw new OutOfMemoryError("simulated OOM re-recording the third failed orphan");
-                    }
-                    return backing.add(e);
-                }
-
-                @Override
-                public java.util.Iterator<String> iterator() {
-                    return backing.iterator();
-                }
-
-                @Override
-                public int size() {
-                    return backing.size();
-                }
-
-                @Override
-                public void clear() {
-                    backing.clear();
-                }
-            });
+            final Set<String> backing = new LinkedHashSet<>(List.of("k1", "k2", "k3"));
+            installOrphanSetFailingAddOnCall(cache, backing, 3, "simulated OOM re-recording the third failed orphan");
 
             final OutOfMemoryError failure = assertThrows(OutOfMemoryError.class, cache::clear);
             assertEquals(List.of("k1", "k2", "k3"), removalOrder);
-            assertEquals(List.of("store remove down: k3", "store remove down: k1"),
-                    java.util.Arrays.stream(failure.getSuppressed()).map(Throwable::getMessage).toList());
-            assertEquals(java.util.Set.of("k1", "k2", "k3"), backing, "every key stays recorded for the next retry");
+            assertEquals(List.of("store remove down: k3", "store remove down: k1"), Arrays.stream(failure.getSuppressed()).map(Throwable::getMessage).toList());
+            assertEquals(Set.of("k1", "k2", "k3"), backing, "every key stays recorded for the next retry");
         } finally {
             cache.close();
         }
@@ -764,39 +692,12 @@ class OffHeapCacheStoreCleanupTest {
 
         final OffHeapCache<String, byte[]> cache = OffHeapCache.<String, byte[]> builder().capacityInMB(1).evictDelay(0).offHeapStore(failingStore).build();
         try {
-            final java.util.Set<String> backing = new java.util.LinkedHashSet<>(List.of("k1", "k2", "k3", "k4"));
-            final java.util.concurrent.atomic.AtomicInteger adds = new java.util.concurrent.atomic.AtomicInteger();
-
-            final Field orphansField = AbstractOffHeapCache.class.getDeclaredField("orphanedStoreKeys");
-            orphansField.setAccessible(true);
-            orphansField.set(cache, new java.util.AbstractSet<String>() {
-                @Override
-                public boolean add(final String e) {
-                    if (adds.incrementAndGet() == 4) {
-                        throw new OutOfMemoryError("simulated OOM re-recording the fourth failed orphan");
-                    }
-                    return backing.add(e);
-                }
-
-                @Override
-                public java.util.Iterator<String> iterator() {
-                    return backing.iterator();
-                }
-
-                @Override
-                public int size() {
-                    return backing.size();
-                }
-
-                @Override
-                public void clear() {
-                    backing.clear();
-                }
-            });
+            final Set<String> backing = new LinkedHashSet<>(List.of("k1", "k2", "k3", "k4"));
+            installOrphanSetFailingAddOnCall(cache, backing, 4, "simulated OOM re-recording the fourth failed orphan");
 
             final OutOfMemoryError failure = assertThrows(OutOfMemoryError.class, cache::clear);
             assertEquals(List.of("store remove down: k4", "store Error, rethrown for every key", "store remove down: k3"),
-                    java.util.Arrays.stream(failure.getSuppressed()).map(Throwable::getMessage).toList());
+                    Arrays.stream(failure.getSuppressed()).map(Throwable::getMessage).toList());
         } finally {
             failRemovals.set(false); // close() rethrows a store Error for the still-recorded keys
             cache.close();
@@ -804,7 +705,7 @@ class OffHeapCacheStoreCleanupTest {
     }
 
     @Test
-    void retryOrphanedStoreKeysPreservesUnprocessedKeysWhenReRecordingThrows() throws Exception {
+    void abortedOrphanRetryPreservesUnprocessedKeysWhenReRecordingThrows() throws Exception {
         final OffHeapStore<String> failingStore = new OffHeapStore<>() {
             @Override
             public byte[] get(final String key) {
@@ -824,42 +725,15 @@ class OffHeapCacheStoreCleanupTest {
 
         final OffHeapCache<String, byte[]> cache = OffHeapCache.<String, byte[]> builder().capacityInMB(1).evictDelay(0).offHeapStore(failingStore).build();
         try {
-            final AtomicBoolean failAddOnce = new AtomicBoolean(true);
-            final java.util.Set<String> backing = java.util.Collections.newSetFromMap(new java.util.IdentityHashMap<>());
+            final Set<String> backing = Collections.newSetFromMap(new IdentityHashMap<>());
             backing.add("k1");
             backing.add("k2");
-
-            final Field orphansField = AbstractOffHeapCache.class.getDeclaredField("orphanedStoreKeys");
-            orphansField.setAccessible(true);
-            orphansField.set(cache, new java.util.AbstractSet<String>() {
-                @Override
-                public boolean add(final String e) {
-                    if (failAddOnce.compareAndSet(true, false)) {
-                        throw new OutOfMemoryError("simulated OOM re-recording first failed orphan");
-                    }
-                    return backing.add(e);
-                }
-
-                @Override
-                public java.util.Iterator<String> iterator() {
-                    return backing.iterator();
-                }
-
-                @Override
-                public int size() {
-                    return backing.size();
-                }
-
-                @Override
-                public void clear() {
-                    backing.clear();
-                }
-            });
+            installOrphanSetFailingAddOnCall(cache, backing, 1, "simulated OOM re-recording first failed orphan");
 
             final OutOfMemoryError failure = assertThrows(OutOfMemoryError.class, cache::clear);
             assertEquals(2, backing.size(), "both the failing key and remaining unprocessed keys must be preserved in orphanedStoreKeys");
             // Regression: the bookkeeping failure used to reach the caller alone, hiding the store's removal error.
-            assertEquals(List.of("store remove down"), java.util.Arrays.stream(failure.getSuppressed()).map(Throwable::getMessage).toList(),
+            assertEquals(List.of("store remove down"), Arrays.stream(failure.getSuppressed()).map(Throwable::getMessage).toList(),
                     "the removal failure must be attached to the bookkeeping failure");
         } finally {
             cache.close();
@@ -867,6 +741,37 @@ class OffHeapCacheStoreCleanupTest {
     }
 
     // Fixtures
+
+    private static void installOrphanSetFailingAddOnCall(final AbstractOffHeapCache<String, ?> cache, final Set<String> backing, final int failOnAddCall,
+            final String oomMessage) throws ReflectiveOperationException {
+        final AtomicInteger adds = new AtomicInteger();
+        final Field orphansField = AbstractOffHeapCache.class.getDeclaredField("orphanedStoreKeys");
+        orphansField.setAccessible(true);
+        orphansField.set(cache, new AbstractSet<String>() {
+            @Override
+            public boolean add(final String e) {
+                if (adds.incrementAndGet() == failOnAddCall) {
+                    throw new OutOfMemoryError(oomMessage);
+                }
+                return backing.add(e);
+            }
+
+            @Override
+            public Iterator<String> iterator() {
+                return backing.iterator();
+            }
+
+            @Override
+            public int size() {
+                return backing.size();
+            }
+
+            @Override
+            public void clear() {
+                backing.clear();
+            }
+        });
+    }
 
     /** Maps {@code count} colliding keys (ids from 0), enough for their shared bin to be a tree. */
     private static void putCollidingEntries(final AbstractOffHeapCache<Object, byte[]> cache, final int count) {
@@ -894,8 +799,7 @@ class OffHeapCacheStoreCleanupTest {
     }
 
     /** {@link OffHeapTestStores#newIdentityStore} whose {@code remove} throws a {@link StoreError} for keys matching {@code failRemoval}. */
-    private static OffHeapStore<Object> newIdentityStoreFailingRemovalOf(final Map<Object, byte[]> backing,
-            final java.util.function.Predicate<Object> failRemoval) {
+    private static OffHeapStore<Object> newIdentityStoreFailingRemovalOf(final Map<Object, byte[]> backing, final Predicate<Object> failRemoval) {
         final OffHeapStore<Object> identityStore = newIdentityStore(backing);
 
         return new OffHeapStore<>() {

@@ -76,38 +76,18 @@ class OffHeapCacheAccountingTest {
     void diskEntriesAreCountedOnceInDataSize() {
         final Map<String, byte[]> memStore = new ConcurrentHashMap<>();
 
-        final OffHeapStore<String> inMemoryStore = new OffHeapStore<>() {
-            @Override
-            public boolean put(final String key, final byte[] value) {
-                memStore.put(key, value);
-                return true;
-            }
-
-            @Override
-            public byte[] get(final String key) {
-                return memStore.get(key);
-            }
-
-            @Override
-            public boolean remove(final String key) {
-                memStore.remove(key);
-                return true;
-            }
-        };
-
         final OffHeapCache<String, Account> diskCache = OffHeapCache.<String, Account> builder()
                 .capacityInMB(8)
                 .evictDelay(0)
                 .defaultLiveTime(1000_000)
                 .defaultMaxIdleTime(1000_000)
-                .offHeapStore(inMemoryStore)
+                .offHeapStore(newInMemoryStore(memStore))
                 .storeSelector((k, v, size) -> 2) // disk only
                 .build();
 
         try {
             final Account account = new Account();
             account.setEmailAddress("account@example.test");
-            account.setFirstName("Ada");
             account.setFirstName(Strings.repeat("x", 5000));
             final String key = account.getEmailAddress();
 
@@ -124,84 +104,6 @@ class OffHeapCacheAccountingTest {
             assertEquals(0L, statsAfterRemove.dataSizeOnDisk());
             assertEquals(0L, statsAfterRemove.dataSize());
         } finally {
-            diskCache.close();
-        }
-    }
-
-    /**
-     * Disk-timing statistics sampled by {@link com.landawn.abacus.cache.AbstractOffHeapCache#stats}
-     * while puts record new observations concurrently are always valid: once a write was counted,
-     * {@code min}, {@code max}, and {@code avg} are finite and ordered (a torn sample, such as a
-     * positive count with an unset minimum, must never surface).
-     */
-    @Test
-    void statisticsRemainValidDuringConcurrentDiskWrites() throws Exception {
-        final Map<String, byte[]> memStore = new ConcurrentHashMap<>();
-
-        final OffHeapStore<String> inMemoryStore = new OffHeapStore<>() {
-            @Override
-            public boolean put(final String key, final byte[] value) {
-                memStore.put(key, value);
-                return true;
-            }
-
-            @Override
-            public byte[] get(final String key) {
-                return memStore.get(key);
-            }
-
-            @Override
-            public boolean remove(final String key) {
-                return memStore.remove(key) != null;
-            }
-        };
-
-        final OffHeapCache<String, Account> diskCache = OffHeapCache.<String, Account> builder()
-                .capacityInMB(8)
-                .evictDelay(0)
-                .defaultLiveTime(1000_000)
-                .defaultMaxIdleTime(1000_000)
-                .offHeapStore(inMemoryStore)
-                .storeSelector((k, v, size) -> 2) // disk only: every put records a store-write time
-                .statsTimeOnDisk(true)
-                .build();
-
-        final ExecutorService executor = Executors.newFixedThreadPool(2);
-        final CountDownLatch firstWrite = new CountDownLatch(1);
-        final CountDownLatch firstSample = new CountDownLatch(1);
-        try {
-            final Future<?> writer = executor.submit(() -> {
-                for (int i = 0; i < 1_000; i++) {
-                    final Account account = new Account();
-                    account.setId(i);
-                    account.setFirstName("x".repeat(2_048));
-                    assertTrue(diskCache.put("k" + i % 64, account));
-                    if (i == 0) {
-                        firstWrite.countDown();
-                        assertTrue(firstSample.await(5, TimeUnit.SECONDS));
-                    }
-                }
-                return null;
-            });
-            final Future<?> reader = executor.submit(() -> {
-                assertTrue(firstWrite.await(5, TimeUnit.SECONDS));
-                for (int i = 0; i < 1_000; i++) {
-                    final var snapshot = diskCache.stats();
-                    final var timing = snapshot.writeToDiskTimeStats();
-                    assertTrue(snapshot.putCountToDisk() > 0);
-                    assertTrue(Double.isFinite(timing.min()) && Double.isFinite(timing.max()) && Double.isFinite(timing.avg()));
-                    assertTrue(timing.min() >= 0 && timing.min() <= timing.avg() && timing.avg() <= timing.max());
-                    firstSample.countDown();
-                }
-                return null;
-            });
-            writer.get(15, TimeUnit.SECONDS);
-            reader.get(15, TimeUnit.SECONDS);
-            assertEquals(1_000, diskCache.stats().putCountToDisk());
-        } finally {
-            firstSample.countDown();
-            executor.shutdownNow();
-            assertTrue(executor.awaitTermination(5, TimeUnit.SECONDS));
             diskCache.close();
         }
     }
@@ -258,7 +160,7 @@ class OffHeapCacheAccountingTest {
     }
 
     @Test
-    void statsDoesNotSilentlyClampOverflowedEvictionCountFromDisk() throws Exception {
+    void statsRejectsNegativeEvictionCountFromDisk() throws Exception {
         final OffHeapCache<String, byte[]> cache = OffHeapCache.<String, byte[]> builder().capacityInMB(1).evictDelay(0).build();
         try {
             final Field counter = AbstractOffHeapCache.class.getDeclaredField("evictionCountFromDisk");
@@ -378,6 +280,66 @@ class OffHeapCacheAccountingTest {
         }
     }
 
+    /**
+     * Disk-timing statistics sampled by {@link AbstractOffHeapCache#stats}
+     * while puts record new observations concurrently are always valid: once a write was counted,
+     * {@code min}, {@code max}, and {@code avg} are finite and ordered (a torn sample, such as a
+     * positive count with an unset minimum, must never surface).
+     */
+    @Test
+    void statisticsRemainValidDuringConcurrentDiskWrites() throws Exception {
+        final Map<String, byte[]> memStore = new ConcurrentHashMap<>();
+
+        final OffHeapCache<String, Account> diskCache = OffHeapCache.<String, Account> builder()
+                .capacityInMB(8)
+                .evictDelay(0)
+                .defaultLiveTime(1000_000)
+                .defaultMaxIdleTime(1000_000)
+                .offHeapStore(newInMemoryStore(memStore))
+                .storeSelector((k, v, size) -> 2) // disk only: every put records a store-write time
+                .statsTimeOnDisk(true)
+                .build();
+
+        final ExecutorService executor = Executors.newFixedThreadPool(2);
+        final CountDownLatch firstWrite = new CountDownLatch(1);
+        final CountDownLatch firstSample = new CountDownLatch(1);
+        try {
+            final Future<?> writer = executor.submit(() -> {
+                for (int i = 0; i < 1_000; i++) {
+                    final Account account = new Account();
+                    account.setId(i);
+                    account.setFirstName("x".repeat(2_048));
+                    assertTrue(diskCache.put("k" + i % 64, account));
+                    if (i == 0) {
+                        firstWrite.countDown();
+                        assertTrue(firstSample.await(5, TimeUnit.SECONDS));
+                    }
+                }
+                return null;
+            });
+            final Future<?> reader = executor.submit(() -> {
+                assertTrue(firstWrite.await(5, TimeUnit.SECONDS));
+                for (int i = 0; i < 1_000; i++) {
+                    final var snapshot = diskCache.stats();
+                    final var timing = snapshot.writeToDiskTimeStats();
+                    assertTrue(snapshot.putCountToDisk() > 0);
+                    assertTrue(Double.isFinite(timing.min()) && Double.isFinite(timing.max()) && Double.isFinite(timing.avg()));
+                    assertTrue(timing.min() >= 0 && timing.min() <= timing.avg() && timing.avg() <= timing.max());
+                    firstSample.countDown();
+                }
+                return null;
+            });
+            writer.get(15, TimeUnit.SECONDS);
+            reader.get(15, TimeUnit.SECONDS);
+            assertEquals(1_000, diskCache.stats().putCountToDisk());
+        } finally {
+            firstSample.countDown();
+            executor.shutdownNow();
+            assertTrue(executor.awaitTermination(5, TimeUnit.SECONDS));
+            diskCache.close();
+        }
+    }
+
     @Test
     void concurrentTimingStatsMaintainValidOrderingUnderContention() throws Exception {
         final Map<String, byte[]> disk = new ConcurrentHashMap<>();
@@ -412,6 +374,7 @@ class OffHeapCacheAccountingTest {
             }
         } finally {
             pool.shutdownNow();
+            assertTrue(pool.awaitTermination(5, TimeUnit.SECONDS));
             cache.close();
         }
     }

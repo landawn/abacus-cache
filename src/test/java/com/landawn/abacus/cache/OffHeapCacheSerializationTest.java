@@ -14,6 +14,7 @@ import static org.junit.jupiter.api.Assertions.assertTrue;
 import java.nio.charset.StandardCharsets;
 import java.sql.Timestamp;
 import java.time.Instant;
+import java.util.Date;
 import java.util.Map;
 import java.util.UUID;
 import java.util.concurrent.ConcurrentHashMap;
@@ -42,7 +43,7 @@ class OffHeapCacheSerializationTest {
     @ParameterizedTest
     @EnumSource(OffHeapBackend.class)
     void kryoDateSubclassesUseTheRecordedTypeAndDefaultDatePrecision(final OffHeapBackend backend) {
-        final java.util.Date date = new java.util.Date(12345L) {
+        final Date date = new Date(12345L) {
         };
         final ExtendedTimestamp timestamp = new ExtendedTimestamp();
         timestamp.setNanos(123_456_789);
@@ -54,7 +55,7 @@ class OffHeapCacheSerializationTest {
             assertTrue(cache.put("array", new ExtendedTimestamp[] { timestamp, null }));
             final Object restoredDate = cache.getOrNull("date");
             final Object restoredTimestamp = cache.getOrNull("timestamp");
-            assertEquals(java.util.Date.class, restoredDate.getClass());
+            assertEquals(Date.class, restoredDate.getClass());
             assertEquals(date, restoredDate);
             assertEquals(Timestamp.class, restoredTimestamp.getClass());
             assertEquals(millis, restoredTimestamp);
@@ -127,7 +128,7 @@ class OffHeapCacheSerializationTest {
     }
 
     @Test
-    void oversizedKryoArrayStillReachesTheSelectorAndDiskStore() {
+    void oversizedKryoArrayReachesTheSelectorAndDiskStore() {
         final double[] values = new double[AbstractOffHeapCache.SEGMENT_SIZE / Double.BYTES];
         final AtomicInteger reportedSize = new AtomicInteger();
         final OffHeapCache<String, double[]> selected = OffHeapCache.<String, double[]> builder()
@@ -195,7 +196,7 @@ class OffHeapCacheSerializationTest {
      * interleaved normal put/get round-trips.
      */
     @Test
-    void putSerializerThrowsPropagatesAndCacheStaysUsable() {
+    void putPropagatesSerializerExceptionAndLeavesCacheUsable() {
         final OffHeapCache<String, String> c = OffHeapCache.<String, String> builder().capacityInMB(8).evictDelay(0).serializer((v, os) -> {
             if (v.startsWith("BOOM")) {
                 throw new IllegalStateException("serialization failed for: " + v);
@@ -230,6 +231,7 @@ class OffHeapCacheSerializationTest {
                 .evictDelay(0)
                 .offHeapStore(newInMemoryStore(backing))
                 .storeSelector((k, v, size) -> "disk".equals(k) ? 2 : 1)
+                .statsTimeOnDisk(true)
                 .serializer((value, output) -> {
                     final byte[] bytes = value.getBytes(StandardCharsets.UTF_8);
                     output.write(bytes, 0, bytes.length);
@@ -249,34 +251,6 @@ class OffHeapCacheSerializationTest {
             assertEquals(0L, stats.hitCount());
             assertEquals(0L, stats.hitCountFromDisk());
             assertEquals(0L, stats.getCount());
-        } finally {
-            cache.close();
-        }
-    }
-
-    /** A failed custom deserialization is not a successful disk hit. */
-    @Test
-    void throwingDeserializerDoesNotIncrementDiskHitCount() {
-        final Map<String, byte[]> backing = new ConcurrentHashMap<>();
-
-        final OffHeapCache<String, String> cache = OffHeapCache.<String, String> builder()
-                .capacityInMB(1)
-                .evictDelay(0)
-                .offHeapStore(newInMemoryStore(backing))
-                .storeSelector((k, v, size) -> 2)
-                .statsTimeOnDisk(true)
-                .serializer((value, output) -> {
-                    final byte[] bytes = value.getBytes(StandardCharsets.UTF_8);
-                    output.write(bytes, 0, bytes.length);
-                })
-                .deserializer((bytes, type) -> {
-                    throw new IllegalStateException("cannot deserialize");
-                })
-                .build();
-        try {
-            assertTrue(cache.put("k", "value"));
-            assertThrows(IllegalStateException.class, () -> cache.getOrNull("k"));
-            assertEquals(0L, cache.stats().hitCountFromDisk());
         } finally {
             cache.close();
         }
@@ -311,28 +285,11 @@ class OffHeapCacheSerializationTest {
     @Test
     void diskDeserializerReturningNullIsReportedAsConfigurationFailure() {
         final Map<String, byte[]> memStore = new ConcurrentHashMap<>();
-        final OffHeapStore<String> inMemoryStore = new OffHeapStore<>() {
-            @Override
-            public byte[] get(final String key) {
-                return memStore.get(key);
-            }
-
-            @Override
-            public boolean put(final String key, final byte[] value) {
-                memStore.put(key, value);
-                return true;
-            }
-
-            @Override
-            public boolean remove(final String key) {
-                return memStore.remove(key) != null;
-            }
-        };
 
         final OffHeapCache<String, String> diskCache = OffHeapCache.<String, String> builder().capacityInMB(1).evictDelay(0).serializer((value, output) -> {
             final byte[] bytes = value.getBytes(StandardCharsets.UTF_8);
             output.write(bytes, 0, bytes.length);
-        }).deserializer((bytes, type) -> null).offHeapStore(inMemoryStore).storeSelector((key, value, size) -> 2).build();
+        }).deserializer((bytes, type) -> null).offHeapStore(newInMemoryStore(memStore)).storeSelector((key, value, size) -> 2).build();
 
         try {
             assertTrue(diskCache.put("key", "value"));

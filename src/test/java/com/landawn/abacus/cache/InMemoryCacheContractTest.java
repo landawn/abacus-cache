@@ -26,7 +26,7 @@ class InMemoryCacheContractTest {
     private Cache<String, String> cache;
     private CacheManager manager;
 
-    // All three wrappers must reject a null key consistently before delegating.
+    // All three wrappers must validate null keys and values consistently before delegating.
     @ParameterizedTest
     @EnumSource(Backend.class)
     void getOrNullRejectsNullKeys(final Backend backend) {
@@ -35,10 +35,21 @@ class InMemoryCacheContractTest {
     }
 
     @ParameterizedTest
-    @EnumSource(value = Backend.class, names = { "CAFFEINE", "EHCACHE" })
-    void adapterPutRejectsANullKeyEvenWithExpirationDisabled(final Backend backend) {
+    @EnumSource(Backend.class)
+    void putRejectsNullKeys(final Backend backend) {
         open(backend);
+        assertThrows(IllegalArgumentException.class, () -> cache.put(null, "v"));
         assertThrows(IllegalArgumentException.class, () -> cache.put(null, "v", 0, 0));
+        assertThrows(IllegalArgumentException.class, () -> cache.put(null, "v", 1000, 1000));
+    }
+
+    @ParameterizedTest
+    @EnumSource(Backend.class)
+    void putRejectsNullValues(final Backend backend) {
+        open(backend);
+        assertThrows(IllegalArgumentException.class, () -> cache.put("k", null));
+        assertThrows(IllegalArgumentException.class, () -> cache.put("k", null, 0, 0));
+        assertThrows(IllegalArgumentException.class, () -> cache.put("k", null, 1000, 1000));
     }
 
     @ParameterizedTest
@@ -49,7 +60,7 @@ class InMemoryCacheContractTest {
     }
 
     @ParameterizedTest
-    @EnumSource(value = Backend.class, names = { "CAFFEINE", "EHCACHE" })
+    @EnumSource(Backend.class)
     void removeMakesTheStoredValueUnavailable(final Backend backend) {
         open(backend);
         cache.put("k", "v", 0, 0);
@@ -65,7 +76,7 @@ class InMemoryCacheContractTest {
     }
 
     @ParameterizedTest
-    @EnumSource(value = Backend.class, names = { "CAFFEINE", "EHCACHE" })
+    @EnumSource(Backend.class)
     void containsKeyDistinguishesPresentAndMissingEntries(final Backend backend) {
         open(backend);
         cache.put("k", "v", 0, 0);

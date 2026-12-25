@@ -29,9 +29,7 @@ class KryoFallbackTest {
     @ValueSource(booleans = { false, true })
     @ResourceLock(LogCapture.RESOURCE)
     void fallbackWarnsOnceOnlyWhenKryoIsInstalled(final boolean installed) throws Exception {
-        final Class<?> fallback = Class.forName(KryoFallback.class.getName(), true, new IsolatedCacheClassLoader(installed));
-        final Method warn = fallback.getDeclaredMethod("warnIfInstalled");
-        warn.setAccessible(true);
+        final Method warn = warnIfInstalledMethod(new IsolatedCacheClassLoader(installed));
         try (LogCapture log = new LogCapture(KryoFallback.class, Level.WARN)) {
             warn.invoke(null);
             warn.invoke(null);
@@ -47,8 +45,7 @@ class KryoFallbackTest {
     void fallbackWarningFailureDoesNotReachTheCaller(final boolean loggerFails) throws Exception {
         final IsolatedCacheClassLoader loader = loggerFails ? new IsolatedCacheClassLoader(true)
                 : new IsolatedCacheClassLoader(new IllegalStateException("class loader stopped"));
-        final Method warn = Class.forName(KryoFallback.class.getName(), true, loader).getDeclaredMethod("warnIfInstalled");
-        warn.setAccessible(true);
+        final Method warn = warnIfInstalledMethod(loader);
         try (LogCapture log = new LogCapture(KryoFallback.class, Level.WARN)) {
             if (loggerFails) {
                 log.failOnWrite();
@@ -62,9 +59,7 @@ class KryoFallbackTest {
     @ResourceLock(LogCapture.RESOURCE)
     void fallbackWarningPreservesAnInterruptConsumedByTheAppender() throws Exception {
         // The diagnostic runs once per class loader. Avoid changing the application's shared flag.
-        final Class<?> fallback = Class.forName(KryoFallback.class.getName(), true, new IsolatedCacheClassLoader(true));
-        final Method warn = fallback.getDeclaredMethod("warnIfInstalled");
-        warn.setAccessible(true);
+        final Method warn = warnIfInstalledMethod(new IsolatedCacheClassLoader(true));
         try (LogCapture logs = new LogCapture(KryoFallback.class, Level.WARN)) {
             logs.addFilter(new AbstractFilter() {
                 @Override
@@ -84,5 +79,12 @@ class KryoFallbackTest {
             warn.invoke(null);
             assertEquals(1, logs.messages().size());
         }
+    }
+
+    private static Method warnIfInstalledMethod(final ClassLoader loader) throws ReflectiveOperationException {
+        final Class<?> fallback = Class.forName(KryoFallback.class.getName(), true, loader);
+        final Method warn = fallback.getDeclaredMethod("warnIfInstalled");
+        warn.setAccessible(true);
+        return warn;
     }
 }

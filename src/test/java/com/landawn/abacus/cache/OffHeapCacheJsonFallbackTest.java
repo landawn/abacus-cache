@@ -25,21 +25,37 @@ import java.util.AbstractQueue;
 import java.util.AbstractSequentialList;
 import java.util.ArrayList;
 import java.util.Arrays;
+import java.util.Collection;
 import java.util.Collections;
 import java.util.Date;
 import java.util.Deque;
+import java.util.EnumMap;
+import java.util.EnumSet;
+import java.util.LinkedHashMap;
+import java.util.LinkedHashSet;
 import java.util.LinkedList;
 import java.util.List;
 import java.util.Map;
 import java.util.NavigableMap;
 import java.util.NavigableSet;
+import java.util.Optional;
+import java.util.OptionalDouble;
+import java.util.OptionalInt;
 import java.util.Queue;
+import java.util.SequencedCollection;
+import java.util.SequencedMap;
+import java.util.SequencedSet;
+import java.util.Set;
 import java.util.TreeMap;
 import java.util.TreeSet;
+import java.util.concurrent.ArrayBlockingQueue;
+import java.util.concurrent.BlockingQueue;
 import java.util.concurrent.ConcurrentNavigableMap;
 import java.util.concurrent.ConcurrentSkipListMap;
 import java.util.concurrent.LinkedBlockingQueue;
+import java.util.concurrent.LinkedTransferQueue;
 import java.util.concurrent.TimeUnit;
+import java.util.concurrent.TransferQueue;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.function.BiConsumer;
 
@@ -50,6 +66,7 @@ import org.junit.jupiter.params.provider.ValueSource;
 import org.mockito.MockedStatic;
 import org.mockito.Mockito;
 
+import com.landawn.abacus.annotation.JsonXmlField;
 import com.landawn.abacus.parser.Parser;
 import com.landawn.abacus.parser.ParserFactory;
 import com.landawn.abacus.util.ByteArrayOutputStream;
@@ -73,9 +90,9 @@ class OffHeapCacheJsonFallbackTest {
                 // An isolated high surrogate, an isolated low surrogate, then a valid supplementary code point.
                 final String mixed = "\uD800x\uDC00\uD83D\uDCBC";
                 for (final Object value : List.of(mixed, "", "\\uD800", '\uD800', '\uDC00', MutableChar.of('\uD800'), u.OptionalChar.of('\uDC00'),
-                        u.OptionalChar.empty(), java.util.Optional.of(mixed), java.util.Optional.of(""), java.util.Optional.empty(),
-                        java.util.Optional.of(true), java.util.Optional.of(123), u.Optional.of(mixed), u.Optional.of(""), u.Optional.empty(),
-                        u.Nullable.of(mixed), u.Nullable.of(""), u.Nullable.of(null), u.Nullable.empty(), Holder.of(mixed), Holder.of(""), Holder.of(null))) {
+                        u.OptionalChar.empty(), Optional.of(mixed), Optional.of(""), Optional.empty(), Optional.of(true), Optional.of(123),
+                        u.Optional.of(mixed), u.Optional.of(""), u.Optional.empty(), u.Nullable.of(mixed), u.Nullable.of(""), u.Nullable.of(null),
+                        u.Nullable.empty(), Holder.of(mixed), Holder.of(""), Holder.of(null))) {
                     assertTrue(cache.put("key", value));
                     assertEquals(value, cache.getOrNull("key"), value.getClass().getName());
                 }
@@ -118,9 +135,8 @@ class OffHeapCacheJsonFallbackTest {
             parsers.when(ParserFactory::isKryoParserAvailable).thenReturn(false);
             final BiConsumer<Object, ByteArrayOutputStream> writer = (BiConsumer<Object, ByteArrayOutputStream>) classes.field("SERIALIZER").get(null);
             final var parser = ParserFactory.createJsonParser();
-            for (final Object[] source : List.of(new java.util.Optional<?>[] { java.util.Optional.empty(), java.util.Optional.of("null") },
-                    new java.util.Optional<?>[][] { null, { java.util.Optional.of("value") } },
-                    new java.util.OptionalInt[][] { null, { java.util.OptionalInt.empty() } },
+            for (final Object[] source : List.of(new Optional<?>[] { Optional.empty(), Optional.of("null") },
+                    new Optional<?>[][] { null, { Optional.of("value") } }, new OptionalInt[][] { null, { OptionalInt.empty() } },
                     new u.Nullable<?>[][] { { u.Nullable.empty(), u.Nullable.of("") }, null, {} }, new Holder<?>[][] { null, { Holder.of(1) } })) {
                 final ByteArrayOutputStream output = new ByteArrayOutputStream();
                 final ByteArrayOutputStream expected = new ByteArrayOutputStream();
@@ -140,9 +156,9 @@ class OffHeapCacheJsonFallbackTest {
             parsers.when(ParserFactory::isKryoParserAvailable).thenReturn(false);
             final Cache<String, Object> cache = classes.newCache(backend);
             try {
-                for (final Object[] source : List.of(new java.util.Optional<?>[] { java.util.Optional.empty(), null, java.util.Optional.of("") },
-                        new java.util.OptionalInt[] { null, java.util.OptionalInt.empty(), java.util.OptionalInt.of(0) },
-                        new java.util.OptionalDouble[] { null, java.util.OptionalDouble.of(-0.0), java.util.OptionalDouble.of(Double.MAX_VALUE) },
+                for (final Object[] source : List.of(new Optional<?>[] { Optional.empty(), null, Optional.of("") },
+                        new OptionalInt[] { null, OptionalInt.empty(), OptionalInt.of(0) },
+                        new OptionalDouble[] { null, OptionalDouble.of(-0.0), OptionalDouble.of(Double.MAX_VALUE) },
                         new u.Optional<?>[] { null, u.Optional.empty(), u.Optional.of(List.of(1, 2)) },
                         new u.OptionalBoolean[] { null, u.OptionalBoolean.of(false), u.OptionalBoolean.empty() },
                         new u.OptionalChar[] { u.OptionalChar.of('\uD800'), u.OptionalChar.empty(), null },
@@ -182,8 +198,8 @@ class OffHeapCacheJsonFallbackTest {
     void jsonFallbackKeepsReadingLegacyWrapperArraysAndNestedTimestampMilliseconds() {
         final var parser = ParserFactory.createJsonParser();
         final byte[] wrappers = "[null, \"\", \"value\"]".getBytes(StandardCharsets.UTF_8);
-        assertArrayEquals(new java.util.Optional<?>[] { java.util.Optional.empty(), java.util.Optional.of(""), java.util.Optional.of("value") },
-                (Object[]) AbstractOffHeapCache.deserializeJsonFallback(parser, wrappers, N.typeOf(java.util.Optional[].class)));
+        assertArrayEquals(new Optional<?>[] { Optional.empty(), Optional.of(""), Optional.of("value") },
+                (Object[]) AbstractOffHeapCache.deserializeJsonFallback(parser, wrappers, N.typeOf(Optional[].class)));
         final byte[] times = "[[-1, null, 0], null, []]".getBytes(StandardCharsets.UTF_8);
         assertArrayEquals(new Timestamp[][] { { new Timestamp(-1), null, new Timestamp(0) }, null, {} },
                 (Object[]) AbstractOffHeapCache.deserializeJsonFallback(parser, times, N.typeOf(Timestamp[][].class)));
@@ -382,7 +398,7 @@ class OffHeapCacheJsonFallbackTest {
     // Time arrays
 
     @Test
-    void jsonTimeArraysStillReadEarlierEpochMilliseconds() {
+    void jsonTimeArraysReadLegacyEpochMilliseconds() {
         final byte[] bytes = "[[-1, null, 0], null, []]".getBytes(StandardCharsets.UTF_8);
         assertArrayEquals(new Instant[][] { { Instant.ofEpochMilli(-1), null, Instant.EPOCH }, null, {} },
                 (Instant[][]) AbstractOffHeapCache.deserializeJsonFallback(ParserFactory.createJsonParser(), bytes, N.typeOf(Instant[][].class)));
@@ -507,8 +523,8 @@ class OffHeapCacheJsonFallbackTest {
                 assertTrue(cache.put("key", "a value with \"quotes\""));
                 assertEquals("a value with \"quotes\"", cache.getOrNull("key"));
 
-                assertTrue(cache.put("enum", java.util.concurrent.TimeUnit.SECONDS));
-                assertEquals(java.util.concurrent.TimeUnit.SECONDS, cache.getOrNull("enum"));
+                assertTrue(cache.put("enum", TimeUnit.SECONDS));
+                assertEquals(TimeUnit.SECONDS, cache.getOrNull("enum"));
 
                 assertTrue(cache.put("bodyEnum", ConstantBodyEnum.ALPHA));
                 assertEquals(ConstantBodyEnum.ALPHA, cache.getOrNull("bodyEnum"));
@@ -516,11 +532,11 @@ class OffHeapCacheJsonFallbackTest {
                 assertTrue(cache.put("list", List.of("a", "b")));
                 assertEquals(List.of("a", "b"), cache.getOrNull("list"));
 
-                assertTrue(cache.put("set", java.util.Set.of("x", "y")));
-                assertEquals(java.util.Set.of("x", "y"), cache.getOrNull("set"));
+                assertTrue(cache.put("set", Set.of("x", "y")));
+                assertEquals(Set.of("x", "y"), cache.getOrNull("set"));
 
-                assertTrue(cache.put("map", java.util.Map.of("k1", "v1")));
-                assertEquals(java.util.Map.of("k1", "v1"), cache.getOrNull("map"));
+                assertTrue(cache.put("map", Map.of("k1", "v1")));
+                assertEquals(Map.of("k1", "v1"), cache.getOrNull("map"));
 
                 // Regression: the JSON writer emits an enum constant's JSON name, which Enum.valueOf
                 // (constant names only) rejected on read after a successful put.
@@ -531,95 +547,93 @@ class OffHeapCacheJsonFallbackTest {
 
                 // Regression: plain Collection wrappers were not mapped to an instantiable type, so
                 // the read failed with "no default constructor" after a successful put.
-                assertTrue(cache.put("unmodifiableCollection", java.util.Collections.unmodifiableCollection(new ArrayList<>(List.of("a", "b")))));
-                assertEquals(List.of("a", "b"), new ArrayList<>((java.util.Collection<?>) cache.getOrNull("unmodifiableCollection")));
-                assertTrue(cache.put("synchronizedCollection", java.util.Collections.synchronizedCollection(new ArrayList<>(List.of("c")))));
-                assertEquals(List.of("c"), new ArrayList<>((java.util.Collection<?>) cache.getOrNull("synchronizedCollection")));
+                assertTrue(cache.put("unmodifiableCollection", Collections.unmodifiableCollection(new ArrayList<>(List.of("a", "b")))));
+                assertEquals(List.of("a", "b"), new ArrayList<>((Collection<?>) cache.getOrNull("unmodifiableCollection")));
+                assertTrue(cache.put("synchronizedCollection", Collections.synchronizedCollection(new ArrayList<>(List.of("c")))));
+                assertEquals(List.of("c"), new ArrayList<>((Collection<?>) cache.getOrNull("synchronizedCollection")));
 
                 // Documented limitation: only the top-level type is restored, so elements come back
                 // in their JSON-native form.
-                assertTrue(cache.put("enumSet", java.util.EnumSet.of(java.util.concurrent.TimeUnit.SECONDS)));
-                assertEquals(java.util.Set.of("SECONDS"), cache.getOrNull("enumSet"));
+                assertTrue(cache.put("enumSet", EnumSet.of(TimeUnit.SECONDS)));
+                assertEquals(Set.of("SECONDS"), cache.getOrNull("enumSet"));
                 // Regression: classes the parser cannot instantiate were written fine but failed to read
                 // back, top-level (EnumMap: no enum key type) or as an array's component type (abstract
                 // EnumSet). They come back as their standard interface types.
-                final java.util.EnumMap<java.util.concurrent.TimeUnit, String> enumMap = new java.util.EnumMap<>(java.util.concurrent.TimeUnit.class);
-                enumMap.put(java.util.concurrent.TimeUnit.SECONDS, "s");
+                final EnumMap<TimeUnit, String> enumMap = new EnumMap<>(TimeUnit.class);
+                enumMap.put(TimeUnit.SECONDS, "s");
                 assertTrue(cache.put("enumMap", enumMap));
-                assertEquals(java.util.Map.of("SECONDS", "s"), cache.getOrNull("enumMap"));
-                assertTrue(cache.put("enumSetArray", new java.util.EnumSet<?>[] { java.util.EnumSet.of(java.util.concurrent.TimeUnit.SECONDS) }));
+                assertEquals(Map.of("SECONDS", "s"), cache.getOrNull("enumMap"));
+                assertTrue(cache.put("enumSetArray", new EnumSet<?>[] { EnumSet.of(TimeUnit.SECONDS) }));
                 final Object enumSets = cache.getOrNull("enumSetArray");
-                assertEquals(java.util.LinkedHashSet[].class, enumSets.getClass(), "a LinkedHashSet does not fit EnumSet[], so the array is read as is");
-                assertEquals(java.util.List.of(java.util.Set.of("SECONDS")), java.util.Arrays.asList((java.util.Set<?>[]) enumSets));
+                assertEquals(LinkedHashSet[].class, enumSets.getClass(), "a LinkedHashSet does not fit EnumSet[], so the array is read as is");
+                assertEquals(List.of(Set.of("SECONDS")), Arrays.asList((Set<?>[]) enumSets));
 
                 // Regression: an array declared with a collection or map interface newer than the classic
                 // ones was written fine but failed to read back. It is now read through a class
                 // implementing that interface (keeping insertion order) and copied back into an array of
                 // the declared type: a narrower ArrayList[] rejected other implementations with
                 // ArrayStoreException.
-                assertTrue(cache.put("sequencedSets", new java.util.SequencedSet<?>[] { new java.util.LinkedHashSet<>(List.of("b", "a")) }));
+                assertTrue(cache.put("sequencedSets", new SequencedSet<?>[] { new LinkedHashSet<>(List.of("b", "a")) }));
                 final Object sequencedSets = cache.getOrNull("sequencedSets");
-                assertEquals(java.util.SequencedSet[].class, sequencedSets.getClass());
-                assertEquals(List.of("b", "a"), new ArrayList<>(((java.util.SequencedSet<?>[]) sequencedSets)[0]));
+                assertEquals(SequencedSet[].class, sequencedSets.getClass());
+                assertEquals(List.of("b", "a"), new ArrayList<>(((SequencedSet<?>[]) sequencedSets)[0]));
 
-                assertTrue(cache.put("sequencedCollections", new java.util.SequencedCollection<?>[] { new ArrayList<>(List.of("b", "a")) }));
+                assertTrue(cache.put("sequencedCollections", new SequencedCollection<?>[] { new ArrayList<>(List.of("b", "a")) }));
                 final Object sequencedCollections = cache.getOrNull("sequencedCollections");
-                assertEquals(java.util.SequencedCollection[].class, sequencedCollections.getClass());
-                assertEquals(List.of("b", "a"), new ArrayList<>(((java.util.SequencedCollection<?>[]) sequencedCollections)[0]));
-                ((java.util.SequencedCollection<?>[]) sequencedCollections)[0] = new java.util.LinkedList<>(List.of("c")); // no ArrayStoreException
+                assertEquals(SequencedCollection[].class, sequencedCollections.getClass());
+                assertEquals(List.of("b", "a"), new ArrayList<>(((SequencedCollection<?>[]) sequencedCollections)[0]));
+                ((SequencedCollection<?>[]) sequencedCollections)[0] = new LinkedList<>(List.of("c")); // no ArrayStoreException
 
-                assertTrue(cache.put("nestedSequencedSets", new java.util.SequencedSet<?>[][] { { new java.util.LinkedHashSet<>(List.of("x")) } }));
+                assertTrue(cache.put("nestedSequencedSets", new SequencedSet<?>[][] { { new LinkedHashSet<>(List.of("x")) } }));
                 final Object nestedSequencedSets = cache.getOrNull("nestedSequencedSets");
-                assertEquals(java.util.SequencedSet[][].class, nestedSequencedSets.getClass());
-                assertEquals(java.util.SequencedSet[].class, ((Object[]) nestedSequencedSets)[0].getClass());
-                assertEquals(java.util.Set.of("x"), ((java.util.SequencedSet<?>[][]) nestedSequencedSets)[0][0]);
+                assertEquals(SequencedSet[][].class, nestedSequencedSets.getClass());
+                assertEquals(SequencedSet[].class, ((Object[]) nestedSequencedSets)[0].getClass());
+                assertEquals(Set.of("x"), ((SequencedSet<?>[][]) nestedSequencedSets)[0][0]);
 
-                final java.util.LinkedHashMap<String, String> ordered = new java.util.LinkedHashMap<>();
+                final LinkedHashMap<String, String> ordered = new LinkedHashMap<>();
                 ordered.put("b", "1");
                 ordered.put("a", "2");
-                assertTrue(cache.put("sequencedMaps", new java.util.SequencedMap<?, ?>[] { ordered }));
+                assertTrue(cache.put("sequencedMaps", new SequencedMap<?, ?>[] { ordered }));
                 final Object sequencedMaps = cache.getOrNull("sequencedMaps");
-                assertEquals(java.util.SequencedMap[].class, sequencedMaps.getClass());
-                assertEquals(ordered, ((java.util.SequencedMap<?, ?>[]) sequencedMaps)[0]);
-                assertEquals(List.of("b", "a"), new ArrayList<>(((java.util.SequencedMap<?, ?>[]) sequencedMaps)[0].keySet()));
+                assertEquals(SequencedMap[].class, sequencedMaps.getClass());
+                assertEquals(ordered, ((SequencedMap<?, ?>[]) sequencedMaps)[0]);
+                assertEquals(List.of("b", "a"), new ArrayList<>(((SequencedMap<?, ?>[]) sequencedMaps)[0].keySet()));
 
-                assertTrue(cache.put("transferQueues",
-                        new java.util.concurrent.TransferQueue<?>[] { new java.util.concurrent.LinkedTransferQueue<>(List.of("b", "a")) }));
+                assertTrue(cache.put("transferQueues", new TransferQueue<?>[] { new LinkedTransferQueue<>(List.of("b", "a")) }));
                 final Object transferQueues = cache.getOrNull("transferQueues");
-                assertEquals(java.util.concurrent.TransferQueue[].class, transferQueues.getClass());
-                assertEquals(List.of("b", "a"), new ArrayList<>(((java.util.concurrent.TransferQueue<?>[]) transferQueues)[0]));
+                assertEquals(TransferQueue[].class, transferQueues.getClass());
+                assertEquals(List.of("b", "a"), new ArrayList<>(((TransferQueue<?>[]) transferQueues)[0]));
 
                 // Regression: JDK classes the parser cannot instantiate were read as their bare interface,
                 // which the parser builds as a HashMap/HashSet/LinkedList: iteration order was lost, and
                 // a value declared as a SequencedMap, SequencedSet or BlockingQueue failed with
                 // ClassCastException. They now read as a class implementing all of their interfaces.
-                final java.util.LinkedHashMap<String, String> insertionOrdered = new java.util.LinkedHashMap<>();
+                final LinkedHashMap<String, String> insertionOrdered = new LinkedHashMap<>();
                 insertionOrdered.put("b", "1");
                 insertionOrdered.put("a", "2");
-                assertTrue(cache.put("unmodifiableMap", java.util.Collections.unmodifiableMap(insertionOrdered)));
+                assertTrue(cache.put("unmodifiableMap", Collections.unmodifiableMap(insertionOrdered)));
                 final Object unmodifiableMap = cache.getOrNull("unmodifiableMap");
-                assertTrue(unmodifiableMap instanceof java.util.LinkedHashMap<?, ?>, String.valueOf(unmodifiableMap.getClass()));
-                assertEquals(List.of("b", "a"), new ArrayList<>(((java.util.Map<?, ?>) unmodifiableMap).keySet()));
+                assertTrue(unmodifiableMap instanceof LinkedHashMap<?, ?>, String.valueOf(unmodifiableMap.getClass()));
+                assertEquals(List.of("b", "a"), new ArrayList<>(((Map<?, ?>) unmodifiableMap).keySet()));
 
-                assertTrue(cache.put("sequencedMap", java.util.Collections.unmodifiableSequencedMap(insertionOrdered)));
-                assertTrue(cache.getOrNull("sequencedMap") instanceof java.util.SequencedMap<?, ?>);
+                assertTrue(cache.put("sequencedMap", Collections.unmodifiableSequencedMap(insertionOrdered)));
+                assertTrue(cache.getOrNull("sequencedMap") instanceof SequencedMap<?, ?>);
 
                 assertTrue(cache.put("keySet", insertionOrdered.keySet()));
                 final Object keySet = cache.getOrNull("keySet");
-                assertTrue(keySet instanceof java.util.SequencedSet<?>, String.valueOf(keySet.getClass()));
-                assertEquals(List.of("b", "a"), new ArrayList<>((java.util.Set<?>) keySet));
+                assertTrue(keySet instanceof SequencedSet<?>, String.valueOf(keySet.getClass()));
+                assertEquals(List.of("b", "a"), new ArrayList<>((Set<?>) keySet));
 
-                final java.util.concurrent.ArrayBlockingQueue<String> bounded = new java.util.concurrent.ArrayBlockingQueue<>(2);
+                final ArrayBlockingQueue<String> bounded = new ArrayBlockingQueue<>(2);
                 bounded.add("x");
                 assertTrue(cache.put("blockingQueue", bounded));
                 final Object blockingQueue = cache.getOrNull("blockingQueue");
-                assertTrue(blockingQueue instanceof java.util.concurrent.BlockingQueue<?>, String.valueOf(blockingQueue.getClass()));
-                assertEquals(List.of("x"), new ArrayList<>((java.util.Collection<?>) blockingQueue));
+                assertTrue(blockingQueue instanceof BlockingQueue<?>, String.valueOf(blockingQueue.getClass()));
+                assertEquals(List.of("x"), new ArrayList<>((Collection<?>) blockingQueue));
 
                 // ...while an array keeps its component type.
-                assertTrue(cache.put("enumArray", new java.util.concurrent.TimeUnit[] { java.util.concurrent.TimeUnit.SECONDS }));
-                assertArrayEquals(new java.util.concurrent.TimeUnit[] { java.util.concurrent.TimeUnit.SECONDS },
-                        (java.util.concurrent.TimeUnit[]) cache.getOrNull("enumArray"));
+                assertTrue(cache.put("enumArray", new TimeUnit[] { TimeUnit.SECONDS }));
+                assertArrayEquals(new TimeUnit[] { TimeUnit.SECONDS }, (TimeUnit[]) cache.getOrNull("enumArray"));
             } finally {
                 cache.close();
             }
@@ -630,7 +644,7 @@ class OffHeapCacheJsonFallbackTest {
 
     @ParameterizedTest
     @ValueSource(booleans = { true, false })
-    void singleCustomJsonCallbackStillUsesThePlainParserFormat(final boolean customWriter) throws Exception {
+    void singleCustomJsonCallbackUsesThePlainParserFormat(final boolean customWriter) throws Exception {
         try (MockedStatic<ParserFactory> parsers = mockStatic(ParserFactory.class, Mockito.CALLS_REAL_METHODS);
              IsolatedOffHeapClasses classes = new IsolatedOffHeapClasses()) {
             parsers.when(ParserFactory::isKryoParserAvailable).thenReturn(false);
@@ -668,7 +682,7 @@ class OffHeapCacheJsonFallbackTest {
     // Fixtures
 
     enum AliasedEnum {
-        @com.landawn.abacus.annotation.JsonXmlField(name = "renamed")
+        @JsonXmlField(name = "renamed")
         ORIGINAL, PLAIN
     }
 

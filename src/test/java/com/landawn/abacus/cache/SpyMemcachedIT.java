@@ -37,7 +37,7 @@ import net.spy.memcached.transcoders.SerializingTranscoder;
 
 class SpyMemcachedIT {
 
-    private static final String SERVER_URL = com.landawn.abacus.cache.MemcachedTestSupport.serverUrl();
+    private static final String SERVER_URL = MemcachedTestSupport.serverUrl();
 
     private static SpyMemcached<Object> cache;
 
@@ -84,6 +84,30 @@ class SpyMemcachedIT {
     // Reads
 
     @Test
+    void getReturnsNullForMissingKey() {
+        assertNull(cache.get("missing"));
+    }
+
+    @Test
+    void getReturnsValue() {
+        cache.put("user:1", "hello", 60_000);
+        assertEquals("hello", cache.get("user:1"));
+    }
+
+    @Test
+    void containsKeyHandlesSerializedNullsAndNativeCounters() {
+        assertFalse(cache.containsKey("maybe-null"));
+        assertTrue(cache.put("maybe-null", null, 60_000));
+        assertTrue(cache.containsKey("maybe-null"));
+        assertNull(cache.get("maybe-null"));
+        assertEquals(42L, cache.incr("counter", 1, 42L, 60_000L));
+        assertTrue(cache.containsKey("counter"));
+        assertEquals(43L, cache.incr("counter"));
+        assertTrue(cache.remove("counter"));
+        assertFalse(cache.containsKey("counter"));
+    }
+
+    @Test
     void rejectedDecoderSetupLeavesTheNextReplyReadable() throws Exception {
         final IllegalStateException rejection = new IllegalStateException("decoder unavailable");
         final AtomicInteger attempts = new AtomicInteger();
@@ -108,38 +132,6 @@ class SpyMemcachedIT {
         } finally {
             local.disconnect();
         }
-    }
-
-    @Test
-    void asyncGetBulkCollectionForwards() throws Exception {
-        cache.put("a", 1, 60_000);
-
-        final Map<String, Object> got = cache.asyncGetBulk(Arrays.asList("a")).get();
-
-        assertEquals(1, got.size());
-        assertEquals(1, got.get("a"));
-    }
-
-    @Test
-    void asyncGetBulkVarargsForwards() throws Exception {
-        cache.put("a", 1, 60_000);
-        cache.put("b", 2, 60_000);
-
-        final Map<String, Object> got = cache.asyncGetBulk("a", "b").get();
-
-        assertEquals(2, got.size());
-        assertEquals(1, got.get("a"));
-    }
-
-    @Test
-    void getReturnsNullForMissingKey() {
-        assertNull(cache.get("missing"));
-    }
-
-    @Test
-    void getReturnsValue() {
-        cache.put("user:1", "hello", 60_000);
-        assertEquals("hello", cache.get("user:1"));
     }
 
     // Bulk Reads
@@ -202,7 +194,75 @@ class SpyMemcachedIT {
         assertFalse(got.containsKey("missing"));
     }
 
+    @Test
+    void asyncGetBulkCollectionReturnsFoundKeys() throws Exception {
+        cache.put("a", 1, 60_000);
+
+        final Map<String, Object> got = cache.asyncGetBulk(Arrays.asList("a")).get();
+
+        assertEquals(1, got.size());
+        assertEquals(1, got.get("a"));
+    }
+
+    @Test
+    void asyncGetBulkVarargsReturnsFoundKeys() throws Exception {
+        cache.put("a", 1, 60_000);
+        cache.put("b", 2, 60_000);
+
+        final Map<String, Object> got = cache.asyncGetBulk("a", "b").get();
+
+        assertEquals(2, got.size());
+        assertEquals(1, got.get("a"));
+    }
+
     // Writes
+
+    @Test
+    void putStoresAndReturnsTrue() {
+        assertTrue(cache.put("k", "value", 60_000));
+        assertEquals("value", cache.get("k"));
+    }
+
+    @Test
+    void putOverwritesExistingValue() {
+        cache.put("k", "v1", 60_000);
+        assertTrue(cache.put("k", "v2", 60_000));
+        assertEquals("v2", cache.get("k"));
+    }
+
+    @Test
+    void putNullValueIsStoredAndReadsBackNull() {
+        // Memcached stores Kryo's encoded null marker, which get decodes back to null.
+        assertTrue(cache.put("maybe-null", null, 60_000));
+        assertNull(cache.get("maybe-null"));
+    }
+
+    @Test
+    void putShortTtlExpires() throws Exception {
+        // 1_000 ms -> 1 s. The value is present immediately and gone shortly after the TTL elapses,
+        // confirming the ms->s conversion is honored end-to-end by the real server.
+        cache.put("ttl", "v", 1_000);
+        assertEquals("v", cache.get("ttl"));
+
+        Thread.sleep(2_500);
+        assertNull(cache.get("ttl"));
+    }
+
+    @Test
+    void putLongTtlIsStoredAndRetrievable() {
+        // A TTL beyond 30 days is converted to an absolute Unix expiration timestamp. The value must be
+        // immediately retrievable (i.e. NOT stored already-expired, which is what a botched conversion
+        // would produce).
+        final long liveTime = 31L * 24 * 60 * 60 * 1000; // 31 days
+        assertTrue(cache.put("k", "value", liveTime));
+        assertEquals("value", cache.get("k"));
+    }
+
+    @Test
+    void asyncPutThenAsyncGet() throws Exception {
+        assertTrue(cache.asyncPut("k", "v", 60_000).get());
+        assertEquals("v", cache.asyncGet("k").get());
+    }
 
     @Test
     void addSucceedsWhenAbsentAndFailsWhenPresent() {
@@ -213,54 +273,59 @@ class SpyMemcachedIT {
     }
 
     @Test
-    void asyncSetThenAsyncGet() throws Exception {
-        assertTrue(cache.asyncPut("k", "v", 60_000).get());
-        assertEquals("v", cache.asyncGet("k").get());
+    void asyncAddSucceedsWhenAbsentAndFailsWhenPresent() throws Exception {
+        assertTrue(cache.asyncAdd("k", "v", 60_000).get());
+        assertFalse(cache.asyncAdd("k", "v2", 60_000).get());
     }
 
     @Test
-    void decrMissingKeyReturnsMinusOne() {
-        assertEquals(-1L, cache.decr("no-such-counter"));
-    }
+    void replaceFailsWhenAbsentAndSucceedsWhenPresent() {
+        assertFalse(cache.replace("missing", "v", 60_000));
 
-    /**
-     * Decr counterpart of the Kryo counter-poisoning regression: the seeded counter must keep
-     * decrementing on subsequent calls (previously the second call returned {@code -1} because the
-     * Kryo-encoded seed was not a memcached-mutable ASCII number).
-     */
-    @Test
-    void decrWithDefaultValueAdvancesOnSubsequentCalls() {
-        assertEquals(100L, cache.decr("adv-down-counter", 10, 100L)); // absent: seeded with 100
-        assertEquals(90L, cache.decr("adv-down-counter", 10, 100L)); // existing: 100 - 10
-        assertEquals(89L, cache.decr("adv-down-counter", 1)); // plain decr also works on the seeded key
+        cache.put("k", "v1", 60_000);
+        assertTrue(cache.replace("k", "v2", 60_000));
+        assertEquals("v2", cache.get("k"));
     }
 
     @Test
-    void decrWithDefaultValueAndLiveTimeSeedsAbsentKey() {
-        assertEquals(100L, cache.decr("counter", 1, 100L, 60_000L));
+    void largeReplacementWithAbsoluteExpirationRoundTrips() {
+        // The encoded size has seven decimal digits and still fits Memcached's default 1 MiB item limit.
+        final byte[] value = new byte[1_000_000];
+        value[value.length - 1] = 42;
+        assertTrue(cache.put("large", "old", 60_000));
+        assertTrue(cache.replace("large", value, TimeUnit.DAYS.toMillis(31)));
+        assertArrayEquals(value, (byte[]) cache.get("large"));
     }
 
     @Test
-    void decrWithDefaultValueSeedsAbsentKey() {
-        assertEquals(100L, cache.decr("counter", 1, 100L));
+    void asyncReplaceUpdatesExistingValue() throws Exception {
+        cache.put("k", "v1", 60_000);
+        assertTrue(cache.asyncReplace("k", "v2", 60_000).get());
+        assertEquals("v2", cache.get("k"));
     }
 
-    /**
-     * Regression test for the negative-defaultValue counter-poisoning hole: memcached counters are
-     * unsigned 64-bit decimals, so seeding an absent key with e.g. "-5" appears to succeed but makes
-     * every subsequent incr/decr fail with CLIENT_ERROR (and tear down the connection). A negative
-     * seed is now rejected up front in all four seeding overloads.
-     */
+    // Removals
+
     @Test
-    void incrDecrWithNegativeDefaultValueRejected() {
-        assertThrows(IllegalArgumentException.class, () -> cache.incr("k", 1, -5L));
-        assertThrows(IllegalArgumentException.class, () -> cache.incr("k", 1, -5L, 1000L));
-        assertThrows(IllegalArgumentException.class, () -> cache.decr("k", 1, -5L));
-        assertThrows(IllegalArgumentException.class, () -> cache.decr("k", 1, -5L, 1000L));
-
-        // The key was never seeded: a plain incr still reports it absent.
-        assertEquals(-1L, cache.incr("k"));
+    void removeExistingReturnsTrueAndRemoves() {
+        cache.put("k", "v", 60_000);
+        assertTrue(cache.remove("k"));
+        assertNull(cache.get("k"));
     }
+
+    @Test
+    void removeMissingReturnsFalse() {
+        assertFalse(cache.remove("never-existed"));
+    }
+
+    @Test
+    void asyncRemoveDeletesKey() throws Exception {
+        cache.put("k", "v", 60_000);
+        assertTrue(cache.asyncRemove("k").get());
+        assertNull(cache.get("k"));
+    }
+
+    // Counters
 
     @Test
     void incrMissingKeyReturnsMinusOne() {
@@ -269,12 +334,9 @@ class SpyMemcachedIT {
     }
 
     @Test
-    void unsignedOverflowAppliesTheDeltaOnceAndLeavesTheConnectionUsable() {
-        assertEquals(Long.MAX_VALUE, cache.incr("unsigned-counter", 1, Long.MAX_VALUE, 60_000));
-        assertThrows(ArithmeticException.class, () -> cache.incr("unsigned-counter", 1, 0));
-        assertEquals(Long.MAX_VALUE, cache.decr("unsigned-counter", 1));
-        assertTrue(cache.put("after-overflow", "ok", 60_000));
-        assertEquals("ok", cache.get("after-overflow"));
+    void incrWithDefaultValueSeedsAbsentKey() {
+        // On a missing key the default is stored verbatim and returned (delta is NOT applied on insert).
+        assertEquals(0L, cache.incr("counter", 1, 0L));
     }
 
     /**
@@ -299,115 +361,70 @@ class SpyMemcachedIT {
     }
 
     @Test
+    void incrWithDefaultValueAndLiveTimeSeedsAbsentKey() {
+        assertEquals(7L, cache.incr("counter", 5, 7L, 60_000L));
+    }
+
+    @Test
     void incrWithDefaultValueAndLiveTimeAdvancesOnSubsequentCalls() {
         assertEquals(7L, cache.incr("adv-ttl-counter", 5, 7L, 60_000L));
         assertEquals(12L, cache.incr("adv-ttl-counter", 5, 7L, 60_000L));
     }
 
     @Test
-    void incrWithDefaultValueAndLiveTimeSeedsAbsentKey() {
-        assertEquals(7L, cache.incr("counter", 5, 7L, 60_000L));
+    void decrMissingKeyReturnsMinusOne() {
+        assertEquals(-1L, cache.decr("no-such-counter"));
     }
 
     @Test
-    void incrWithDefaultValueSeedsAbsentKey() {
-        // On a missing key the default is stored verbatim and returned (delta is NOT applied on insert).
-        assertEquals(0L, cache.incr("counter", 1, 0L));
+    void decrWithDefaultValueSeedsAbsentKey() {
+        assertEquals(100L, cache.decr("counter", 1, 100L));
+    }
+
+    /**
+     * Decr counterpart of the Kryo counter-poisoning regression: the seeded counter must keep
+     * decrementing on subsequent calls (previously the second call returned {@code -1} because the
+     * Kryo-encoded seed was not a memcached-mutable ASCII number).
+     */
+    @Test
+    void decrWithDefaultValueAdvancesOnSubsequentCalls() {
+        assertEquals(100L, cache.decr("adv-down-counter", 10, 100L)); // absent: seeded with 100
+        assertEquals(90L, cache.decr("adv-down-counter", 10, 100L)); // existing: 100 - 10
+        assertEquals(89L, cache.decr("adv-down-counter", 1)); // plain decr also works on the seeded key
     }
 
     @Test
-    void replaceFailsWhenAbsentAndSucceedsWhenPresent() {
-        assertFalse(cache.replace("missing", "v", 60_000));
+    void decrWithDefaultValueAndLiveTimeSeedsAbsentKey() {
+        assertEquals(100L, cache.decr("counter", 1, 100L, 60_000L));
+    }
 
-        cache.put("k", "v1", 60_000);
-        assertTrue(cache.replace("k", "v2", 60_000));
-        assertEquals("v2", cache.get("k"));
+    /**
+     * Regression test for the negative-defaultValue counter-poisoning hole: memcached counters are
+     * unsigned 64-bit decimals, so seeding an absent key with e.g. "-5" appears to succeed but makes
+     * every subsequent incr/decr fail with CLIENT_ERROR (and tear down the connection). A negative
+     * seed is now rejected up front in all four seeding overloads.
+     */
+    @Test
+    void incrDecrWithNegativeDefaultValueRejected() {
+        assertThrows(IllegalArgumentException.class, () -> cache.incr("k", 1, -5L));
+        assertThrows(IllegalArgumentException.class, () -> cache.incr("k", 1, -5L, 1000L));
+        assertThrows(IllegalArgumentException.class, () -> cache.decr("k", 1, -5L));
+        assertThrows(IllegalArgumentException.class, () -> cache.decr("k", 1, -5L, 1000L));
+
+        // The key was never seeded: a plain incr still reports it absent.
+        assertEquals(-1L, cache.incr("k"));
     }
 
     @Test
-    void largeReplacementWithAbsoluteExpirationRoundTrips() {
-        // The encoded size has seven decimal digits and still fits Memcached's default 1 MiB item limit.
-        final byte[] value = new byte[1_000_000];
-        value[value.length - 1] = 42;
-        assertTrue(cache.put("large", "old", 60_000));
-        assertTrue(cache.replace("large", value, TimeUnit.DAYS.toMillis(31)));
-        assertArrayEquals(value, (byte[]) cache.get("large"));
+    void unsignedOverflowAppliesTheDeltaOnceAndLeavesTheConnectionUsable() {
+        assertEquals(Long.MAX_VALUE, cache.incr("unsigned-counter", 1, Long.MAX_VALUE, 60_000));
+        assertThrows(ArithmeticException.class, () -> cache.incr("unsigned-counter", 1, 0));
+        assertEquals(Long.MAX_VALUE, cache.decr("unsigned-counter", 1));
+        assertTrue(cache.put("after-overflow", "ok", 60_000));
+        assertEquals("ok", cache.get("after-overflow"));
     }
 
-    @Test
-    void setLongTtlIsStoredAndRetrievable() {
-        // A TTL beyond 30 days is converted to an absolute Unix expiration timestamp. The value must be
-        // immediately retrievable (i.e. NOT stored already-expired, which is what a botched conversion
-        // would produce).
-        final long liveTime = 31L * 24 * 60 * 60 * 1000; // 31 days
-        assertTrue(cache.put("k", "value", liveTime));
-        assertEquals("value", cache.get("k"));
-    }
-
-    @Test
-    void containsKeyHandlesSerializedNullsAndNativeCounters() {
-        assertFalse(cache.containsKey("maybe-null"));
-        assertTrue(cache.put("maybe-null", null, 60_000));
-        assertTrue(cache.containsKey("maybe-null"));
-        assertNull(cache.get("maybe-null"));
-        assertEquals(42L, cache.incr("counter", 1, 42L, 60_000L));
-        assertTrue(cache.containsKey("counter"));
-        assertEquals(43L, cache.incr("counter"));
-        assertTrue(cache.remove("counter"));
-        assertFalse(cache.containsKey("counter"));
-    }
-
-    @Test
-    void setNullValueIsStoredAndReadsBackNull() {
-        // Memcached stores Kryo's encoded null marker, which get decodes back to null.
-        assertTrue(cache.put("maybe-null", null, 60_000));
-        assertNull(cache.get("maybe-null"));
-    }
-
-    @Test
-    void setOverwritesExistingValue() {
-        cache.put("k", "v1", 60_000);
-        assertTrue(cache.put("k", "v2", 60_000));
-        assertEquals("v2", cache.get("k"));
-    }
-
-    @Test
-    void setShortTtlExpires() throws Exception {
-        // 1_000 ms -> 1 s. The value is present immediately and gone shortly after the TTL elapses,
-        // confirming the ms->s conversion is honored end-to-end by the real server.
-        cache.put("ttl", "v", 1_000);
-        assertEquals("v", cache.get("ttl"));
-
-        Thread.sleep(2_500);
-        assertNull(cache.get("ttl"));
-    }
-
-    @Test
-    void setStoresAndReturnsTrue() {
-        assertTrue(cache.put("k", "value", 60_000));
-        assertEquals("value", cache.get("k"));
-    }
-
-    // Removals
-
-    @Test
-    void asyncDeleteForwards() throws Exception {
-        cache.put("k", "v", 60_000);
-        assertTrue(cache.asyncRemove("k").get());
-        assertNull(cache.get("k"));
-    }
-
-    @Test
-    void deleteExistingReturnsTrueAndRemoves() {
-        cache.put("k", "v", 60_000);
-        assertTrue(cache.remove("k"));
-        assertNull(cache.get("k"));
-    }
-
-    @Test
-    void deleteMissingReturnsFalse() {
-        assertFalse(cache.remove("never-existed"));
-    }
+    // Flush
 
     @Test
     void flushAllClearsAllKeys() {
@@ -418,6 +435,15 @@ class SpyMemcachedIT {
 
         assertNull(cache.get("a"));
         assertNull(cache.get("b"));
+    }
+
+    @Test
+    void flushAllWithImmediateDelayClears() {
+        cache.put("a", 1, 60_000);
+
+        assertTrue(cache.flushAll(0));
+
+        assertNull(cache.get("a"));
     }
 
     @Test
@@ -436,55 +462,7 @@ class SpyMemcachedIT {
     }
 
     @Test
-    void flushAllWithImmediateDelayClears() {
-        cache.put("a", 1, 60_000);
-
-        assertTrue(cache.flushAll(0));
-
-        assertNull(cache.get("a"));
-    }
-
-    // Lifecycle
-
-    @Test
-    void disconnectWithTimeoutRejectsNegative() {
-        assertThrows(IllegalArgumentException.class, () -> cache.disconnect(-1));
-        // The shared client must remain usable (the negative timeout was rejected before shutdown).
-        // serverUrl() alone would not prove that: it remains available after disconnect.
-        assertNotNull(cache.serverUrl());
-        assertTrue(cache.put("after-negative-disconnect", "v", 60_000));
-        assertEquals("v", cache.get("after-negative-disconnect"));
-    }
-
-    // Compatibility
-
-    @Test
-    @SuppressWarnings("deprecation")
-    void deprecatedAsyncDeleteAliasDelegatesToAsyncRemove() throws Exception {
-        cache.put("legacy-delete", "v", 60_000);
-        assertTrue(cache.asyncDelete("legacy-delete").get());
-        assertNull(cache.get("legacy-delete"));
-        assertEquals(Future.class, SpyMemcached.class.getDeclaredMethod("asyncDelete", String.class).getReturnType());
-    }
-
-    @Test
-    @SuppressWarnings("deprecation")
-    void deprecatedAsyncSetAliasDelegatesToAsyncPut() throws Exception {
-        assertTrue(cache.asyncSet("legacy-set", "v", 60_000).get());
-        assertEquals("v", cache.get("legacy-set"));
-        assertEquals(Future.class, SpyMemcached.class.getDeclaredMethod("asyncSet", String.class, Object.class, long.class).getReturnType());
-    }
-
-    // Other Behavior
-
-    @Test
-    void asyncAddForwards() throws Exception {
-        assertTrue(cache.asyncAdd("k", "v", 60_000).get());
-        assertFalse(cache.asyncAdd("k", "v2", 60_000).get());
-    }
-
-    @Test
-    void asyncFlushAllForwards() throws Exception {
+    void asyncFlushAllClearsAllKeys() throws Exception {
         cache.put("a", 1, 60_000);
 
         assertTrue(cache.asyncFlushAll().get());
@@ -493,9 +471,11 @@ class SpyMemcachedIT {
     }
 
     @Test
-    void asyncFlushAllWithDelayForwards() throws Exception {
+    void asyncFlushAllWithZeroDelayReturnsTrue() throws Exception {
         assertTrue(cache.asyncFlushAll(0).get());
     }
+
+    // Asynchronous Futures and Interruption
 
     @Test
     void asyncMethodsReturnContinuableFuture() throws Exception {
@@ -512,13 +492,6 @@ class SpyMemcachedIT {
 
         final ContinuableFuture<Map<String, Object>> bulkFuture = cache.asyncGetBulk("k");
         assertEquals("v", bulkFuture.get().get("k"));
-    }
-
-    @Test
-    void asyncReplaceForwards() throws Exception {
-        cache.put("k", "v1", 60_000);
-        assertTrue(cache.asyncReplace("k", "v2", 60_000).get());
-        assertEquals("v2", cache.get("k"));
     }
 
     /**
@@ -540,5 +513,36 @@ class SpyMemcachedIT {
         assertNull(cache.get("interrupted-put"));
         assertTrue(cache.put("interrupted-put", "v", 60_000));
         assertEquals("v", cache.get("interrupted-put"));
+    }
+
+    // Lifecycle
+
+    @Test
+    void disconnectWithTimeoutRejectsNegative() {
+        assertThrows(IllegalArgumentException.class, () -> cache.disconnect(-1));
+        // The shared client must remain usable (the negative timeout was rejected before shutdown).
+        // serverUrl() alone would not prove that: it remains available after disconnect.
+        assertNotNull(cache.serverUrl());
+        assertTrue(cache.put("after-negative-disconnect", "v", 60_000));
+        assertEquals("v", cache.get("after-negative-disconnect"));
+    }
+
+    // Compatibility
+
+    @Test
+    @SuppressWarnings("deprecation")
+    void deprecatedAsyncSetAliasDelegatesToAsyncPut() throws Exception {
+        assertTrue(cache.asyncSet("legacy-set", "v", 60_000).get());
+        assertEquals("v", cache.get("legacy-set"));
+        assertEquals(Future.class, SpyMemcached.class.getDeclaredMethod("asyncSet", String.class, Object.class, long.class).getReturnType());
+    }
+
+    @Test
+    @SuppressWarnings("deprecation")
+    void deprecatedAsyncDeleteAliasDelegatesToAsyncRemove() throws Exception {
+        cache.put("legacy-delete", "v", 60_000);
+        assertTrue(cache.asyncDelete("legacy-delete").get());
+        assertNull(cache.get("legacy-delete"));
+        assertEquals(Future.class, SpyMemcached.class.getDeclaredMethod("asyncDelete", String.class).getReturnType());
     }
 }

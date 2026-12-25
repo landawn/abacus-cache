@@ -8,6 +8,7 @@ import static com.landawn.abacus.TestSupport.awaitCondition;
 import static com.landawn.abacus.cache.OffHeapTestSupport.assertReleasedConfiguration;
 import static com.landawn.abacus.cache.OffHeapTestSupport.entriesOf;
 import static com.landawn.abacus.cache.OffHeapTestSupport.lifecycleLockOf;
+import static com.landawn.abacus.cache.OffHeapTestSupport.runMaintenance;
 import static org.junit.jupiter.api.Assertions.assertDoesNotThrow;
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
@@ -40,7 +41,6 @@ import java.util.concurrent.Executors;
 import java.util.concurrent.Future;
 import java.util.concurrent.FutureTask;
 import java.util.concurrent.TimeUnit;
-import java.util.concurrent.TimeoutException;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicReference;
 import java.util.concurrent.locks.ReentrantReadWriteLock;
@@ -184,7 +184,7 @@ class OffHeapCacheCloseTest {
      * pause after the eviction while the lifecycle read lock remains held.
      */
     @Test
-    void closeWaitsForInFlightVacationTask() throws Exception {
+    void closeWaitsForInFlightVacateTask() throws Exception {
         final OffHeapCache<String, byte[]> cache = OffHeapCache.<String, byte[]> builder().capacityInMB(1).evictDelay(0).build();
         final ExecutorService executor = Executors.newSingleThreadExecutor();
         final AtomicReference<Thread> closingThread = new AtomicReference<>();
@@ -193,9 +193,7 @@ class OffHeapCacheCloseTest {
         allocatorLockField.setAccessible(true);
         final Object allocatorLock = allocatorLockField.get(cache);
 
-        final Field lifecycleLockField = AbstractOffHeapCache.class.getDeclaredField("lifecycleLock");
-        lifecycleLockField.setAccessible(true);
-        final ReentrantReadWriteLock lifecycleLock = (ReentrantReadWriteLock) lifecycleLockField.get(cache);
+        final ReentrantReadWriteLock lifecycleLock = lifecycleLockOf(cache);
 
         final Method vacateMethod = AbstractOffHeapCache.class.getDeclaredMethod("vacate");
         vacateMethod.setAccessible(true);
@@ -220,6 +218,7 @@ class OffHeapCacheCloseTest {
         } finally {
             cache.close();
             executor.shutdownNow();
+            executor.awaitTermination(5, TimeUnit.SECONDS);
         }
     }
 
@@ -248,9 +247,15 @@ class OffHeapCacheCloseTest {
             // entry sweep below cannot see it and will not block on its monitor.
             entriesOf(cache).remove("key");
 
-            final Future<?> closer = executor.submit(cache::close);
-            assertThrows(TimeoutException.class, () -> closer.get(300, TimeUnit.MILLISECONDS),
-                    "close() must wait for the in-flight memory read instead of deallocating under it");
+            final ReentrantReadWriteLock lifecycleLock = lifecycleLockOf(cache);
+            final AtomicReference<Thread> closingThread = new AtomicReference<>();
+            final Future<?> closer = executor.submit(() -> {
+                closingThread.set(Thread.currentThread());
+                cache.close();
+            });
+            awaitCondition("close waiting for in-flight memory read",
+                    () -> closer.isDone() || closingThread.get() != null && lifecycleLock.hasQueuedThread(closingThread.get()));
+            assertFalse(closer.isDone(), "close() must wait for the in-flight memory read instead of deallocating under it");
 
             cache.releaseReads.countDown();
             assertEquals("value", reader.get(5, TimeUnit.SECONDS), "the read must complete against live memory");
@@ -259,6 +264,7 @@ class OffHeapCacheCloseTest {
         } finally {
             cache.releaseReads.countDown();
             executor.shutdownNow();
+            executor.awaitTermination(5, TimeUnit.SECONDS);
             cache.close();
         }
     }
@@ -335,6 +341,7 @@ class OffHeapCacheCloseTest {
             assertFalse(removeCalledAfterClose.get(), "store cleanup must finish before the store is closed");
         } finally {
             executor.shutdownNow();
+            executor.awaitTermination(5, TimeUnit.SECONDS);
             cache.close();
         }
     }
@@ -418,7 +425,7 @@ class OffHeapCacheCloseTest {
         // scheduled tasks would remain in the executor's queue holding cache references after close.
         for (int i = 0; i < 200; i++) {
             final OffHeapCache<String, String> cache = OffHeapCache.<String, String> builder()
-                    .capacityInMB(16)
+                    .capacityInMB(1)
                     .evictDelay(5L * 60_000L)
                     .defaultLiveTime(60_000)
                     .defaultMaxIdleTime(60_000)
@@ -484,9 +491,7 @@ class OffHeapCacheCloseTest {
             hook.run();
             assertTrue(cache.isClosed());
             verify(logger).info("Closing off-heap cache on JVM shutdown");
-            final Method maintenance = AbstractOffHeapCache.class.getDeclaredMethod("runMaintenance");
-            maintenance.setAccessible(true);
-            assertDoesNotThrow(() -> maintenance.invoke(cache));
+            assertDoesNotThrow(() -> runMaintenance(cache));
             assertTrue(entriesOf(cache).isEmpty());
         } finally {
             cache.close();

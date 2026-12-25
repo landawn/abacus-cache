@@ -11,6 +11,9 @@ import static org.junit.jupiter.api.Assertions.assertNotNull;
 import static org.junit.jupiter.api.Assertions.assertNull;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
+import static org.mockito.Mockito.mock;
+import static org.mockito.Mockito.never;
+import static org.mockito.Mockito.verify;
 
 import java.lang.foreign.Arena;
 import java.nio.ByteBuffer;
@@ -18,7 +21,6 @@ import java.nio.ByteOrder;
 import java.util.Arrays;
 import java.util.Map;
 import java.util.Set;
-import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.stream.Stream;
 
 import org.junit.jupiter.params.ParameterizedTest;
@@ -86,28 +88,7 @@ class OffHeapCacheContractTest {
     @ParameterizedTest
     @EnumSource(OffHeapBackend.class)
     void fullConstructorZeroMaxBlockSizeRejectedWithoutClosingStore(final OffHeapBackend backend) {
-        final AtomicBoolean storeClosed = new AtomicBoolean();
-        final OffHeapStore<String> store = new OffHeapStore<>() {
-            @Override
-            public byte[] get(final String key) {
-                return null;
-            }
-
-            @Override
-            public boolean put(final String key, final byte[] value) {
-                return false;
-            }
-
-            @Override
-            public boolean remove(final String key) {
-                return false;
-            }
-
-            @Override
-            public void close() {
-                storeClosed.set(true);
-            }
-        };
+        final OffHeapStore<String> store = mock(OffHeapStore.class);
 
         assertThrows(IllegalArgumentException.class, () -> {
             if (backend == OffHeapBackend.UNSAFE) {
@@ -116,7 +97,7 @@ class OffHeapCacheContractTest {
                 new ForeignMemoryOffHeapCache<String, byte[]>(1, 0, 0, 0, 0, 0f, null, null, store, false, null, null);
             }
         });
-        assertFalse(storeClosed.get());
+        verify(store, never()).close();
     }
 
     // Allocation and native copy hooks
@@ -130,7 +111,10 @@ class OffHeapCacheContractTest {
             assertThrows(IllegalArgumentException.class, () -> cache.allocate(-1));
             assertThrows(IllegalStateException.class, () -> cache.allocate(0));
             assertThrows(IllegalStateException.class, () -> cache.allocate(64));
+            assertThrows(IllegalStateException.class, () -> cache.allocate(Long.MAX_VALUE));
             assertArrayEquals(new byte[] { 23 }, cache.getOrNull("key"));
+            assertTrue(cache.put("k2", new byte[] { 4, 5 }));
+            assertArrayEquals(new byte[] { 4, 5 }, cache.getOrNull("k2"));
         } finally {
             cache.close();
         }
@@ -188,6 +172,67 @@ class OffHeapCacheContractTest {
         } finally {
             cache.close();
         }
+    }
+
+    /**
+     * Both backends validate heap-array and native-region bounds before touching memory, reject
+     * post-close access and repeated deallocation with {@link IllegalStateException}, and check
+     * bounds before liveness so an out-of-range copy after {@code close()} throws
+     * {@link IndexOutOfBoundsException}.
+     */
+    @ParameterizedTest
+    @EnumSource(OffHeapBackend.class)
+    void copyHooksRejectOutOfRangeAccessAndPostCloseCalls(final OffHeapBackend backend) {
+        final AbstractOffHeapCache<String, byte[]> cache = backend.create(1, 0);
+        final long base = cache.baseAddress;
+        final long end = base + cache.capacityInBytes;
+
+        try {
+            cache.copyToMemory(end - 1, new byte[] { 7 }, 0, 1);
+
+            // Negative array offsets (e.g. -1..-16) must throw IndexOutOfBoundsException rather than
+            // accessing the byte[] JVM object header via Unsafe.
+            assertThrows(IndexOutOfBoundsException.class, () -> cache.copyToMemory(base, new byte[8], -1, 1));
+            assertThrows(IndexOutOfBoundsException.class, () -> cache.copyToMemory(base, new byte[8], -16, 4));
+            assertThrows(IndexOutOfBoundsException.class, () -> cache.copyFromMemory(base, new byte[8], -1, 1));
+            assertThrows(IndexOutOfBoundsException.class, () -> cache.copyFromMemory(base, new byte[8], -16, 4));
+            assertThrows(IndexOutOfBoundsException.class, () -> cache.copyFromMemory(base, new byte[1], -1, 1));
+
+            // Negative lengths and out-of-range array lengths / native pointer bounds.
+            assertThrows(IndexOutOfBoundsException.class, () -> cache.copyToMemory(base, new byte[1], 0, -1));
+            assertThrows(IndexOutOfBoundsException.class, () -> cache.copyFromMemory(base, new byte[1], 0, -1));
+            assertThrows(IndexOutOfBoundsException.class, () -> cache.copyToMemory(base, new byte[1], 1, 1));
+            assertThrows(IndexOutOfBoundsException.class, () -> cache.copyToMemory(base, new byte[4], 2, 3));
+            assertThrows(IndexOutOfBoundsException.class, () -> cache.copyFromMemory(base, new byte[4], 2, 3));
+            assertThrows(IndexOutOfBoundsException.class, () -> cache.copyToMemory(base - 1, new byte[1], 0, 1));
+            assertThrows(IndexOutOfBoundsException.class, () -> cache.copyFromMemory(base - 1, new byte[1], 0, 1));
+            assertThrows(IndexOutOfBoundsException.class, () -> cache.copyToMemory(end - 1, new byte[2], 0, 2));
+            assertThrows(IndexOutOfBoundsException.class, () -> cache.copyFromMemory(end - 1, new byte[2], 0, 2));
+            assertThrows(IndexOutOfBoundsException.class, () -> cache.copyToMemory(end, new byte[1], 0, 1));
+            assertThrows(IndexOutOfBoundsException.class, () -> cache.copyFromMemory(end, new byte[1], 0, 1));
+
+            final byte[] last = new byte[1];
+            cache.copyFromMemory(end - 1, last, 0, 1);
+            assertArrayEquals(new byte[] { 7 }, last, "rejected copies must not have written anything");
+
+            // Valid boundary write/read at last byte.
+            cache.copyToMemory(end - 1, new byte[] { 42 }, 0, 1);
+            final byte[] out = new byte[1];
+            cache.copyFromMemory(end - 1, out, 0, 1);
+            assertEquals(42, out[0]);
+        } finally {
+            cache.close();
+        }
+
+        // Post-close access and repeated deallocate fail deterministically.
+        assertThrows(IllegalStateException.class, () -> cache.copyToMemory(base, new byte[1], 0, 1));
+        assertThrows(IllegalStateException.class, () -> cache.copyFromMemory(base, new byte[1], 0, 1));
+        assertThrows(IllegalStateException.class, cache::deallocate);
+
+        // Bounds are checked before deallocation/arena liveness on both backends.
+        assertThrows(IndexOutOfBoundsException.class, () -> cache.copyToMemory(end, new byte[1], 0, 1));
+        assertThrows(IndexOutOfBoundsException.class, () -> cache.copyFromMemory(end, new byte[1], 0, 1));
+        assertThrows(IndexOutOfBoundsException.class, () -> cache.copyToMemory(base, new byte[1], -1, 1));
     }
 
     // Key validation and value storage

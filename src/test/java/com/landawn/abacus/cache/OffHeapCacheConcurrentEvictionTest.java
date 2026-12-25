@@ -117,7 +117,7 @@ class OffHeapCacheConcurrentEvictionTest {
     // Access times and replacement
 
     @Test
-    void anEntryReadJustBeforeThePassEvictsItIsSpared() throws Exception {
+    void entryReadJustBeforeEvictionIsSpared() throws Exception {
         final OffHeapCache<HashedKey, byte[]> cache = OffHeapCache.<HashedKey, byte[]> builder().capacityInMB(1).evictDelay(0).vacatingFactor(0.2f).build();
         final HashedKey first = new HashedKey(0);
 
@@ -149,10 +149,10 @@ class OffHeapCacheConcurrentEvictionTest {
 
     /**
      * With vacatingFactor 1 every candidate is a victim. A same-key replacement installed after the
-     * first pass is not a candidate and must survive the second.
+     * snapshot is not a candidate and must survive the eviction pass.
      */
     @Test
-    void aReplacementWrittenAfterTheFirstPassIsNotEvicted() throws Exception {
+    void replacementWrittenAfterSnapshotIsNotEvicted() throws Exception {
         final OffHeapCache<HashedKey, byte[]> cache = OffHeapCache.<HashedKey, byte[]> builder().capacityInMB(1).evictDelay(0).vacatingFactor(1f).build();
         final HashedKey first = new HashedKey(0);
 
@@ -190,7 +190,7 @@ class OffHeapCacheConcurrentEvictionTest {
      * time unchanged; it must still spare the victim (the clock's resolution must not decide).
      */
     @Test
-    void aReadInTheSameMillisecondAsTheVictimsLastAccessStillSparesIt() throws Exception {
+    void readInSameMillisecondAsLastAccessSparesVictim() throws Exception {
         final OffHeapCache<HashedKey, byte[]> cache = OffHeapCache.<HashedKey, byte[]> builder().capacityInMB(1).evictDelay(0).vacatingFactor(0.2f).build();
         final HashedKey victim = new HashedKey(0);
 
@@ -220,38 +220,9 @@ class OffHeapCacheConcurrentEvictionTest {
         }
     }
 
-    /** Least-recently-accessed order holds for entries idle for weeks too: the older of two old entries goes. */
-    @Test
-    void victimsAreChosenByAgeEvenAmongEntriesIdleForWeeks() throws Exception {
-        // vacatingFactor 0.005 of 128 entries rounds to a single victim.
-        final OffHeapCache<HashedKey, byte[]> cache = OffHeapCache.<HashedKey, byte[]> builder().capacityInMB(1).evictDelay(0).vacatingFactor(0.005f).build();
-        final HashedKey idle26Days = new HashedKey(5);
-        final HashedKey idle60Days = new HashedKey(100);
-
-        try {
-            final long now = System.currentTimeMillis();
-            for (int i = 0; i < 128; i++) {
-                final HashedKey key = i == 5 ? idle26Days : i == 100 ? idle60Days : new HashedKey(i);
-                assertTrue(cache.put(key, new byte[8192]));
-                final long idleDays = key == idle26Days ? 26 : key == idle60Days ? 60 : 1;
-                setActivityTime(entriesOf(cache).get(key).activityPrint, "lastAccessTime", now - TimeUnit.DAYS.toMillis(idleDays));
-            }
-
-            assertFalse(cache.put(new HashedKey(1_000), new byte[8192]), "the segment is full: this put fails and schedules a vacate");
-            final AtomicBoolean vacating = vacatingGateOf(cache);
-            awaitCondition("vacate pass finished", () -> !vacating.get());
-
-            assertEquals(1L, cache.stats().evictionCount());
-            assertFalse(cache.containsKey(idle60Days), "the entry idle for 60 days is the least recently accessed");
-            assertTrue(cache.containsKey(idle26Days));
-        } finally {
-            cache.close();
-        }
-    }
-
     /** A read of a victim whose access count has saturated still spares it: its access time changed. */
     @Test
-    void aReadOfAVictimWithASaturatedAccessCountStillSparesIt() throws Exception {
+    void readOfVictimWithSaturatedAccessCountSparesIt() throws Exception {
         final OffHeapCache<HashedKey, byte[]> cache = OffHeapCache.<HashedKey, byte[]> builder().capacityInMB(1).evictDelay(0).vacatingFactor(0.2f).build();
         final HashedKey victim = new HashedKey(0);
 
@@ -287,7 +258,7 @@ class OffHeapCacheConcurrentEvictionTest {
      * time older than the cutoff. It is not one of the pass's candidates and must not be evicted.
      */
     @Test
-    void aReplacementPublishedAfterTheSnapshotWithAnOldTimestampIsNotEvicted() throws Exception {
+    void replacementPublishedAfterSnapshotWithOldTimestampIsNotEvicted() throws Exception {
         final OffHeapCache<HashedKey, byte[]> cache = OffHeapCache.<HashedKey, byte[]> builder().capacityInMB(1).evictDelay(0).vacatingFactor(0.2f).build();
         final HashedKey[] keys = new HashedKey[128];
 

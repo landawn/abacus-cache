@@ -1,5 +1,10 @@
+/*
+ * Copyright (c) 2026, Haiyang Li. All rights reserved.
+ */
+
 package com.landawn.abacus.cache;
 
+import static com.landawn.abacus.TestSupport.awaitCondition;
 import static com.landawn.abacus.cache.SpyMemcachedTestSupport.clientWithDelegate;
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
@@ -29,6 +34,8 @@ import java.util.concurrent.RejectedExecutionException;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.TimeoutException;
 import java.util.concurrent.atomic.AtomicBoolean;
+import java.util.concurrent.atomic.AtomicInteger;
+import java.util.concurrent.atomic.AtomicLong;
 import java.util.concurrent.atomic.AtomicReference;
 import java.util.concurrent.locks.LockSupport;
 import java.util.concurrent.locks.ReentrantReadWriteLock;
@@ -37,6 +44,7 @@ import org.junit.jupiter.api.Test;
 import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.CsvSource;
 import org.junit.jupiter.params.provider.ValueSource;
+import org.mockito.stubbing.Answer;
 
 import net.spy.memcached.MemcachedClient;
 import net.spy.memcached.internal.OperationFuture;
@@ -58,7 +66,7 @@ class SpyMemcachedFlushFutureTest {
         final MemcachedClient delegate = mock(MemcachedClient.class);
         final SpyMemcached<Object> cache = clientWithDelegate(delegate);
         final OperationFuture<Boolean> op = mock(OperationFuture.class);
-        final java.util.concurrent.atomic.AtomicBoolean opsCancelled = new java.util.concurrent.atomic.AtomicBoolean();
+        final AtomicBoolean opsCancelled = new AtomicBoolean();
         when(op.isCancelled()).thenAnswer(invocation -> opsCancelled.get());
         when(op.isDone()).thenAnswer(invocation -> opsCancelled.get());
         when(op.cancel(true)).thenAnswer(invocation -> {
@@ -88,7 +96,7 @@ class SpyMemcachedFlushFutureTest {
         final MemcachedClient delegate = mock(MemcachedClient.class);
         final SpyMemcached<Object> cache = clientWithDelegate(delegate);
         final OperationFuture<Boolean> op = mock(OperationFuture.class);
-        final java.util.concurrent.atomic.AtomicBoolean opsCancelled = new java.util.concurrent.atomic.AtomicBoolean();
+        final AtomicBoolean opsCancelled = new AtomicBoolean();
         when(op.isDone()).thenReturn(true); // the server replied
         when(op.isCancelled()).thenAnswer(invocation -> opsCancelled.get());
         when(op.cancel(true)).thenAnswer(invocation -> {
@@ -241,7 +249,7 @@ class SpyMemcachedFlushFutureTest {
 
         // Single node: the timeout's own cancellation marks the future cancelled, as documented. An
         // operation already written makes spymemcached's cancel return false, yet marks it cancelled.
-        final java.util.concurrent.atomic.AtomicBoolean opsCancelled = new java.util.concurrent.atomic.AtomicBoolean();
+        final AtomicBoolean opsCancelled = new AtomicBoolean();
         final OperationFuture<Boolean> pending = mock(OperationFuture.class);
         final RuntimeException singleTimeout = new RuntimeException("Timed out waiting for operation", new TimeoutException("timed out"));
         when(pending.isCancelled()).thenAnswer(invocation -> opsCancelled.get());
@@ -263,7 +271,7 @@ class SpyMemcachedFlushFutureTest {
 
         // A flush that completed with a result is never reported cancelled, even if its delegate's
         // operations are cancelled afterwards.
-        final java.util.concurrent.atomic.AtomicBoolean cancelledLater = new java.util.concurrent.atomic.AtomicBoolean();
+        final AtomicBoolean cancelledLater = new AtomicBoolean();
         final OperationFuture<Boolean> completed = mock(OperationFuture.class);
         when(completed.get()).thenReturn(true);
         when(completed.isCancelled()).thenAnswer(invocation -> cancelledLater.get());
@@ -453,7 +461,7 @@ class SpyMemcachedFlushFutureTest {
 
         // A zero-time poll wins while the first reader is still inside the delegate.
         // Control the ordering in the driver callback so no sleep is needed.
-        final org.mockito.stubbing.Answer<Boolean> wait = call -> {
+        final Answer<Boolean> wait = call -> {
             if (call.getArguments().length == 2 && call.<Long> getArgument(0) == 0L) {
                 return true;
             }
@@ -486,7 +494,7 @@ class SpyMemcachedFlushFutureTest {
         final MemcachedClient delegate = mock(MemcachedClient.class);
         final SpyMemcached<Object> cache = clientWithDelegate(delegate);
         final OperationFuture<Boolean> op = mock(OperationFuture.class);
-        final java.util.concurrent.atomic.AtomicBoolean opsCancelled = new java.util.concurrent.atomic.AtomicBoolean();
+        final AtomicBoolean opsCancelled = new AtomicBoolean();
         final CountDownLatch inCancel = new CountDownLatch(1);
         final CountDownLatch finishCancel = new CountDownLatch(1);
         when(op.get()).thenThrow(new RuntimeException("Timed out waiting for operation", new TimeoutException("timed out")));
@@ -508,10 +516,8 @@ class SpyMemcachedFlushFutureTest {
             assertTrue(inCancel.await(5, TimeUnit.SECONDS));
             final FutureTask<Throwable> reader = failureOf(flush);
             readerThread = Thread.ofPlatform().daemon(true).start(reader);
-            final long deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(5);
-            while (readerThread.getState() != Thread.State.WAITING && System.nanoTime() < deadline) {
-                Thread.onSpinWait();
-            }
+            final Thread readerRef = readerThread;
+            awaitCondition("reader thread to wait on the cancellation lock", () -> readerRef.getState() == Thread.State.WAITING);
 
             readerThread.interrupt();
             assertInstanceOf(InterruptedException.class, reader.get(2, TimeUnit.SECONDS), "an interrupted reader must stop waiting");
@@ -620,7 +626,7 @@ class SpyMemcachedFlushFutureTest {
         final MemcachedClient delegate = mock(MemcachedClient.class);
         final SpyMemcached<Object> cache = clientWithDelegate(delegate);
         final OperationFuture<Boolean> op = mock(OperationFuture.class);
-        final java.util.concurrent.atomic.AtomicBoolean nodeCancelled = new java.util.concurrent.atomic.AtomicBoolean();
+        final AtomicBoolean nodeCancelled = new AtomicBoolean();
         final CountDownLatch waiting = new CountDownLatch(1);
         final CountDownLatch deadline = new CountDownLatch(1);
         when(op.isCancelled()).thenAnswer(invocation -> nodeCancelled.get());
@@ -674,7 +680,7 @@ class SpyMemcachedFlushFutureTest {
         final OperationFuture<Boolean> op = mock(OperationFuture.class);
         when(client.flush()).thenReturn(op);
         final long budget = TimeUnit.SECONDS.toNanos(5);
-        final java.util.concurrent.atomic.AtomicLong probeDuration = new java.util.concurrent.atomic.AtomicLong();
+        final AtomicLong probeDuration = new AtomicLong();
         when(op.isCancelled()).thenAnswer(call -> {
             final long start = System.nanoTime();
             Thread.sleep(30);
@@ -714,18 +720,25 @@ class SpyMemcachedFlushFutureTest {
             }
             return true;
         });
-        final FutureTask<TimeoutException> reader = new FutureTask<>(() -> assertThrows(TimeoutException.class, () -> flush.get(500, TimeUnit.MILLISECONDS)));
-        Thread.ofPlatform().daemon().start(reader);
-        assertTrue(readerInside.await(5, TimeUnit.SECONDS));
-        final FutureTask<Boolean> cancel = new FutureTask<>(() -> flush.cancel(true));
-        Thread.ofPlatform().daemon().start(cancel);
+        final FutureTask<Boolean> cancel = new FutureTask<>(() -> {
+            assertTrue(readerInside.await(5, TimeUnit.SECONDS));
+            return flush.cancel(true);
+        });
+        final Thread cancelThread = Thread.ofPlatform().daemon(true).start(cancel);
+        final FutureTask<TimeoutException> reader = new FutureTask<>(() -> assertThrows(TimeoutException.class, () -> flush.get(100, TimeUnit.MILLISECONDS)));
+        final Thread readerThread = Thread.ofPlatform().daemon(true).start(reader);
         try {
             assertTrue(cancelling.await(5, TimeUnit.SECONDS));
             reader.get(2, TimeUnit.SECONDS);
-        } finally {
             releaseNode.countDown();
+            assertTrue(cancel.get(5, TimeUnit.SECONDS));
+        } finally {
+            readerInside.countDown();
+            cancelling.countDown();
+            releaseNode.countDown();
+            readerThread.join(5_000);
+            cancelThread.join(5_000);
         }
-        assertTrue(cancel.get(5, TimeUnit.SECONDS));
         assertThrows(CancellationException.class, flush::get);
     }
 
@@ -788,7 +801,7 @@ class SpyMemcachedFlushFutureTest {
         final SpyMemcached<Object> cache = clientWithDelegate(delegate);
         final OperationFuture<Boolean> op = mock(OperationFuture.class);
         final RuntimeException timeoutFailure = new RuntimeException("Timed out waiting for operation", new TimeoutException("timed out"));
-        final java.util.concurrent.atomic.AtomicBoolean opsCancelled = new java.util.concurrent.atomic.AtomicBoolean();
+        final AtomicBoolean opsCancelled = new AtomicBoolean();
         final CountDownLatch inCancel = new CountDownLatch(1);
         final CountDownLatch finishCancel = new CountDownLatch(1);
         when(op.get()).thenThrow(timeoutFailure);
@@ -827,8 +840,9 @@ class SpyMemcachedFlushFutureTest {
      * Regression: a timed reader woken by a timeout's cancellation, whose deadline then passed while
      * that cancellation held the lock, threw spymemcached's cancellation unrecorded and without the
      * timeout cause the recorded outcome carries. It now throws TimeoutException, like a timed call
-     * that cannot get the lock in time before waiting. The reader's budget is generous so that the
-     * cancellation, not the reader's own wait, wakes it: the message identifies that path.
+     * that cannot get the lock in time before waiting. The cancelling thread is parked before the
+     * reader enters so the cancellation, not the reader's own wait, wakes it: the message identifies
+     * that path.
      */
     @ParameterizedTest
     @ValueSource(booleans = { false, true })
@@ -838,7 +852,7 @@ class SpyMemcachedFlushFutureTest {
         final SpyMemcached<Object> cache = clientWithDelegate(delegate);
         final OperationFuture<Boolean> op = mock(OperationFuture.class);
         final RuntimeException timeoutFailure = new RuntimeException("Timed out waiting for operation", new TimeoutException("timed out"));
-        final java.util.concurrent.atomic.AtomicBoolean opsCancelled = new java.util.concurrent.atomic.AtomicBoolean();
+        final AtomicBoolean opsCancelled = new AtomicBoolean();
         final CountDownLatch readerWaiting = new CountDownLatch(1);
         final CountDownLatch cancelled = new CountDownLatch(1);
         final CountDownLatch readerDone = new CountDownLatch(1);
@@ -861,9 +875,19 @@ class SpyMemcachedFlushFutureTest {
         when(delegate.flush()).thenReturn(op);
 
         final Future<Boolean> flush = cache.asyncFlushAll();
+        final FutureTask<Throwable> timedOut = new FutureTask<>(() -> {
+            assertTrue(readerWaiting.await(5, TimeUnit.SECONDS));
+            try {
+                flush.get();
+                return null;
+            } catch (final Throwable failure) {
+                return failure;
+            }
+        });
+        final Thread timedOutThread = Thread.ofPlatform().daemon(true).start(timedOut);
         final FutureTask<Throwable> reader = new FutureTask<>(() -> {
             try {
-                flush.get(2_000L, TimeUnit.MILLISECONDS);
+                flush.get(150L, TimeUnit.MILLISECONDS);
                 return null;
             } catch (final Throwable failure) {
                 return failure;
@@ -872,9 +896,6 @@ class SpyMemcachedFlushFutureTest {
             }
         });
         final Thread readerThread = Thread.ofPlatform().daemon(true).start(reader);
-        assertTrue(readerWaiting.await(5, TimeUnit.SECONDS));
-        final FutureTask<Throwable> timedOut = failureOf(flush);
-        final Thread timedOutThread = Thread.ofPlatform().daemon(true).start(timedOut);
 
         try {
             final TimeoutException readerTimeout = assertInstanceOf(TimeoutException.class, reader.get(10, TimeUnit.SECONDS),
@@ -882,6 +903,7 @@ class SpyMemcachedFlushFutureTest {
             assertEquals("Timed out waiting for the cancellation of the Memcached flush to complete", readerTimeout.getMessage());
             assertSame(timeoutFailure, timedOut.get(10, TimeUnit.SECONDS));
         } finally {
+            readerWaiting.countDown();
             cancelled.countDown();
             readerDone.countDown();
             readerThread.join(5_000);
@@ -904,8 +926,8 @@ class SpyMemcachedFlushFutureTest {
         final MemcachedClient delegate = mock(MemcachedClient.class);
         final SpyMemcached<Object> cache = clientWithDelegate(delegate);
         final OperationFuture<Boolean> op = mock(OperationFuture.class);
-        final java.util.concurrent.atomic.AtomicBoolean cancelling = new java.util.concurrent.atomic.AtomicBoolean();
-        final java.util.concurrent.atomic.AtomicBoolean opsCancelled = new java.util.concurrent.atomic.AtomicBoolean();
+        final AtomicBoolean cancelling = new AtomicBoolean();
+        final AtomicBoolean opsCancelled = new AtomicBoolean();
         final CountDownLatch inCancel = new CountDownLatch(1);
         final CountDownLatch finishCancel = new CountDownLatch(1);
         when(op.get()).thenThrow(new RuntimeException("Timed out waiting for operation", new TimeoutException("timed out")));
@@ -971,23 +993,28 @@ class SpyMemcachedFlushFutureTest {
             return true;
         });
         final FutureTask<TimeoutException> poll = new FutureTask<>(() -> assertThrows(TimeoutException.class, () -> flush.get(0, TimeUnit.NANOSECONDS)));
-        Thread.ofPlatform().daemon().start(poll);
-        assertTrue(polling.await(5, TimeUnit.SECONDS));
-        final FutureTask<Boolean> cancel = new FutureTask<>(() -> flush.cancel(true));
-        final Thread canceller = Thread.ofPlatform().daemon().start(cancel);
+        final Thread pollThread = Thread.ofPlatform().daemon(true).start(poll);
+        Thread canceller = null;
         try {
+            assertTrue(polling.await(5, TimeUnit.SECONDS));
+            final FutureTask<Boolean> cancel = new FutureTask<>(() -> flush.cancel(true));
+            canceller = Thread.ofPlatform().daemon(true).start(cancel);
+            final Thread cancellerRef = canceller;
             // Wait for the canceller to enter the delegate (broken) or park on the wrapper lock.
-            final long start = System.nanoTime();
-            while (cancelEntered.getCount() != 0 && canceller.getState() != Thread.State.WAITING && System.nanoTime() - start < TimeUnit.SECONDS.toNanos(2)) {
-                Thread.onSpinWait();
-            }
+            awaitCondition("canceller to enter the delegate or wait on the wrapper lock",
+                    () -> cancelEntered.getCount() == 0 || cancellerRef.getState() == Thread.State.WAITING);
             assertEquals(1, cancelEntered.getCount());
             assertEquals(Thread.State.WAITING, canceller.getState());
+            releasePoll.countDown();
+            poll.get(5, TimeUnit.SECONDS);
+            assertTrue(cancel.get(5, TimeUnit.SECONDS));
         } finally {
             releasePoll.countDown();
+            pollThread.join(5_000);
+            if (canceller != null) {
+                canceller.join(5_000);
+            }
         }
-        poll.get(5, TimeUnit.SECONDS);
-        assertTrue(cancel.get(5, TimeUnit.SECONDS));
     }
 
     // Replies racing cancellation
@@ -1021,10 +1048,7 @@ class SpyMemcachedFlushFutureTest {
             // Give the reader the chance to record its response while this cancellation runs: wait
             // until it waits for the lock (fixed) or has finished (broken).
             final Thread reader = readerThread.get();
-            final long deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(5);
-            while (reader.isAlive() && !waitsForTheReadWriteLock(reader) && System.nanoTime() < deadline) {
-                Thread.onSpinWait();
-            }
+            awaitCondition("reader to finish or wait for the read-write lock", () -> !reader.isAlive() || waitsForTheReadWriteLock(reader));
             return false; // already written: reported as not cancelled, but marked cancelled
         });
         when(delegate.flush()).thenReturn(op);
@@ -1087,7 +1111,7 @@ class SpyMemcachedFlushFutureTest {
         final MemcachedClient delegate = mock(MemcachedClient.class);
         final SpyMemcached<Object> cache = clientWithDelegate(delegate);
         final OperationFuture<Boolean> op = mock(OperationFuture.class);
-        final java.util.concurrent.atomic.AtomicBoolean replied = new java.util.concurrent.atomic.AtomicBoolean();
+        final AtomicBoolean replied = new AtomicBoolean();
         when(op.get()).thenAnswer(invocation -> {
             if (replied.compareAndSet(false, true)) {
                 // The wait expires; the reply arrives right after.
@@ -1160,7 +1184,7 @@ class SpyMemcachedFlushFutureTest {
         final MemcachedClient client = mock(MemcachedClient.class);
         final OperationFuture<Boolean> op = mock(OperationFuture.class);
         when(client.flush()).thenReturn(op);
-        final java.util.concurrent.atomic.AtomicBoolean nodeCancelled = new java.util.concurrent.atomic.AtomicBoolean();
+        final AtomicBoolean nodeCancelled = new AtomicBoolean();
         when(op.get()).thenThrow(new RuntimeException(new TimeoutException()));
         when(op.isCancelled()).thenAnswer(call -> nodeCancelled.get());
         when(op.isDone()).thenAnswer(call -> {
@@ -1208,7 +1232,7 @@ class SpyMemcachedFlushFutureTest {
         final SpyMemcached<Object> cache = clientWithDelegate(delegate);
         final OperationFuture<Boolean> op = mock(OperationFuture.class);
         final RuntimeException timeoutFailure = new RuntimeException("Timed out waiting for operation", new TimeoutException("timed out"));
-        final java.util.concurrent.atomic.AtomicBoolean opsCancelled = new java.util.concurrent.atomic.AtomicBoolean();
+        final AtomicBoolean opsCancelled = new AtomicBoolean();
         final CountDownLatch inCancel = new CountDownLatch(1);
         final CountDownLatch finishCancel = new CountDownLatch(1);
         when(op.get()).thenThrow(timeoutFailure);
@@ -1265,8 +1289,8 @@ class SpyMemcachedFlushFutureTest {
         final OperationFuture<Boolean> op = mock(OperationFuture.class);
         final CountDownLatch bothWaiting = new CountDownLatch(2);
         final CountDownLatch secondCancel = new CountDownLatch(1);
-        final java.util.concurrent.atomic.AtomicInteger cancelCalls = new java.util.concurrent.atomic.AtomicInteger();
-        final java.util.concurrent.atomic.AtomicBoolean opsCancelled = new java.util.concurrent.atomic.AtomicBoolean();
+        final AtomicInteger cancelCalls = new AtomicInteger();
+        final AtomicBoolean opsCancelled = new AtomicBoolean();
         when(op.get()).thenAnswer(invocation -> {
             bothWaiting.countDown();
             assertTrue(bothWaiting.await(5, TimeUnit.SECONDS));
@@ -1289,10 +1313,16 @@ class SpyMemcachedFlushFutureTest {
         final List<FutureTask<Throwable>> callers = List.of(failureOf(flush), failureOf(flush));
         final List<Thread> threads = callers.stream().map(task -> Thread.ofPlatform().daemon(true).start(task)).toList();
 
-        final Throwable first = callers.get(0).get(10, TimeUnit.SECONDS);
-        final Throwable second = callers.get(1).get(10, TimeUnit.SECONDS);
-        for (final Thread thread : threads) {
-            thread.join(5_000);
+        final Throwable first;
+        final Throwable second;
+        try {
+            first = callers.get(0).get(10, TimeUnit.SECONDS);
+            second = callers.get(1).get(10, TimeUnit.SECONDS);
+        } finally {
+            secondCancel.countDown();
+            for (final Thread thread : threads) {
+                thread.join(5_000);
+            }
         }
 
         assertEquals(1, cancelCalls.get(), "the flush must be cancelled exactly once");
@@ -1318,7 +1348,7 @@ class SpyMemcachedFlushFutureTest {
         final SpyMemcached<Object> cache = clientWithDelegate(delegate);
         final OperationFuture<Boolean> op = mock(OperationFuture.class);
         final RuntimeException timeoutFailure = new RuntimeException("Timed out waiting for operation", new TimeoutException("timed out"));
-        final java.util.concurrent.atomic.AtomicBoolean firstNodeCancelled = new java.util.concurrent.atomic.AtomicBoolean();
+        final AtomicBoolean firstNodeCancelled = new AtomicBoolean();
         final CountDownLatch betweenNodes = new CountDownLatch(1);
         final CountDownLatch finishCancel = new CountDownLatch(1);
         when(op.get()).thenThrow(timeoutFailure);
@@ -1340,13 +1370,11 @@ class SpyMemcachedFlushFutureTest {
         try {
             assertTrue(betweenNodes.await(5, TimeUnit.SECONDS));
             readerThread = Thread.ofPlatform().daemon(true).start(reader);
+            final Thread readerRef = readerThread;
             // Let the reader either finish (the old behavior) or wait for the lock the cancellation in
             // progress holds (a ReentrantLock parks: WAITING).
-            final long deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(5);
-            while (!reader.isDone() && readerThread.getState() != Thread.State.WAITING && readerThread.getState() != Thread.State.BLOCKED
-                    && System.nanoTime() < deadline) {
-                Thread.onSpinWait();
-            }
+            awaitCondition("reader to finish or wait for the lock",
+                    () -> reader.isDone() || readerRef.getState() == Thread.State.WAITING || readerRef.getState() == Thread.State.BLOCKED);
 
             finishCancel.countDown();
             assertSame(timeoutFailure, timedOut.get(5, TimeUnit.SECONDS));
@@ -1377,12 +1405,12 @@ class SpyMemcachedFlushFutureTest {
         final SpyMemcached<Object> cache = clientWithDelegate(delegate);
         final OperationFuture<Boolean> op = mock(OperationFuture.class);
         final RuntimeException timeoutFailure = new RuntimeException("Timed out waiting for operation", new TimeoutException("timed out"));
-        final java.util.concurrent.atomic.AtomicInteger getCalls = new java.util.concurrent.atomic.AtomicInteger();
-        final java.util.concurrent.atomic.AtomicBoolean opsCancelled = new java.util.concurrent.atomic.AtomicBoolean();
+        final AtomicInteger getCalls = new AtomicInteger();
+        final AtomicBoolean opsCancelled = new AtomicBoolean();
         final CountDownLatch readerWaiting = new CountDownLatch(1);
         final CountDownLatch cancelled = new CountDownLatch(1);
         final CountDownLatch readerWoken = new CountDownLatch(1);
-        final java.util.concurrent.atomic.AtomicReference<Thread> readerThread = new java.util.concurrent.atomic.AtomicReference<>();
+        final AtomicReference<Thread> readerThread = new AtomicReference<>();
         final FutureTask<Throwable>[] readerTask = new FutureTask[1];
 
         when(op.get()).thenAnswer(invocation -> {
@@ -1401,10 +1429,8 @@ class SpyMemcachedFlushFutureTest {
             assertTrue(readerWoken.await(5, TimeUnit.SECONDS));
             // Keep cancelling until the woken reader has either recorded (the old behavior) or is
             // waiting for the lock.
-            final long deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(5);
-            while (!readerTask[0].isDone() && readerThread.get().getState() != Thread.State.WAITING && System.nanoTime() < deadline) {
-                Thread.onSpinWait();
-            }
+            awaitCondition("woken reader to finish or wait for the lock",
+                    () -> readerTask[0].isDone() || readerThread.get().getState() == Thread.State.WAITING);
             return false;
         });
         when(delegate.flush()).thenReturn(op);

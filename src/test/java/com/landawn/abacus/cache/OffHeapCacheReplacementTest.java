@@ -15,7 +15,6 @@ import static org.junit.jupiter.api.Assertions.assertArrayEquals;
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertNotNull;
-import static org.junit.jupiter.api.Assertions.assertNull;
 import static org.junit.jupiter.api.Assertions.assertSame;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
@@ -24,10 +23,8 @@ import static org.mockito.Mockito.mock;
 import java.io.IOException;
 import java.lang.reflect.Field;
 import java.util.IdentityHashMap;
-import java.util.List;
 import java.util.Map;
 import java.util.concurrent.ConcurrentHashMap;
-import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicInteger;
 
 import org.junit.jupiter.api.Test;
@@ -62,23 +59,14 @@ class OffHeapCacheReplacementTest {
      * until it finishes, and stamps its finish time before releasing the gate.
      */
     @Test
-    void failedMemoryReplacementPreservesExistingEntry() throws Exception {
+    void oversizedMemoryReplacementPreservesExistingEntryWithoutVacating() throws Exception {
         final OffHeapCache<String, byte[]> c = OffHeapCache.<String, byte[]> builder().capacityInMB(1).evictDelay(0).build();
-        final Field vacatingField = AbstractOffHeapCache.class.getDeclaredField("vacating");
-        vacatingField.setAccessible(true);
-        final Field finishedField = AbstractOffHeapCache.class.getDeclaredField("lastVacateFinishedNanos");
-        finishedField.setAccessible(true);
 
         try {
             final byte[] oldValue = new byte[] { 1, 2, 3, 4 };
 
             assertTrue(c.put("k", oldValue));
-            final long lastVacateFinished = finishedField.getLong(c);
-            assertFalse(c.put("k", new byte[2 * 1024 * 1024]));
-
-            // Gate first: a finished pass updates the stamp before it releases the gate.
-            assertFalse(((AtomicBoolean) vacatingField.get(c)).get(), "a doomed oversized put must not schedule a vacate");
-            assertEquals(lastVacateFinished, finishedField.getLong(c), "a doomed oversized put must not schedule a vacate");
+            assertDoesNotScheduleVacation(c, () -> assertFalse(c.put("k", new byte[2 * 1024 * 1024])));
             assertArrayEquals(oldValue, c.get("k").orElse(null));
             assertEquals(0, c.stats().evictionCount());
         } finally {
@@ -118,37 +106,6 @@ class OffHeapCacheReplacementTest {
         }
     }
 
-    /**
-     * Replacing a disk entry with a memory-routed value retires the prior entry, removing its store
-     * bytes. An {@link Error} from that removal must fail the put without losing the prior entry.
-     */
-    @Test
-    void replacementWhosePriorByteRemovalThrowsErrorKeepsPriorEntry() {
-        final Map<String, byte[]> stored = new ConcurrentHashMap<>();
-        final AtomicInteger failingRemoves = new AtomicInteger();
-        final OffHeapCache<String, byte[]> cache = OffHeapCache.<String, byte[]> builder()
-                .capacityInMB(1)
-                .offHeapStore(newRemoveFailingStore(stored, failingRemoves, new AssertionError("forced store remove failure")))
-                .storeSelector((key, value, size) -> value[0] == 1 ? 2 : 1) // value 1 -> disk only, otherwise memory only
-                .build();
-        try {
-            assertTrue(cache.put("k", new byte[] { 1 }));
-            failingRemoves.set(1);
-
-            assertThrows(AssertionError.class, () -> cache.put("k", new byte[] { 2 }));
-            assertArrayEquals(new byte[] { 1 }, cache.getOrNull("k"), "the failed replacement must keep the prior entry");
-            assertEquals(1L, cache.stats().sizeOnDisk());
-            assertEquals(0L, cache.stats().occupiedMemory(), "the rejected replacement's slots must have been released");
-
-            assertTrue(cache.put("k", new byte[] { 2 }));
-            assertArrayEquals(new byte[] { 2 }, cache.getOrNull("k"));
-            assertEquals(0L, cache.stats().sizeOnDisk());
-            assertFalse(stored.containsKey("k"));
-        } finally {
-            cache.close();
-        }
-    }
-
     @ParameterizedTest
     @ValueSource(booleans = { false, true })
     void failedDiskRetirementRollsBackAReplacementOrPromotion(final boolean promotion) throws Exception {
@@ -181,44 +138,13 @@ class OffHeapCacheReplacementTest {
             if (promotion) {
                 assertArrayEquals(original, cache.getOrNull("key"));
             } else {
+                assertArrayEquals(original, cache.getOrNull("key"), "the failed replacement must keep the prior entry");
                 assertTrue(cache.put("key", replacement));
                 assertArrayEquals(replacement, cache.getOrNull("key"));
             }
             assertFalse(backing.containsKey("key"));
             assertEquals(1, cache.size());
             assertEquals(0L, cache.stats().sizeOnDisk());
-        } finally {
-            cache.close();
-        }
-    }
-
-    @ParameterizedTest
-    @ValueSource(booleans = { false, true })
-    void diskReplacementRollsBackAccountingAndRetriesFailedOrphanCleanup(final boolean removalFails) {
-        final Map<String, byte[]> backing = new ConcurrentHashMap<>();
-        final AtomicInteger failingRemoves = new AtomicInteger();
-        final StoreError removalFailure = new StoreError("cannot remove overwritten store bytes");
-        final InstallFailingOffHeapCache<String, byte[]> cache = new InstallFailingOffHeapCache<>(
-                newRemoveFailingStore(backing, failingRemoves, removalFailure), null, (key, value, size) -> 2);
-        try {
-            assertTrue(cache.put("key", new byte[] { 1 }));
-            cache.armNextInstallFailure();
-            if (removalFails) {
-                failingRemoves.set(1);
-            }
-
-            final OutOfMemoryError failure = assertThrows(OutOfMemoryError.class, () -> cache.put("key", new byte[] { 2, 3 }));
-            assertEquals(removalFails ? List.of(removalFailure) : List.of(), List.of(failure.getSuppressed()));
-            assertNull(cache.getOrNull("key"));
-            assertEquals(0, cache.size());
-            assertEquals(0L, cache.stats().dataSize());
-            assertEquals(0L, cache.stats().dataSizeOnDisk());
-            assertEquals(removalFails, backing.containsKey("key"));
-
-            cache.clear();
-            assertTrue(backing.isEmpty());
-            assertTrue(cache.put("key", new byte[] { 4 }));
-            assertArrayEquals(new byte[] { 4 }, cache.getOrNull("key"));
         } finally {
             cache.close();
         }
@@ -408,10 +334,7 @@ class OffHeapCacheReplacementTest {
         try {
             // Comparable colliding keys are treeified once the bin and the table are large enough.
             final int mapped = 16;
-
-            for (int id = 0; id < mapped; id++) {
-                assertTrue(cache.put(new CollidingComparableKey(id, Integer.MAX_VALUE), new byte[] { 1, 2, 3 }));
-            }
+            putCollidingEntries(cache, mapped);
 
             final CollidingComparableKey key = new CollidingComparableKey(mapped, Integer.MAX_VALUE);
             // A tree-bin lookup makes the same comparisons as the put's search before its remapping
@@ -488,10 +411,7 @@ class OffHeapCacheReplacementTest {
         final HeapOffHeapCache cache = new HeapOffHeapCache(LoggerFactory.getLogger(HeapOffHeapCache.class), newIdentityStore(backing));
         try {
             final int mapped = 16;
-
-            for (int id = 0; id < mapped; id++) {
-                assertTrue(cache.put(new CollidingComparableKey(id, Integer.MAX_VALUE), new byte[] { 1, 2, 3 }));
-            }
+            putCollidingEntries(cache, mapped);
 
             final CollidingComparableKey key = new CollidingComparableKey(mapped, Integer.MAX_VALUE);
             assertFalse(cache.containsKey(key));
@@ -537,10 +457,7 @@ class OffHeapCacheReplacementTest {
         final HeapOffHeapCache cache = new HeapOffHeapCache(LoggerFactory.getLogger(HeapOffHeapCache.class), newIdentityStore(backing));
         try {
             final int mapped = 16;
-
-            for (int id = 0; id < mapped; id++) {
-                assertTrue(cache.put(new CollidingComparableKey(id, Integer.MAX_VALUE), new byte[] { 1, 2, 3 }));
-            }
+            putCollidingEntries(cache, mapped);
 
             final CollidingComparableKey key = new CollidingComparableKey(mapped, Integer.MAX_VALUE);
             assertFalse(cache.containsKey(key));
@@ -577,9 +494,7 @@ class OffHeapCacheReplacementTest {
         final Map<Object, byte[]> backing = new IdentityHashMap<>();
         final HeapOffHeapCache cache = new HeapOffHeapCache(LoggerFactory.getLogger(HeapOffHeapCache.class), newIdentityStore(backing));
         try {
-            for (int id = 0; id < 16; id++) {
-                assertTrue(cache.put(new CollidingComparableKey(id, Integer.MAX_VALUE), new byte[] { 1, 2, 3 }));
-            }
+            putCollidingEntries(cache, 16);
 
             final CollidingComparableKey key = new CollidingComparableKey(16, Integer.MAX_VALUE);
             assertFalse(cache.containsKey(key));
@@ -598,6 +513,67 @@ class OffHeapCacheReplacementTest {
             assertTrue(backing.isEmpty(), "the key must have been recorded for clear() to retry");
         } finally {
             cache.close();
+        }
+    }
+
+    /**
+     * A store whose remove throws during the cleanup: the failure is suppressed on the put's own
+     * failure and the key is recorded, so the next clear() retries the removal instead of the bytes
+     * leaking for good.
+     */
+    @Test
+    void failedStoreCleanupAfterUnlinkedPutIsRetriedByClear() {
+        final Map<Object, byte[]> backing = new IdentityHashMap<>();
+        final AtomicInteger failingRemoves = new AtomicInteger();
+        final OffHeapStore<Object> identityStore = newIdentityStore(backing);
+        final OffHeapStore<Object> store = new OffHeapStore<>() {
+            @Override
+            public boolean put(final Object key, final byte[] value) {
+                return identityStore.put(key, value);
+            }
+
+            @Override
+            public byte[] get(final Object key) {
+                return identityStore.get(key);
+            }
+
+            @Override
+            public boolean remove(final Object key) {
+                if (failingRemoves.getAndUpdate(n -> Math.max(0, n - 1)) > 0) {
+                    throw new IllegalStateException("store remove failed");
+                }
+
+                return identityStore.remove(key);
+            }
+        };
+        final HeapOffHeapCache cache = new HeapOffHeapCache(LoggerFactory.getLogger(HeapOffHeapCache.class), store);
+        try {
+            putCollidingEntries(cache, 16);
+
+            final CollidingComparableKey key = new CollidingComparableKey(16, Integer.MAX_VALUE);
+            assertFalse(cache.containsKey(key));
+            key.failOnlyComparison(key.comparisons() + 1); // only the tree insertion fails; the cleanup's lookup succeeds
+            failingRemoves.set(1);
+
+            final IllegalStateException failure = assertThrows(IllegalStateException.class, () -> cache.put(key, new byte[] { 4, 5, 6 }));
+            assertEquals("forced compareTo failure", failure.getMessage());
+            assertEquals(1, failure.getSuppressed().length);
+            assertEquals("store remove failed", failure.getSuppressed()[0].getMessage());
+            assertTrue(backing.containsKey(key));
+
+            cache.clear();
+            assertTrue(backing.isEmpty(), "clear() must retry the failed removal");
+        } finally {
+            cache.close();
+        }
+    }
+
+    // Fixtures
+
+    /** Maps {@code count} colliding keys (ids from 0), enough for their shared bin to be a tree. */
+    private static void putCollidingEntries(final AbstractOffHeapCache<Object, byte[]> cache, final int count) {
+        for (int id = 0; id < count; id++) {
+            assertTrue(cache.put(new CollidingComparableKey(id, Integer.MAX_VALUE), new byte[] { 1, 2, 3 }));
         }
     }
 }

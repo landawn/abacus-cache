@@ -28,14 +28,18 @@ import java.util.List;
 import java.util.Map;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.atomic.AtomicInteger;
+import java.util.stream.Stream;
 
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
 import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.Arguments;
 import org.junit.jupiter.params.provider.EnumSource;
+import org.junit.jupiter.params.provider.MethodSource;
 
 import com.landawn.abacus.type.ByteBufferType;
 import com.landawn.abacus.type.Type;
+import com.landawn.abacus.type.TypeFactory;
 import com.landawn.abacus.util.N;
 
 /** Raw arrays and buffers across memory, disk and promotion paths. */
@@ -70,7 +74,7 @@ class OffHeapCacheBufferTest {
 
     /** Small ByteBuffer value: stored in a single slot and read back from memory. */
     @Test
-    void byteBufferValueSingleSlotRoundtrip() {
+    void byteBufferValueSingleSlotRoundTrip() {
         final byte[] data = "hello-single-slot-byte-buffer".getBytes();
         final OffHeapCache<String, ByteBuffer> cache = OffHeapCache.<String, ByteBuffer> builder()
                 .capacityInMB(8)
@@ -91,7 +95,7 @@ class OffHeapCacheBufferTest {
 
     /** Large ByteBuffer value (> maxBlockSize): split across slots and reassembled on read. */
     @Test
-    void byteBufferValueMultiSlotRoundtrip() {
+    void byteBufferValueMultiSlotRoundTrip() {
         final byte[] data = new byte[20_000];
         for (int i = 0; i < data.length; i++) {
             data[i] = (byte) (i * 31 + 7);
@@ -115,7 +119,7 @@ class OffHeapCacheBufferTest {
 
     @Test
     void byteBufferEncodingPreservesWrittenBytes() {
-        final ByteBufferType bbType = (ByteBufferType) ((Type<?>) com.landawn.abacus.type.TypeFactory.getType(ByteBufferType.BYTE_BUFFER));
+        final ByteBufferType bbType = (ByteBufferType) ((Type<?>) TypeFactory.getType(ByteBufferType.BYTE_BUFFER));
         ByteBuffer bb = ByteBuffer.allocate(1024);
         bb.put("abc".getBytes(StandardCharsets.UTF_8));
         bb.put("123".getBytes(StandardCharsets.UTF_8));
@@ -167,44 +171,27 @@ class OffHeapCacheBufferTest {
     @Test
     void heapBackedByteBufferRoundTripsWithoutAliasingCallerMutation() {
         final Map<String, byte[]> disk = new ConcurrentHashMap<>();
-        final OffHeapStore<String> store = new OffHeapStore<>() {
-            @Override
-            public byte[] get(final String key) {
-                return disk.get(key);
-            }
 
-            @Override
-            public boolean put(final String key, final byte[] value) {
-                disk.put(key, value);
-                return true;
-            }
-
-            @Override
-            public boolean remove(final String key) {
-                return disk.remove(key) != null;
-            }
-        };
-
-        final OffHeapCache<String, java.nio.ByteBuffer> cache = OffHeapCache.<String, java.nio.ByteBuffer> builder()
+        final OffHeapCache<String, ByteBuffer> cache = OffHeapCache.<String, ByteBuffer> builder()
                 .capacityInMB(1)
                 .evictDelay(0)
-                .offHeapStore(store)
+                .offHeapStore(newInMemoryStore(disk))
                 .storeSelector((k, v, s) -> "disk".equals(k) ? 2 : 1)
                 .build();
 
         try {
             final byte[] backing = { 0, 10, 20, 30, 40, 0 };
-            final java.nio.ByteBuffer slice = java.nio.ByteBuffer.wrap(backing, 1, 4).slice();
+            final ByteBuffer slice = ByteBuffer.wrap(backing, 1, 4).slice();
             slice.position(4);
 
             assertTrue(cache.put("mem", slice));
             assertTrue(cache.put("disk", slice));
 
             // Mutate caller's backing array after put; neither memory nor disk tier may be affected.
-            java.util.Arrays.fill(backing, (byte) 99);
+            Arrays.fill(backing, (byte) 99);
 
-            final java.nio.ByteBuffer fromMem = cache.getOrNull("mem");
-            final java.nio.ByteBuffer fromDisk = cache.getOrNull("disk");
+            final ByteBuffer fromMem = cache.getOrNull("mem");
+            final ByteBuffer fromDisk = cache.getOrNull("disk");
             assertEquals(4, fromMem.position());
             assertEquals(4, fromDisk.position());
             fromMem.flip();
@@ -222,7 +209,7 @@ class OffHeapCacheBufferTest {
 
     @ParameterizedTest
     @EnumSource(OffHeapBackend.class)
-    void heapByteBufferStillReconstructsOnHeapForBothBackends(final OffHeapBackend backend) {
+    void heapByteBufferReconstructsOnHeapForBothBackends(final OffHeapBackend backend) {
         final AbstractOffHeapCache<String, ByteBuffer> cache = backend == OffHeapBackend.FOREIGN_MEMORY
                 ? ForeignMemoryOffHeapCache.<String, ByteBuffer> builder().capacityInMB(1).build()
                 : OffHeapCache.<String, ByteBuffer> builder().capacityInMB(1).build();
@@ -236,21 +223,23 @@ class OffHeapCacheBufferTest {
         }
     }
 
-    @Test
-    void directByteBufferMemoryReadsReturnHeapBuffers() {
-        assertDirectByteBufferRoundTrip(false, false);
+    @ParameterizedTest
+    @EnumSource(OffHeapBackend.class)
+    void directByteBufferMemoryReadsReturnHeapBuffers(final OffHeapBackend backend) {
+        assertDirectByteBufferRoundTrip(backend, false, false);
     }
 
-    @Test
-    void mappedByteBufferMemoryReadsReturnHeapBuffers(@TempDir final Path directory) throws Exception {
-        assertMappedByteBufferRoundTrip(directory, false);
+    @ParameterizedTest
+    @EnumSource(OffHeapBackend.class)
+    void mappedByteBufferMemoryReadsReturnHeapBuffers(final OffHeapBackend backend, @TempDir final Path directory) throws Exception {
+        assertMappedByteBufferRoundTrip(backend, directory, false);
     }
 
     // Disk reads and promotion
 
     /** Disk-routed ByteBuffer value: read back from the store and deserialized. */
     @Test
-    void byteBufferValueDiskStoreRoundtrip() {
+    void byteBufferValueDiskStoreRoundTrip() {
         final Map<String, byte[]> backing = new ConcurrentHashMap<>();
         final byte[] data = "disk-resident-byte-buffer-payload".getBytes();
         final OffHeapCache<String, ByteBuffer> cache = OffHeapCache.<String, ByteBuffer> builder()
@@ -309,15 +298,16 @@ class OffHeapCacheBufferTest {
         }
     }
 
-    @Test
-    void directByteBufferDiskReadsAndPromotionReturnHeapBuffers() {
-        assertDirectByteBufferRoundTrip(true, false);
-        assertDirectByteBufferRoundTrip(true, true);
+    @ParameterizedTest(name = "{0}, promote={1}")
+    @MethodSource("backendAndPromotion")
+    void directByteBufferDiskReadsAndPromotionReturnHeapBuffers(final OffHeapBackend backend, final boolean promote) {
+        assertDirectByteBufferRoundTrip(backend, true, promote);
     }
 
-    @Test
-    void mappedByteBufferDiskReadsAndPromotionReturnHeapBuffers(@TempDir final Path directory) throws Exception {
-        assertMappedByteBufferRoundTrip(directory, true);
+    @ParameterizedTest
+    @EnumSource(OffHeapBackend.class)
+    void mappedByteBufferDiskReadsAndPromotionReturnHeapBuffers(final OffHeapBackend backend, @TempDir final Path directory) throws Exception {
+        assertMappedByteBufferRoundTrip(backend, directory, true);
     }
 
     // Empty values and rejected writes
@@ -429,106 +419,108 @@ class OffHeapCacheBufferTest {
 
     // Fixtures
 
-    private static void assertMappedByteBufferRoundTrip(final Path directory, final boolean diskOnly) throws Exception {
-        for (final boolean useForeignMemory : new boolean[] { false, true }) {
+    private static Stream<Arguments> backendAndPromotion() {
+        return Stream.of(Arguments.of(OffHeapBackend.UNSAFE, false), Arguments.of(OffHeapBackend.UNSAFE, true),
+                Arguments.of(OffHeapBackend.FOREIGN_MEMORY, false), Arguments.of(OffHeapBackend.FOREIGN_MEMORY, true));
+    }
+
+    private static void assertMappedByteBufferRoundTrip(final OffHeapBackend backend, final Path directory, final boolean diskOnly) throws Exception {
+        for (final int size : new int[] { 3, AbstractOffHeapCache.DEFAULT_MAX_BLOCK_SIZE + 1 }) {
+            final byte[] expected = new byte[size];
+            for (int i = 0; i < size; i++) {
+                expected[i] = (byte) (i * 31 + 7);
+            }
+            final Path file = directory.resolve("mapped-" + backend + "-" + size);
+            Files.write(file, expected);
+            final Map<String, byte[]> backing = new ConcurrentHashMap<>();
+            final AbstractOffHeapCache<String, ByteBuffer> cache = backend == OffHeapBackend.FOREIGN_MEMORY
+                    ? ForeignMemoryOffHeapCache.<String, ByteBuffer> builder()
+                            .capacityInMB(2)
+                            .offHeapStore(newInMemoryStore(backing))
+                            .storeSelector((key, value, bytes) -> diskOnly ? 2 : 1)
+                            .testerForLoadingItemFromDiskToMemory((activity, bytes, elapsed) -> true)
+                            .build()
+                    : OffHeapCache.<String, ByteBuffer> builder()
+                            .capacityInMB(2)
+                            .offHeapStore(newInMemoryStore(backing))
+                            .storeSelector((key, value, bytes) -> diskOnly ? 2 : 1)
+                            .testerForLoadingItemFromDiskToMemory((activity, bytes, elapsed) -> true)
+                            .build();
+            try {
+                // A real, read-only file mapping exercises the public subtype without depending
+                // on its hidden implementation class. Closing the arena also proves put copied it.
+                try (Arena arena = Arena.ofConfined();
+                     FileChannel channel = FileChannel.open(file, StandardOpenOption.READ)) {
+                    final MappedByteBuffer input = (MappedByteBuffer) channel.map(FileChannel.MapMode.READ_ONLY, 0, size, arena).asByteBuffer();
+                    input.position(1).mark().position(size);
+                    assertTrue(cache.put("mapped", input));
+                    if (diskOnly) {
+                        markSpilled(cache, "mapped"); // promotable like a default-routed spill
+                    }
+                    assertEquals(size, input.position());
+                    input.reset();
+                    assertEquals(1, input.position());
+                }
+
+                assertEquals(diskOnly ? 1L : 0L, cache.stats().sizeOnDisk());
+                // Buffer values preserve content, not the mapped subtype or original mapping.
+                final ByteBuffer first = cache.getOrNull("mapped");
+                assertHeapBufferContent(expected, first);
+                assertEquals(0L, cache.stats().sizeOnDisk(),
+                        diskOnly ? "a disk read must promote the copied bytes" : "memory-routed entry must remain off disk");
+                first.array()[0] = 99;
+                assertHeapBufferContent(expected, cache.getOrNull("mapped"));
+            } finally {
+                cache.close();
+            }
+        }
+    }
+
+    private static void assertDirectByteBufferRoundTrip(final OffHeapBackend backend, final boolean diskOnly, final boolean promote) {
+        for (final boolean readOnly : new boolean[] { false, true }) {
             for (final int size : new int[] { 3, AbstractOffHeapCache.DEFAULT_MAX_BLOCK_SIZE + 1 }) {
                 final byte[] expected = new byte[size];
                 for (int i = 0; i < size; i++) {
                     expected[i] = (byte) (i * 31 + 7);
                 }
-                final Path file = directory.resolve("mapped-" + useForeignMemory + "-" + size);
-                Files.write(file, expected);
                 final Map<String, byte[]> backing = new ConcurrentHashMap<>();
-                final AbstractOffHeapCache<String, ByteBuffer> cache = useForeignMemory
+                final AbstractOffHeapCache<String, ByteBuffer> cache = backend == OffHeapBackend.FOREIGN_MEMORY
                         ? ForeignMemoryOffHeapCache.<String, ByteBuffer> builder()
                                 .capacityInMB(2)
                                 .offHeapStore(newInMemoryStore(backing))
                                 .storeSelector((key, value, bytes) -> diskOnly ? 2 : 1)
-                                .testerForLoadingItemFromDiskToMemory((activity, bytes, elapsed) -> true)
+                                .testerForLoadingItemFromDiskToMemory((activity, bytes, elapsed) -> promote)
                                 .build()
                         : OffHeapCache.<String, ByteBuffer> builder()
                                 .capacityInMB(2)
                                 .offHeapStore(newInMemoryStore(backing))
                                 .storeSelector((key, value, bytes) -> diskOnly ? 2 : 1)
-                                .testerForLoadingItemFromDiskToMemory((activity, bytes, elapsed) -> true)
+                                .testerForLoadingItemFromDiskToMemory((activity, bytes, elapsed) -> promote)
                                 .build();
                 try {
-                    // A real, read-only file mapping exercises the public subtype without depending
-                    // on its hidden implementation class. Closing the arena also proves put copied it.
-                    try (Arena arena = Arena.ofConfined();
-                         FileChannel channel = FileChannel.open(file, StandardOpenOption.READ)) {
-                        final MappedByteBuffer input = (MappedByteBuffer) channel.map(FileChannel.MapMode.READ_ONLY, 0, size, arena).asByteBuffer();
-                        input.position(1).mark().position(size);
-                        assertTrue(cache.put("mapped", input));
-                        if (diskOnly) {
-                            markSpilled(cache, "mapped"); // promotable like a default-routed spill
-                        }
-                        assertEquals(size, input.position());
-                        input.reset();
-                        assertEquals(1, input.position());
+                    // Ordinary direct buffers share the mapped-buffer superclass on this JDK.
+                    // They must still read back on the heap without a native allocation per get.
+                    final ByteBuffer writable = ByteBuffer.allocateDirect(size).put(expected);
+                    final ByteBuffer input = readOnly ? writable.asReadOnlyBuffer() : writable;
+                    input.position(1).mark().position(size);
+                    assertTrue(cache.put("direct", input));
+                    if (diskOnly) {
+                        markSpilled(cache, "direct"); // promotable like a default-routed spill
                     }
+                    assertEquals(size, input.position());
+                    assertEquals(size, input.limit());
+                    input.reset();
+                    assertEquals(1, input.position());
+                    writable.put(0, (byte) 99);
 
                     assertEquals(diskOnly ? 1L : 0L, cache.stats().sizeOnDisk());
-                    // Buffer values preserve content, not the mapped subtype or original mapping.
-                    final ByteBuffer first = cache.getOrNull("mapped");
+                    final ByteBuffer first = cache.getOrNull("direct");
                     assertHeapBufferContent(expected, first);
-                    assertEquals(0L, cache.stats().sizeOnDisk(), "a disk read must promote the copied bytes");
+                    assertEquals(diskOnly && !promote ? 1L : 0L, cache.stats().sizeOnDisk());
                     first.array()[0] = 99;
-                    assertHeapBufferContent(expected, cache.getOrNull("mapped"));
+                    assertHeapBufferContent(expected, cache.getOrNull("direct"));
                 } finally {
                     cache.close();
-                }
-            }
-        }
-    }
-
-    private static void assertDirectByteBufferRoundTrip(final boolean diskOnly, final boolean promote) {
-        for (final boolean useForeignMemory : new boolean[] { false, true }) {
-            for (final boolean readOnly : new boolean[] { false, true }) {
-                for (final int size : new int[] { 3, AbstractOffHeapCache.DEFAULT_MAX_BLOCK_SIZE + 1 }) {
-                    final byte[] expected = new byte[size];
-                    for (int i = 0; i < size; i++) {
-                        expected[i] = (byte) (i * 31 + 7);
-                    }
-                    final Map<String, byte[]> backing = new ConcurrentHashMap<>();
-                    final AbstractOffHeapCache<String, ByteBuffer> cache = useForeignMemory
-                            ? ForeignMemoryOffHeapCache.<String, ByteBuffer> builder()
-                                    .capacityInMB(2)
-                                    .offHeapStore(newInMemoryStore(backing))
-                                    .storeSelector((key, value, bytes) -> diskOnly ? 2 : 1)
-                                    .testerForLoadingItemFromDiskToMemory((activity, bytes, elapsed) -> promote)
-                                    .build()
-                            : OffHeapCache.<String, ByteBuffer> builder()
-                                    .capacityInMB(2)
-                                    .offHeapStore(newInMemoryStore(backing))
-                                    .storeSelector((key, value, bytes) -> diskOnly ? 2 : 1)
-                                    .testerForLoadingItemFromDiskToMemory((activity, bytes, elapsed) -> promote)
-                                    .build();
-                    try {
-                        // Ordinary direct buffers share the mapped-buffer superclass on this JDK.
-                        // They must still read back on the heap without a native allocation per get.
-                        final ByteBuffer writable = ByteBuffer.allocateDirect(size).put(expected);
-                        final ByteBuffer input = readOnly ? writable.asReadOnlyBuffer() : writable;
-                        input.position(1).mark().position(size);
-                        assertTrue(cache.put("direct", input));
-                        if (diskOnly) {
-                            markSpilled(cache, "direct"); // promotable like a default-routed spill
-                        }
-                        assertEquals(size, input.position());
-                        assertEquals(size, input.limit());
-                        input.reset();
-                        assertEquals(1, input.position());
-                        writable.put(0, (byte) 99);
-
-                        assertEquals(diskOnly ? 1L : 0L, cache.stats().sizeOnDisk());
-                        final ByteBuffer first = cache.getOrNull("direct");
-                        assertHeapBufferContent(expected, first);
-                        assertEquals(diskOnly && !promote ? 1L : 0L, cache.stats().sizeOnDisk());
-                        first.array()[0] = 99;
-                        assertHeapBufferContent(expected, cache.getOrNull("direct"));
-                    } finally {
-                        cache.close();
-                    }
                 }
             }
         }

@@ -4,6 +4,9 @@
 
 package com.landawn.abacus.cache;
 
+import static com.landawn.abacus.cache.OffHeapTestStores.newInMemoryStore;
+import static com.landawn.abacus.cache.OffHeapTestSupport.assertDoesNotScheduleVacation;
+import static com.landawn.abacus.cache.OffHeapTestSupport.entriesOf;
 import static org.junit.jupiter.api.Assertions.assertArrayEquals;
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
@@ -34,6 +37,7 @@ import java.util.concurrent.TimeUnit;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.Timeout;
 import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.CsvSource;
 import org.junit.jupiter.params.provider.EnumSource;
 
 /** Slot reservation, segment reuse, rollback and allocator invariants. */
@@ -58,8 +62,38 @@ class OffHeapAllocatorTest {
             final Field segmentsField = AbstractOffHeapCache.class.getDeclaredField("segments");
             segmentsField.setAccessible(true);
 
-            assertTrue(((java.util.BitSet) classesField.get(cache)).size() >= vacancyHeads(cache).length);
-            assertTrue(((java.util.BitSet) dedicatedField.get(cache)).size() >= ((Object[]) segmentsField.get(cache)).length);
+            assertTrue(((BitSet) classesField.get(cache)).size() >= vacancyHeads(cache).length);
+            assertTrue(((BitSet) dedicatedField.get(cache)).size() >= ((Object[]) segmentsField.get(cache)).length);
+        } finally {
+            cache.close();
+        }
+    }
+
+    /**
+     * The chunk-count arithmetic must not overflow int for serialized sizes near
+     * {@code Integer.MAX_VALUE} (legal in a sufficiently large cache): computing
+     * {@code size + maxBlockSize - 1} in int arithmetic wraps negative, which made {@code put}
+     * fail with {@code NegativeArraySizeException} instead of storing the value.
+     */
+    @Test
+    void chunkCountDoesNotOverflowForHugeSizes() throws Exception {
+        final OffHeapCache<String, byte[]> cache = OffHeapCache.<String, byte[]> builder().capacityInMB(1).evictDelay(0).build();
+        try {
+            final Method chunkCountOf = AbstractOffHeapCache.class.getDeclaredMethod("chunkCountOf", int.class);
+            chunkCountOf.setAccessible(true);
+            assertEquals(1, chunkCountOf.invoke(cache, AbstractOffHeapCache.DEFAULT_MAX_BLOCK_SIZE));
+            assertEquals(2, chunkCountOf.invoke(cache, AbstractOffHeapCache.DEFAULT_MAX_BLOCK_SIZE + 1));
+
+            final int hugeSize = Integer.MAX_VALUE - 2;
+            final int expectedChunks = (int) (((long) hugeSize + AbstractOffHeapCache.DEFAULT_MAX_BLOCK_SIZE - 1)
+                    / AbstractOffHeapCache.DEFAULT_MAX_BLOCK_SIZE);
+
+            assertEquals(expectedChunks, chunkCountOf.invoke(cache, hugeSize));
+
+            // Slot rounding can cross the int boundary even though the payload size fits in an int.
+            final Method occupiedMemoryOf = AbstractOffHeapCache.class.getDeclaredMethod("occupiedMemoryOf", int.class);
+            occupiedMemoryOf.setAccessible(true);
+            assertEquals(1L << 31, occupiedMemoryOf.invoke(null, hugeSize));
         } finally {
             cache.close();
         }
@@ -92,7 +126,7 @@ class OffHeapAllocatorTest {
     @EnumSource(OffHeapBackend.class)
     void multiSlotPreflightDoesNotScanTheDedicatedSegmentBitmap(final OffHeapBackend backend) throws Exception {
         final Map<String, byte[]> disk = new ConcurrentHashMap<>();
-        final AbstractOffHeapCache<String, byte[]> cache = newCache(backend, 2, 1024, store(disk));
+        final AbstractOffHeapCache<String, byte[]> cache = newCache(backend, 2, 1024, newInMemoryStore(disk));
         try {
             final FailingBitSet dedicated = installFailingBitSet(cache, "dedicatedSegments");
             assertTrue(cache.put("first", new byte[2048]));
@@ -115,7 +149,7 @@ class OffHeapAllocatorTest {
     @EnumSource(OffHeapBackend.class)
     void insufficientPartialSegmentsSkipDoomedReservationsButExactFitsStillSucceed(final OffHeapBackend backend) throws Exception {
         final Map<String, byte[]> disk = new ConcurrentHashMap<>();
-        final AbstractOffHeapCache<String, byte[]> cache = newCache(backend, 2, 1024, store(disk));
+        final AbstractOffHeapCache<String, byte[]> cache = newCache(backend, 2, 1024, newInMemoryStore(disk));
         try {
             assertTrue(cache.put("first", new byte[512 * 1024]));
             assertTrue(cache.put("second", new byte[512 * 1024]));
@@ -147,7 +181,7 @@ class OffHeapAllocatorTest {
     @EnumSource(OffHeapBackend.class)
     void unavailableFinalSizeClassSkipsReservationAndRollbackOfEarlierChunks(final OffHeapBackend backend) throws Exception {
         final Map<String, byte[]> disk = new ConcurrentHashMap<>();
-        final AbstractOffHeapCache<String, byte[]> cache = newCache(backend, 2, 1024, store(disk));
+        final AbstractOffHeapCache<String, byte[]> cache = newCache(backend, 2, 1024, newInMemoryStore(disk));
         try {
             assertTrue(cache.put("small", new byte[64]));
             assertTrue(cache.put("large", new byte[1024]));
@@ -181,7 +215,7 @@ class OffHeapAllocatorTest {
     @EnumSource(OffHeapBackend.class)
     void valueNeedingMoreThanTheFreeSegmentsIsRefusedWithoutReservingASlot(final OffHeapBackend backend) throws Exception {
         final Map<String, byte[]> disk = new ConcurrentHashMap<>();
-        final AbstractOffHeapCache<String, byte[]> cache = newCache(backend, 3, 1024, store(disk));
+        final AbstractOffHeapCache<String, byte[]> cache = newCache(backend, 3, 1024, newInMemoryStore(disk));
         try {
             assertTrue(cache.put("low", new byte[64]));
             assertTrue(cache.put("half", new byte[512 * 1024]));
@@ -217,39 +251,36 @@ class OffHeapAllocatorTest {
     }
 
     /** Compares every placement decision with a chunk-by-chunk simulation over the reported occupancy. */
-    @Test
-    void multiSlotValuesGoToMemoryExactlyWhenTheirChunksFit() {
-        for (int seed = 0; seed < 6; seed++) {
-            final int currentSeed = seed;
-            final Random random = new Random(seed);
-            final int maxBlockSize = new int[] { 64 * 1024, 100 * 1024, SEGMENT_SIZE / 2, SEGMENT_SIZE, 5 * 1024, 300 * 1024 }[seed];
-            final Map<String, byte[]> disk = new ConcurrentHashMap<>();
-            final AbstractOffHeapCache<String, byte[]> cache = newCache(OffHeapBackend.UNSAFE, 6, maxBlockSize, store(disk));
-            try {
-                int inMemory = 0;
-                int onDisk = 0;
-                for (int op = 0; op < 2000; op++) {
-                    final String key = "k" + random.nextInt(24);
-                    cache.remove(key);
-                    if (random.nextInt(3) == 0) {
-                        continue;
-                    }
-
-                    final boolean multiSlot = random.nextBoolean();
-                    final int size = multiSlot ? maxBlockSize + 1 + random.nextInt(3 * SEGMENT_SIZE) : 1 + random.nextInt(4) * 64;
-                    final boolean fits = fits(cache.stats().occupiedSlots(), 6, maxBlockSize, size);
-                    assertTrue(cache.put(key, new byte[size]));
-                    final int currentOp = op;
-                    assertEquals(fits, !disk.containsKey(key), () -> "seed " + currentSeed + ", op " + currentOp + ", size " + size);
-                    if (multiSlot) {
-                        inMemory += fits ? 1 : 0;
-                        onDisk += fits ? 0 : 1;
-                    }
+    @ParameterizedTest(name = "seed={0}, maxBlockSize={1}")
+    @CsvSource({ "0, 65536", "1, 102400", "2, 524288", "3, 1048576", "4, 5120", "5, 307200" })
+    void multiSlotValuesGoToMemoryExactlyWhenTheirChunksFit(final int seed, final int maxBlockSize) {
+        final Random random = new Random(seed);
+        final Map<String, byte[]> disk = new ConcurrentHashMap<>();
+        final AbstractOffHeapCache<String, byte[]> cache = newCache(OffHeapBackend.UNSAFE, 6, maxBlockSize, newInMemoryStore(disk));
+        try {
+            int inMemory = 0;
+            int onDisk = 0;
+            for (int op = 0; op < 2000; op++) {
+                final String key = "k" + random.nextInt(24);
+                cache.remove(key);
+                if (random.nextInt(3) == 0) {
+                    continue;
                 }
-                assertTrue(inMemory > 50 && onDisk > 50, "both outcomes must be exercised: " + inMemory + " in memory, " + onDisk + " on disk");
-            } finally {
-                cache.close();
+
+                final boolean multiSlot = random.nextBoolean();
+                final int size = multiSlot ? maxBlockSize + 1 + random.nextInt(3 * SEGMENT_SIZE) : 1 + random.nextInt(4) * 64;
+                final boolean fits = fits(cache.stats().occupiedSlots(), 6, maxBlockSize, size);
+                assertTrue(cache.put(key, new byte[size]));
+                final int currentOp = op;
+                assertEquals(fits, !disk.containsKey(key), () -> "seed " + seed + ", op " + currentOp + ", size " + size);
+                if (multiSlot) {
+                    inMemory += fits ? 1 : 0;
+                    onDisk += fits ? 0 : 1;
+                }
             }
+            assertTrue(inMemory > 50 && onDisk > 50, "both outcomes must be exercised: " + inMemory + " in memory, " + onDisk + " on disk");
+        } finally {
+            cache.close();
         }
     }
 
@@ -257,7 +288,7 @@ class OffHeapAllocatorTest {
     @EnumSource(OffHeapBackend.class)
     void spilledMultiSlotValueLeavesNoSegmentDedicatedToItsSizeClass(final OffHeapBackend backend) {
         final Map<String, byte[]> disk = new ConcurrentHashMap<>();
-        final AbstractOffHeapCache<String, byte[]> cache = newCache(backend, 2, SEGMENT_SIZE / 2, store(disk));
+        final AbstractOffHeapCache<String, byte[]> cache = newCache(backend, 2, SEGMENT_SIZE / 2, newInMemoryStore(disk));
         try {
             assertTrue(cache.put("anchor", new byte[] { 23 }));
             final byte[] spilled = new byte[3 * SEGMENT_SIZE / 2];
@@ -271,6 +302,40 @@ class OffHeapAllocatorTest {
             assertArrayEquals(new byte[] { 23 }, cache.getOrNull("anchor"));
             assertEquals(192, cache.stats().occupiedMemory());
             assertEquals(0, cache.stats().evictionCount());
+        } finally {
+            cache.close();
+        }
+    }
+
+    /**
+     * A multi-class value refused for memory placement and spilled to disk must not leave any empty
+     * segment dedicated to its attempted classes; the very next differently sized memory put must be
+     * able to reuse the free segment immediately without waiting for an asynchronous vacate pass.
+     */
+    @Test
+    void spilledMultiClassValueDoesNotDedicateSegmentToAttemptedClass() {
+        final Map<String, byte[]> backing = new ConcurrentHashMap<>();
+
+        final OffHeapCache<String, byte[]> cache = OffHeapCache.<String, byte[]> builder()
+                .capacityInMB(2)
+                .maxBlockSizeInBytes(512 * 1024)
+                .evictDelay(0)
+                .offHeapStore(newInMemoryStore(backing))
+                .storeSelector((key, value, size) -> "spill".equals(key) ? 0 : 1)
+                .build();
+        try {
+            // Segment 0 is dedicated to the 128-byte class, so only segment 1 is free.
+            assertTrue(cache.put("filler", new byte[100]));
+
+            // One 512 KiB chunk plus a 1-byte tail needs two distinct classes, but only one segment
+            // is free, so preflight refuses memory placement and the value spills to disk.
+            assertTrue(cache.put("spill", new byte[512 * 1024 + 1]));
+            assertEquals(1L, cache.stats().sizeOnDisk());
+            assertFalse(cache.stats().occupiedSlots().containsKey(512 * 1024), "refused memory placement must not dedicate a segment to the attempted class");
+
+            assertTrue(cache.put("small", new byte[] { 7 }), "the free segment must remain immediately reusable for another class");
+            assertArrayEquals(new byte[] { 7 }, cache.getOrNull("small"));
+            assertArrayEquals(new byte[100], cache.getOrNull("filler"));
         } finally {
             cache.close();
         }
@@ -345,6 +410,41 @@ class OffHeapAllocatorTest {
     }
 
     // Segment dedication and vacancies
+
+    /**
+     * Exercises allocation across multiple slot-size classes, each with its own vacancy list
+     * ({@code vacancyHeads}/{@code vacancyTails}, updated under the allocator lock), so writes
+     * spanning several size classes must all succeed and round-trip.
+     */
+    @Test
+    void allocationAcrossMultipleSizeClasses() {
+        final OffHeapCache<String, byte[]> cache = OffHeapCache.<String, byte[]> builder()
+                .capacityInMB(32)
+                .evictDelay(0)
+                .defaultLiveTime(600_000)
+                .defaultMaxIdleTime(600_000)
+                .build();
+        try {
+            // A handful of distinct slot-size classes (each maps to its own vacancy list). The count
+            // is kept well under the number of available 1MB segments so capacity is not exhausted.
+            final int[] sizes = { 50, 200, 800, 2000, 5000, 8000 };
+
+            for (int s = 0; s < sizes.length; s++) {
+                for (int j = 0; j < 3; j++) {
+                    assertTrue(cache.put("k" + s + "_" + j, new byte[sizes[s]]), "put should succeed for size " + sizes[s]);
+                }
+            }
+
+            for (int s = 0; s < sizes.length; s++) {
+                for (int j = 0; j < 3; j++) {
+                    final byte[] value = cache.getOrNull("k" + s + "_" + j);
+                    assertEquals(sizes[s], value.length, "value should round-trip with its original length");
+                }
+            }
+        } finally {
+            cache.close();
+        }
+    }
 
     @Test
     void dedicationFailureLeavesAllocatorStateUntouchedWithoutStrandingSegmentOrBreakingStats() throws Exception {
@@ -635,7 +735,7 @@ class OffHeapAllocatorTest {
 
             final Field classesField = AbstractOffHeapCache.class.getDeclaredField("classesWithEmptySegments");
             classesField.setAccessible(true);
-            assertTrue(((java.util.BitSet) classesField.get(cache)).get(classIndex));
+            assertTrue(((BitSet) classesField.get(cache)).get(classIndex));
 
             final Method reclaim = AbstractOffHeapCache.class.getDeclaredMethod("reclaimEmptySegments");
             reclaim.setAccessible(true);
@@ -731,7 +831,7 @@ class OffHeapAllocatorTest {
         try {
             final Field classesField = AbstractOffHeapCache.class.getDeclaredField("classesWithEmptySegments");
             classesField.setAccessible(true);
-            final java.util.BitSet classesWithEmpty = (java.util.BitSet) classesField.get(cache);
+            final BitSet classesWithEmpty = (BitSet) classesField.get(cache);
             final Method reclaim = AbstractOffHeapCache.class.getDeclaredMethod("reclaimEmptySegments");
             reclaim.setAccessible(true);
 
@@ -748,33 +848,88 @@ class OffHeapAllocatorTest {
         }
     }
 
+    /**
+     * A segment emptied by an explicit {@code remove()} stays dedicated to its slot class until it
+     * is reclaimed. When a differently sized put finds no free segment, the allocator must reclaim
+     * that empty segment on demand rather than fail the put - which, without a disk store, would
+     * also schedule a vacate pass that evicts unrelated live entries.
+     */
     @Test
-    @Timeout(30)
-    void concurrentReleaseAndClassReassignmentPreserveLiveEntries() throws Exception {
-        for (final OffHeapBackend backend : OffHeapBackend.values()) {
-            final AbstractOffHeapCache<String, byte[]> cache = newCache(backend, 2, SEGMENT_SIZE, null);
-            try {
-                final ExecutorService executor = Executors.newFixedThreadPool(2);
-                final CountDownLatch start = new CountDownLatch(1);
-                try {
-                    final Future<?> first = executor.submit(() -> exerciseClasses(cache, "first", start));
-                    final Future<?> second = executor.submit(() -> exerciseClasses(cache, "second", start));
-                    start.countDown();
-                    first.get(10, TimeUnit.SECONDS);
-                    second.get(10, TimeUnit.SECONDS);
-                } finally {
-                    executor.shutdownNow();
-                    assertTrue(executor.awaitTermination(5, TimeUnit.SECONDS));
-                }
+    void allocationReclaimsEmptySegmentOfAnotherClassOnDemand() throws Exception {
+        final OffHeapCache<String, byte[]> cache = OffHeapCache.<String, byte[]> builder().capacityInMB(2).evictDelay(0).build();
+        try {
+            assertTrue(cache.put("live", new byte[100])); // segment 0: 128-byte class
+            assertTrue(cache.put("removed", new byte[100 * 8192])); // segment 1: 8192-byte class
+            cache.remove("removed"); // segment 1 is now empty but still dedicated to the 8192-byte class
 
-                cache.clear();
-                assertEquals(0, cache.size());
-                assertEquals(0, cache.stats().occupiedMemory());
-                assertEquals(0, cache.stats().evictionCount());
-                assertTrue(cache.stats().occupiedSlots().isEmpty());
+            assertDoesNotScheduleVacation(cache,
+                    () -> assertTrue(cache.put("other-class", new byte[1000]), "the empty segment must be re-dedicated on demand"));
+            assertArrayEquals(new byte[1000], cache.getOrNull("other-class"));
+            assertArrayEquals(new byte[100], cache.getOrNull("live"), "no live entry may be evicted when an empty segment was available");
+            assertEquals(0L, cache.stats().evictionCount());
+        } finally {
+            cache.close();
+        }
+    }
+
+    /**
+     * The on-demand reclaim is driven by a count of empty-but-dedicated segments, which must stay
+     * exact across allocation, release, reuse of an empty segment by its own class, and reclamation.
+     */
+    @Test
+    void emptyDedicatedSegmentCountStaysExact() throws Exception {
+        final OffHeapCache<String, byte[]> cache = OffHeapCache.<String, byte[]> builder().capacityInMB(2).evictDelay(0).build();
+        final Field countField = AbstractOffHeapCache.class.getDeclaredField("emptyDedicatedSegmentCount");
+        countField.setAccessible(true);
+        try {
+            assertTrue(cache.put("a", new byte[100]));
+            assertTrue(cache.put("b", new byte[1000]));
+            assertEquals(0, countField.getInt(cache));
+
+            cache.remove("a");
+            assertEquals(1, countField.getInt(cache));
+
+            assertTrue(cache.put("a2", new byte[100])); // same class reuses its own empty segment
+            assertEquals(0, countField.getInt(cache));
+
+            cache.remove("a2");
+            cache.remove("b");
+            assertEquals(2, countField.getInt(cache));
+
+            cache.clear();
+            assertEquals(0, countField.getInt(cache));
+            assertTrue(cache.stats().occupiedSlots().isEmpty());
+        } finally {
+            cache.close();
+        }
+    }
+
+    @ParameterizedTest
+    @EnumSource(OffHeapBackend.class)
+    @Timeout(30)
+    void concurrentReleaseAndClassReassignmentPreserveLiveEntries(final OffHeapBackend backend) throws Exception {
+        final AbstractOffHeapCache<String, byte[]> cache = newCache(backend, 2, SEGMENT_SIZE, null);
+        try {
+            final ExecutorService executor = Executors.newFixedThreadPool(2);
+            final CountDownLatch start = new CountDownLatch(1);
+            try {
+                final Future<?> first = executor.submit(() -> exerciseClasses(cache, "first", start));
+                final Future<?> second = executor.submit(() -> exerciseClasses(cache, "second", start));
+                start.countDown();
+                first.get(10, TimeUnit.SECONDS);
+                second.get(10, TimeUnit.SECONDS);
             } finally {
-                cache.close();
+                executor.shutdownNow();
+                assertTrue(executor.awaitTermination(5, TimeUnit.SECONDS));
             }
+
+            cache.clear();
+            assertEquals(0, cache.size());
+            assertEquals(0, cache.stats().occupiedMemory());
+            assertEquals(0, cache.stats().evictionCount());
+            assertTrue(cache.stats().occupiedSlots().isEmpty());
+        } finally {
+            cache.close();
         }
     }
 
@@ -833,30 +988,8 @@ class OffHeapAllocatorTest {
                 : OffHeapCache.<String, byte[]> builder().capacityInMB(capacityInMb).maxBlockSizeInBytes(maxBlockSize).offHeapStore(store).build();
     }
 
-    private static OffHeapStore<String> store(final Map<String, byte[]> data) {
-        return new OffHeapStore<>() {
-            @Override
-            public byte[] get(final String key) {
-                return data.get(key);
-            }
-
-            @Override
-            public boolean put(final String key, final byte[] value) {
-                data.put(key, value);
-                return true;
-            }
-
-            @Override
-            public boolean remove(final String key) {
-                return data.remove(key) != null;
-            }
-        };
-    }
-
     private static long[] slotsOf(final AbstractOffHeapCache<String, ?> cache, final String key) throws Exception {
-        final Field entriesField = AbstractOffHeapCache.class.getDeclaredField("entries");
-        entriesField.setAccessible(true);
-        final AbstractOffHeapCache.Entry<?> entry = (AbstractOffHeapCache.Entry<?>) ((Map<?, ?>) entriesField.get(cache)).get(key);
+        final AbstractOffHeapCache.Entry<?> entry = entriesOf(cache).get(key);
         assertTrue(entry.isMemory());
         return entry.extraSlots == null ? new long[] { entry.firstSlot } : entry.extraSlots.clone();
     }

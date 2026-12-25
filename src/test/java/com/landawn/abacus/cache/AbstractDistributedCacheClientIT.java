@@ -18,7 +18,7 @@ import net.spy.memcached.FailureMode;
 
 class AbstractDistributedCacheClientIT {
 
-    private static final String SERVER_URL = com.landawn.abacus.cache.MemcachedTestSupport.serverUrl();
+    private static final String SERVER_URL = MemcachedTestSupport.serverUrl();
 
     private static MemcachedBackedClient<Object> client;
 
@@ -34,27 +34,7 @@ class AbstractDistributedCacheClientIT {
         }
     }
 
-    // Writes
-
-    @Test
-    void incrMissingKeyReturnsMinusOne() {
-        // Memcached's sentinel for incrementing a non-existent counter, surfaced through the abstract op.
-        assertEquals(-1L, client.incr("abstract-client-missing:" + Strings.uuid()));
-    }
-
-    // Compatibility
-
-    @SuppressWarnings("deprecation")
-    @Test
-    void legacyWriteNamesDelegateToCurrentImplementation() {
-        final String key = "abstract-client-legacy:" + Strings.uuid();
-        assertTrue(client.set(key, "v", 60_000));
-        assertEquals("v", client.get(key));
-        assertTrue(client.delete(key));
-        assertNull(client.get(key));
-    }
-
-    // Other Behavior
+    // Reads and Writes
 
     /**
      * The concrete client's abstract operations actually reach the server: a value set through the
@@ -69,10 +49,28 @@ class AbstractDistributedCacheClientIT {
         assertNull(client.get(key));
     }
 
+    // Compatibility
+
+    @SuppressWarnings("deprecation")
+    @Test
+    void legacyWriteNamesDelegateToCurrentImplementation() {
+        final String key = "abstract-client-legacy:" + Strings.uuid();
+        assertTrue(client.set(key, "v", 60_000));
+        assertEquals("v", client.get(key));
+        assertTrue(client.delete(key));
+        assertNull(client.get(key));
+    }
+
+    // Counters
+
+    @Test
+    void incrMissingKeyReturnsMinusOne() {
+        // Memcached's sentinel for incrementing a non-existent counter, surfaced through the abstract op.
+        assertEquals(-1L, client.incr("abstract-client-missing:" + Strings.uuid()));
+    }
+
     /**
      * Minimal concrete client backed by the real server through a {@link SpyMemcached} delegate.
-     * Leaves {@code getBulk}/{@code flushAll} at their abstract-base-class defaults so those defaults
-     * stay under test.
      */
     private static final class MemcachedBackedClient<T> extends AbstractDistributedCacheClient<T> {
         private final SpyMemcached<T> delegate;

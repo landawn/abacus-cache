@@ -1,16 +1,18 @@
+/*
+ * Copyright (c) 2026, Haiyang Li. All rights reserved.
+ */
+
 package com.landawn.abacus.cache;
 
 import static com.landawn.abacus.cache.SpyMemcachedTestSupport.clientWithDelegate;
 import static com.landawn.abacus.cache.SpyMemcachedTestSupport.offlineClient;
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
-import static org.junit.jupiter.api.Assertions.assertInstanceOf;
 import static org.junit.jupiter.api.Assertions.assertSame;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.ArgumentMatchers.anyBoolean;
-import static org.mockito.ArgumentMatchers.eq;
 import static org.mockito.Mockito.doAnswer;
 import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.never;
@@ -33,6 +35,7 @@ import java.util.concurrent.TimeoutException;
 import java.util.concurrent.atomic.AtomicReference;
 
 import org.apache.logging.log4j.Level;
+import org.apache.logging.log4j.LoggingException;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.parallel.ResourceLock;
 import org.junit.jupiter.params.ParameterizedTest;
@@ -43,11 +46,9 @@ import com.landawn.abacus.LogCapture;
 
 import net.spy.memcached.BroadcastOpFactory;
 import net.spy.memcached.DefaultConnectionFactory;
-import net.spy.memcached.FailureMode;
 import net.spy.memcached.MemcachedClient;
 import net.spy.memcached.MemcachedConnection;
 import net.spy.memcached.MemcachedNode;
-import net.spy.memcached.NodeLocator;
 import net.spy.memcached.internal.BulkFuture;
 import net.spy.memcached.internal.OperationFuture;
 import net.spy.memcached.ops.Operation;
@@ -55,7 +56,7 @@ import net.spy.memcached.ops.Operation;
 /** Driver futures used by synchronous SpyMemcached calls, including graceful shutdown. */
 class SpyMemcachedFutureTest {
 
-    // getBulk and add
+    // getBulk
 
     @ParameterizedTest
     @ValueSource(booleans = { false, true })
@@ -83,47 +84,6 @@ class SpyMemcachedFutureTest {
             assertTrue(pending.get().isCancelled(), "The failed read left another node's request queued");
         } finally {
             delegate.shutdown();
-        }
-    }
-
-    @Test
-    void reconnectDoesNotSendAQueuedLeaseWhoseWaitTimedOut() throws Exception {
-        final MemcachedConnection connection = mock(MemcachedConnection.class);
-        final DefaultConnectionFactory factory = new DefaultConnectionFactory() {
-            @Override
-            public FailureMode getFailureMode() {
-                return FailureMode.Retry;
-            }
-        };
-        final InetSocketAddress address = new InetSocketAddress("127.0.0.1", 11211);
-        try (SocketChannel channel = SocketChannel.open()) {
-            final MemcachedNode node = factory.createMemcachedNode(address, channel, factory.getReadBufSize());
-            final MemcachedClient delegate = offlineClient(connection);
-            try {
-                doAnswer(invocation -> {
-                    final Operation operation = invocation.getArgument(1);
-                    operation.setHandlingNode(node);
-                    operation.initialize();
-                    node.addOp(operation);
-                    return null;
-                }).when(connection).enqueueOperation(eq("lease"), any());
-
-                final SpyMemcached<Object> client = clientWithDelegate(delegate);
-                final RuntimeException failure = assertThrows(RuntimeException.class, () -> client.add("lease", "holder", 60_000L));
-                assertInstanceOf(TimeoutException.class, failure.getCause());
-
-                // Retry keeps the input queue across a reconnect. Exercise the real ASCII
-                // node's write path to check that this abandoned add produces no wire bytes.
-                node.setupResend();
-                node.copyInputQueue();
-                assertTrue(node.getCurrentWriteOp().isTimedOut());
-                assertFalse(node.getCurrentWriteOp().isCancelled(), "the timeout already ran the completion callbacks");
-                node.fillWriteBuffer(false);
-                assertFalse(node.getWbuf().hasRemaining());
-                assertFalse(node.hasWriteOp());
-            } finally {
-                delegate.shutdown();
-            }
         }
     }
 
@@ -189,9 +149,8 @@ class SpyMemcachedFutureTest {
     @Test
     void gracefulDisconnectTimeoutDoesNotBoundQueueAdmission() throws Exception {
         final MemcachedConnection connection = mock(MemcachedConnection.class);
-        final NodeLocator locator = mock(NodeLocator.class);
-        when(connection.getLocator()).thenReturn(locator);
-        when(locator.getAll()).thenReturn(List.of());
+        final MemcachedClient delegate = offlineClient(connection);
+        when(connection.getLocator().getAll()).thenReturn(List.of());
 
         final CountDownLatch broadcastStarted = new CountDownLatch(1);
         final CountDownLatch releaseBroadcast = new CountDownLatch(1);
@@ -203,13 +162,6 @@ class SpyMemcachedFutureTest {
             return new CountDownLatch(0);
         });
 
-        final DefaultConnectionFactory factory = new DefaultConnectionFactory() {
-            @Override
-            public MemcachedConnection createConnection(final List<InetSocketAddress> addresses) {
-                return connection; // No selector, socket, or network thread is created.
-            }
-        };
-        final MemcachedClient delegate = new MemcachedClient(factory, List.of(new InetSocketAddress("127.0.0.1", 11211)));
         final SpyMemcached<Object> cache = clientWithDelegate(delegate);
         final FutureTask<Void> shutdown = new FutureTask<>(() -> {
             cache.disconnect(1);
@@ -248,30 +200,21 @@ class SpyMemcachedFutureTest {
      */
     @Test
     void interruptedGracefulDisconnectRefusalCarriesInterruptedExceptionCause() throws Exception {
-        final DefaultConnectionFactory factory = new DefaultConnectionFactory() {
-            private final MemcachedConnection connection = mock(MemcachedConnection.class);
-
-            @Override
-            public MemcachedConnection createConnection(final List<InetSocketAddress> addresses) {
-                return connection; // No selector, socket connect, or network thread is created.
-            }
-        };
+        final MemcachedConnection connection = mock(MemcachedConnection.class);
+        final DefaultConnectionFactory factory = new DefaultConnectionFactory();
         final InetSocketAddress address = new InetSocketAddress("127.0.0.1", 11211);
-        final MemcachedConnection connection = factory.createConnection(List.of(address));
-        final NodeLocator locator = mock(NodeLocator.class);
 
         try (SocketChannel channel = SocketChannel.open()) {
             // A real ASCII node: its addOp is spymemcached's actual queue-admission path.
             final MemcachedNode node = factory.createMemcachedNode(address, channel, factory.getReadBufSize());
-            when(connection.getLocator()).thenReturn(locator);
-            when(locator.getAll()).thenReturn(List.of(node));
+            final MemcachedClient delegate = offlineClient(connection);
+            when(connection.getLocator().getAll()).thenReturn(List.of(node));
             when(connection.broadcastOperation(any(), any())).thenAnswer(invocation -> {
                 final CountDownLatch latch = new CountDownLatch(1);
                 node.addOp(invocation.<BroadcastOpFactory> getArgument(0).newOp(node, latch));
                 return latch;
             });
 
-            final MemcachedClient delegate = new MemcachedClient(factory, List.of(address));
             final SpyMemcached<Object> cache = clientWithDelegate(delegate);
             final IllegalStateException refusal;
 
@@ -420,12 +363,42 @@ class SpyMemcachedFutureTest {
 
     @ParameterizedTest
     @ValueSource(booleans = { false, true })
+    @SuppressWarnings("unchecked")
+    void timeoutPreservesInterruptsDuringFutureCancellation(final boolean alreadyInterrupted) throws Exception {
+        final SpyMemcached<Object> cache = clientWithDelegate(mock(MemcachedClient.class));
+        final Future<String> request = mock(Future.class);
+        final TimeoutException timeout = new TimeoutException("wait expired");
+        final InterruptedException interrupted = new InterruptedException("cancellation interrupted");
+        when(request.get(25L, TimeUnit.MILLISECONDS)).thenThrow(timeout);
+        when(request.cancel(true)).thenAnswer(call -> {
+            if (alreadyInterrupted) {
+                Thread.interrupted(); // A cleanup callback can consume the pending interrupt.
+                return true;
+            }
+            throw interrupted;
+        });
+
+        try {
+            if (alreadyInterrupted) {
+                Thread.currentThread().interrupt();
+            }
+            assertSame(timeout, assertThrows(RuntimeException.class, () -> cache.resultOf(request)).getCause());
+            assertTrue(Thread.currentThread().isInterrupted());
+            assertEquals(alreadyInterrupted ? List.of() : List.of(interrupted), List.of(timeout.getSuppressed()));
+        } finally {
+            Thread.interrupted();
+        }
+    }
+
+    @ParameterizedTest
+    @ValueSource(booleans = { false, true })
     @ResourceLock(LogCapture.RESOURCE)
+    @SuppressWarnings("unchecked")
     void timeoutAndInterruptionProduceDiagnosticsAndCancelTheRequest(final boolean interrupted) throws Exception {
         final SpyMemcached<Object> cache = clientWithDelegate(mock(MemcachedClient.class));
         final Future<String> operation = mock(Future.class);
         final Exception failure = interrupted ? new InterruptedException("cancelled by caller") : new TimeoutException("server silent");
-        when(operation.get(25, TimeUnit.MILLISECONDS)).thenThrow(failure);
+        when(operation.get(25L, TimeUnit.MILLISECONDS)).thenThrow(failure);
         try (LogCapture logs = new LogCapture(SpyMemcached.class, Level.WARN)) {
             final RuntimeException thrown = assertThrows(RuntimeException.class, () -> cache.resultOf(operation));
             assertSame(failure, thrown.getCause());
@@ -435,6 +408,26 @@ class SpyMemcachedFutureTest {
         } finally {
             Thread.interrupted();
             cache.disconnect();
+        }
+    }
+
+    @ParameterizedTest
+    @ValueSource(booleans = { false, true })
+    @ResourceLock(LogCapture.RESOURCE)
+    @SuppressWarnings("unchecked")
+    void failingDiagnosticsDoNotReplaceTimeoutOrInterrupt(final boolean interrupted) throws Exception {
+        final SpyMemcached<Object> cache = clientWithDelegate(mock(MemcachedClient.class));
+        final Future<String> request = mock(Future.class);
+        final Exception failure = interrupted ? new InterruptedException() : new TimeoutException();
+        when(request.get(25L, TimeUnit.MILLISECONDS)).thenThrow(failure);
+        try (LogCapture logs = new LogCapture(SpyMemcached.class, Level.WARN)) {
+            final LoggingException diagnostic = logs.failOnWrite();
+            final RuntimeException thrown = assertThrows(RuntimeException.class, () -> cache.resultOf(request));
+            assertSame(failure, thrown.getCause());
+            assertSame(diagnostic, failure.getSuppressed()[0]);
+            assertEquals(interrupted, Thread.currentThread().isInterrupted());
+        } finally {
+            Thread.interrupted();
         }
     }
 }

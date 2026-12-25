@@ -7,6 +7,7 @@ package com.landawn.abacus.cache;
 import static com.landawn.abacus.TestSupport.awaitCondition;
 import static com.landawn.abacus.cache.OffHeapTestStores.newInMemoryStore;
 import static com.landawn.abacus.cache.OffHeapTestSupport.entriesOf;
+import static com.landawn.abacus.cache.OffHeapTestSupport.setActivityTime;
 import static org.junit.jupiter.api.Assertions.assertArrayEquals;
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
@@ -14,7 +15,6 @@ import static org.junit.jupiter.api.Assertions.assertNull;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
-import java.lang.reflect.Field;
 import java.nio.charset.StandardCharsets;
 import java.util.Map;
 import java.util.concurrent.ConcurrentHashMap;
@@ -26,6 +26,7 @@ import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicLong;
+import java.util.concurrent.atomic.AtomicReference;
 
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.params.ParameterizedTest;
@@ -33,7 +34,6 @@ import org.junit.jupiter.params.provider.NullSource;
 import org.junit.jupiter.params.provider.ValueSource;
 
 import com.landawn.abacus.cache.OffHeapTestKeys.ExceptionalHashKey;
-import com.landawn.abacus.pool.ActivityPrint;
 import com.landawn.abacus.util.Strings;
 
 /** Disk routing, ownership of stored bytes and replacement under the same key. */
@@ -143,29 +143,11 @@ class OffHeapCacheDiskWriteTest {
     @Test
     void putToDiskHandsStoreAPrivateCopy() {
         final Map<String, byte[]> memStore = new ConcurrentHashMap<>();
-        final OffHeapStore<String> retainingStore = new OffHeapStore<>() {
-            @Override
-            public boolean put(final String key, final byte[] value) {
-                memStore.put(key, value); // retains the array reference - allowed by the contract
-                return true;
-            }
-
-            @Override
-            public byte[] get(final String key) {
-                return memStore.get(key);
-            }
-
-            @Override
-            public boolean remove(final String key) {
-                memStore.remove(key);
-                return true;
-            }
-        };
 
         final OffHeapCache<String, byte[]> c = OffHeapCache.<String, byte[]> builder()
                 .capacityInMB(1)
                 .evictDelay(0)
-                .offHeapStore(retainingStore)
+                .offHeapStore(newInMemoryStore(memStore))
                 .storeSelector((k, v, size) -> 2) // disk only
                 .build();
         try {
@@ -189,7 +171,7 @@ class OffHeapCacheDiskWriteTest {
      * the cache must stay fully usable (every interleaved normal put/get round-trips).
      */
     @Test
-    void putOffHeapStoreThrowsPropagatesAndCacheStaysUsable() {
+    void throwingStorePutPropagatesAndLeavesCacheUsable() {
         final Map<String, byte[]> memStore = new ConcurrentHashMap<>();
 
         final OffHeapStore<String> throwingStore = new OffHeapStore<>() {
@@ -242,10 +224,10 @@ class OffHeapCacheDiskWriteTest {
 
     /**
      * Replacing a memory-backed entry with a disk-routed value: {@code putToDisk} removes and
-     * destroys the prior in-memory wrapper before installing the new {@code StoreWrapper}.
+     * retires the prior in-memory entry before installing the new disk-backed entry.
      */
     @Test
-    void putToDiskReplacesMemoryWrapper() {
+    void putToDiskReplacesMemoryEntry() {
         final Map<String, byte[]> backing = new ConcurrentHashMap<>();
         // Small values (< 1000 bytes) go to memory; larger values go to disk.
         final OffHeapCache<String, byte[]> cache = OffHeapCache.<String, byte[]> builder()
@@ -257,7 +239,7 @@ class OffHeapCacheDiskWriteTest {
                 .storeSelector((k, v, size) -> size < 1000 ? 1 : 2)
                 .build();
         try {
-            assertTrue(cache.put("k", new byte[100])); // memory-backed SlotWrapper
+            assertTrue(cache.put("k", new byte[100])); // memory-backed entry
             assertEquals(0L, cache.stats().sizeOnDisk());
 
             final byte[] large = new byte[5000];
@@ -278,7 +260,6 @@ class OffHeapCacheDiskWriteTest {
      * backing write completes. Inspect the installed clock, then expire that entry explicitly.
      */
     @Test
-    @SuppressWarnings("unchecked")
     void diskReplacementTtlStartsAfterStoreWrite() throws Exception {
         final Map<String, byte[]> backing = new ConcurrentHashMap<>();
         final AtomicLong writeFinishedAt = new AtomicLong();
@@ -290,9 +271,7 @@ class OffHeapCacheDiskWriteTest {
                 .build();
         try {
             assertTrue(cache.put("key", new byte[] { 1 }));
-            final Field entriesField = AbstractOffHeapCache.class.getDeclaredField("entries");
-            entriesField.setAccessible(true);
-            final Map<String, AbstractOffHeapCache.Entry<byte[]>> entries = (Map<String, AbstractOffHeapCache.Entry<byte[]>>) entriesField.get(cache);
+            final Map<String, AbstractOffHeapCache.Entry<byte[]>> entries = entriesOf(cache);
 
             for (final int size : new int[] { 2000, 3000 }) {
                 final byte[] replacement = new byte[size];
@@ -304,9 +283,7 @@ class OffHeapCacheDiskWriteTest {
                 assertEquals(1, cache.stats().sizeOnDisk());
             }
 
-            final Field createdTime = ActivityPrint.class.getDeclaredField("createdTime");
-            createdTime.setAccessible(true);
-            createdTime.setLong(entries.get("key").activityPrint, 0);
+            setActivityTime(entries.get("key").activityPrint, "createdTime", 0L);
             assertNull(cache.getOrNull("key"));
             assertFalse(cache.containsKey("key"));
             assertTrue(backing.isEmpty());
@@ -318,33 +295,15 @@ class OffHeapCacheDiskWriteTest {
     }
 
     @Test
-    void putToDiskDiskToDiskReplacePreservesNewValue() {
+    void diskReplacementPreservesNewValueAndUpdatesDiskSize() {
         final Map<String, byte[]> memStore = new ConcurrentHashMap<>();
-
-        final OffHeapStore<String> inMemoryStore = new OffHeapStore<>() {
-            @Override
-            public boolean put(final String key, final byte[] value) {
-                memStore.put(key, value);
-                return true;
-            }
-
-            @Override
-            public byte[] get(final String key) {
-                return memStore.get(key);
-            }
-
-            @Override
-            public boolean remove(final String key) {
-                return memStore.remove(key) != null;
-            }
-        };
 
         final OffHeapCache<String, Account> diskCache = OffHeapCache.<String, Account> builder()
                 .capacityInMB(8)
                 .evictDelay(0)
                 .defaultLiveTime(1000_000)
                 .defaultMaxIdleTime(1000_000)
-                .offHeapStore(inMemoryStore)
+                .offHeapStore(newInMemoryStore(memStore))
                 .storeSelector((k, v, size) -> 2) // disk only
                 .build();
 
@@ -385,29 +344,11 @@ class OffHeapCacheDiskWriteTest {
     @Test
     void putToDiskReplacementKeepsCurrentBytesAndRemoveDeletesThem() {
         final Map<String, byte[]> memStore = new ConcurrentHashMap<>();
-        final OffHeapStore<String> inMemoryStore = new OffHeapStore<>() {
-            @Override
-            public boolean put(final String key, final byte[] value) {
-                memStore.put(key, value);
-                return true;
-            }
-
-            @Override
-            public byte[] get(final String key) {
-                return memStore.get(key);
-            }
-
-            @Override
-            public boolean remove(final String key) {
-                memStore.remove(key);
-                return true;
-            }
-        };
 
         final OffHeapCache<String, byte[]> c = OffHeapCache.<String, byte[]> builder()
                 .capacityInMB(1)
                 .evictDelay(0)
-                .offHeapStore(inMemoryStore)
+                .offHeapStore(newInMemoryStore(memStore))
                 .storeSelector((k, v, size) -> 2) // disk only
                 .build();
         try {
@@ -435,15 +376,14 @@ class OffHeapCacheDiskWriteTest {
      * bytes always belong to the same put.
      */
     @Test
-    void concurrentSameKeyDiskPutsAreAtomicAcrossStoreAndPool() throws Exception {
+    void concurrentSameKeyDiskPutsAreAtomicAcrossStoreAndIndex() throws Exception {
         final Map<String, byte[]> backing = new ConcurrentHashMap<>();
         final AtomicBoolean routeToDisk = new AtomicBoolean(false);
         final AtomicInteger diskWriteCount = new AtomicInteger();
         final CountDownLatch firstDiskWrite = new CountDownLatch(1);
         final CountDownLatch secondDiskWrite = new CountDownLatch(1);
-        final CountDownLatch priorWrapperLocked = new CountDownLatch(1);
-        final CountDownLatch releasePriorWrapper = new CountDownLatch(1);
-        final CountDownLatch secondPutStarted = new CountDownLatch(1);
+        final CountDownLatch priorEntryLocked = new CountDownLatch(1);
+        final CountDownLatch releasePriorEntry = new CountDownLatch(1);
         final ExecutorService executor = Executors.newFixedThreadPool(2);
 
         final OffHeapStore<String> store = new OffHeapStore<>() {
@@ -477,64 +417,74 @@ class OffHeapCacheDiskWriteTest {
                     .storeSelector((k, v, size) -> routeToDisk.get() ? 2 : 1)
                     .build();
 
+            Thread monitorHolder = null;
             try {
                 assertTrue(cache.put("k", new byte[] { 0 }));
-                final AbstractOffHeapCache.Entry<byte[]> priorWrapper = entriesOf(cache).get("k");
+                final AbstractOffHeapCache.Entry<byte[]> priorEntry = entriesOf(cache).get("k");
 
-                final Thread monitorHolder = new Thread(() -> {
-                    synchronized (priorWrapper) {
-                        priorWrapperLocked.countDown();
+                monitorHolder = new Thread(() -> {
+                    synchronized (priorEntry) {
+                        priorEntryLocked.countDown();
                         try {
-                            assertTrue(releasePriorWrapper.await(10, TimeUnit.SECONDS));
+                            assertTrue(releasePriorEntry.await(10, TimeUnit.SECONDS));
                         } catch (final InterruptedException e) {
                             Thread.currentThread().interrupt();
                         }
                     }
-                }, "offheap-test-prior-wrapper-holder");
+                }, "offheap-test-prior-entry-holder");
                 monitorHolder.start();
-                assertTrue(priorWrapperLocked.await(5, TimeUnit.SECONDS));
+                assertTrue(priorEntryLocked.await(5, TimeUnit.SECONDS));
                 routeToDisk.set(true);
 
                 final byte[] first = { 1, 1, 1 };
                 final byte[] second = { 2, 2, 2, 2 };
                 final Future<Boolean> firstResult = executor.submit(() -> cache.put("k", first));
                 assertTrue(firstDiskWrite.await(5, TimeUnit.SECONDS));
+                final AtomicReference<Thread> secondPutThread = new AtomicReference<>();
                 final Future<Boolean> secondResult = executor.submit(() -> {
-                    secondPutStarted.countDown();
+                    secondPutThread.set(Thread.currentThread());
                     return cache.put("k", second);
                 });
-                assertTrue(secondPutStarted.await(5, TimeUnit.SECONDS));
 
-                final boolean secondWriteOverlappedFirst;
                 try {
-                    secondWriteOverlappedFirst = secondDiskWrite.await(750, TimeUnit.MILLISECONDS);
+                    awaitCondition("second put to block behind the first put",
+                            () -> secondDiskWrite.getCount() == 0 || secondPutThread.get() != null && secondPutThread.get().getState() == Thread.State.BLOCKED);
+                    assertEquals(1L, secondDiskWrite.getCount(), "same-key disk puts must not interleave their store/index transitions");
                 } finally {
-                    releasePriorWrapper.countDown();
+                    releasePriorEntry.countDown();
                 }
 
                 assertTrue(firstResult.get(5, TimeUnit.SECONDS));
                 assertTrue(secondResult.get(5, TimeUnit.SECONDS));
                 monitorHolder.join(5_000L);
-                assertFalse(secondWriteOverlappedFirst, "same-key disk puts must not interleave their store/pool transitions");
                 assertArrayEquals(second, cache.getOrNull("k"));
             } finally {
+                releasePriorEntry.countDown();
+                if (monitorHolder != null) {
+                    monitorHolder.join(5_000L);
+                }
                 cache.close();
             }
         } finally {
-            releasePriorWrapper.countDown();
+            releasePriorEntry.countDown();
             executor.shutdownNow();
+            executor.awaitTermination(5, TimeUnit.SECONDS);
         }
     }
 
-    @Test
-    void failedDiskReplacementPreservesExistingEntry() {
+    @ParameterizedTest
+    @ValueSource(booleans = { false, true })
+    void failedDiskReplacementPreservesExistingEntry(final boolean throwsException) {
         final Map<String, byte[]> memStore = new ConcurrentHashMap<>();
         final AtomicBoolean failWrites = new AtomicBoolean(false);
 
-        final OffHeapStore<String> inMemoryStore = new OffHeapStore<>() {
+        final OffHeapStore<String> failingStore = new OffHeapStore<>() {
             @Override
             public boolean put(final String key, final byte[] value) {
                 if (failWrites.get()) {
+                    if (throwsException) {
+                        throw new IllegalStateException("disk store failed for: " + key);
+                    }
                     return false;
                 }
 
@@ -558,7 +508,7 @@ class OffHeapCacheDiskWriteTest {
                 .evictDelay(0)
                 .defaultLiveTime(1000_000)
                 .defaultMaxIdleTime(1000_000)
-                .offHeapStore(inMemoryStore)
+                .offHeapStore(failingStore)
                 .storeSelector((k, v, size) -> 2)
                 .build();
 
@@ -572,66 +522,11 @@ class OffHeapCacheDiskWriteTest {
             second.setFirstName(Strings.repeat("b", 5000));
             failWrites.set(true);
 
-            assertFalse(diskCache.put(key, second));
-            assertEquals(first, diskCache.get(key).orElse(null));
-            assertTrue(memStore.containsKey(key));
-            assertEquals(1, memStore.size());
-
-            final var stats = diskCache.stats();
-            assertEquals(1L, stats.sizeOnDisk());
-            assertEquals(stats.dataSizeOnDisk(), stats.dataSize());
-        } finally {
-            diskCache.close();
-        }
-    }
-
-    @Test
-    void throwingDiskReplacementPreservesExistingEntry() {
-        final Map<String, byte[]> memStore = new ConcurrentHashMap<>();
-        final AtomicBoolean failWrites = new AtomicBoolean(false);
-
-        final OffHeapStore<String> throwingStore = new OffHeapStore<>() {
-            @Override
-            public boolean put(final String key, final byte[] value) {
-                if (failWrites.get()) {
-                    throw new IllegalStateException("disk store failed for: " + key);
-                }
-
-                memStore.put(key, value);
-                return true;
+            if (throwsException) {
+                assertThrows(IllegalStateException.class, () -> diskCache.put(key, second));
+            } else {
+                assertFalse(diskCache.put(key, second));
             }
-
-            @Override
-            public byte[] get(final String key) {
-                return memStore.get(key);
-            }
-
-            @Override
-            public boolean remove(final String key) {
-                return memStore.remove(key) != null;
-            }
-        };
-
-        final OffHeapCache<String, Account> diskCache = OffHeapCache.<String, Account> builder()
-                .capacityInMB(8)
-                .evictDelay(0)
-                .defaultLiveTime(1000_000)
-                .defaultMaxIdleTime(1000_000)
-                .offHeapStore(throwingStore)
-                .storeSelector((k, v, size) -> 2)
-                .build();
-
-        try {
-            final String key = "shared-key-throwing";
-            final Account first = new Account();
-            first.setFirstName(Strings.repeat("a", 5000));
-            assertTrue(diskCache.put(key, first));
-
-            final Account second = new Account();
-            second.setFirstName(Strings.repeat("b", 5000));
-            failWrites.set(true);
-
-            assertThrows(IllegalStateException.class, () -> diskCache.put(key, second));
             assertEquals(first, diskCache.get(key).orElse(null));
             assertTrue(memStore.containsKey(key));
             assertEquals(1, memStore.size());

@@ -160,12 +160,14 @@ class OffHeapCacheConcurrentReadTest {
                 .offHeapStore(slowStore)
                 .storeSelector((k, v, size) -> 2)
                 .build();
+        Thread t1 = null;
+        Thread t2 = null;
         try {
             assertTrue(cache.put("k", new byte[] { 12 }, 60_000L, 400L));
             final var entry = entriesOf(cache).get("k");
             // Reader 1 starts while entry is still valid (not idle-expired) and blocks inside offHeapStore.get.
-            final java.util.concurrent.FutureTask<byte[]> r1 = new java.util.concurrent.FutureTask<>(() -> cache.getOrNull("k"));
-            final Thread t1 = new Thread(r1);
+            final FutureTask<byte[]> r1 = new FutureTask<>(() -> cache.getOrNull("k"));
+            t1 = new Thread(r1);
             t1.start();
             assertTrue(reader1InStore.await(5, TimeUnit.SECONDS));
 
@@ -173,11 +175,12 @@ class OffHeapCacheConcurrentReadTest {
             setActivityTime(entry.activityPrint, "lastAccessTime", System.currentTimeMillis() - 1_000L);
 
             // Reader 2 enters, sees expired, releases read hold, and blocks in removeIfCurrent -> lockWrite() waiting for Reader 1.
-            final java.util.concurrent.FutureTask<byte[]> r2 = new java.util.concurrent.FutureTask<>(() -> cache.getOrNull("k"));
-            final Thread t2 = new Thread(r2);
-            t2.start();
+            final FutureTask<byte[]> r2 = new FutureTask<>(() -> cache.getOrNull("k"));
+            final Thread reader2 = new Thread(r2);
+            t2 = reader2;
+            reader2.start();
             awaitCondition("reader 2 waiting in removeIfCurrent for reader 1",
-                    () -> t2.getState() == Thread.State.WAITING || t2.getState() == Thread.State.BLOCKED);
+                    () -> reader2.getState() == Thread.State.WAITING || reader2.getState() == Thread.State.BLOCKED);
 
             // Release Reader 1: it finishes offHeapStore.get and calls entry.touch(), refreshing lastAccessTime!
             releaseReader1.countDown();
@@ -189,6 +192,12 @@ class OffHeapCacheConcurrentReadTest {
             assertEquals(3L, cache.stats().hitCount());
         } finally {
             releaseReader1.countDown();
+            if (t1 != null) {
+                t1.join(5_000);
+            }
+            if (t2 != null) {
+                t2.join(5_000);
+            }
             cache.close();
         }
     }
@@ -224,6 +233,7 @@ class OffHeapCacheConcurrentReadTest {
         } finally {
             key.release.countDown();
             executor.shutdownNow();
+            executor.awaitTermination(5, TimeUnit.SECONDS);
             cache.close();
         }
     }
@@ -545,15 +555,15 @@ class OffHeapCacheConcurrentReadTest {
     @Test
     void concurrentReadsKeepLastAccessTimeMonotonic() throws Exception {
         final OffHeapCache<String, byte[]> cache = OffHeapCache.<String, byte[]> builder().capacityInMB(1).evictDelay(0).build();
+        final AtomicBoolean stop = new AtomicBoolean();
+        final List<Thread> readers = new ArrayList<>();
         try {
             assertTrue(cache.put("hot", new byte[] { 1, 2, 3 }));
             final var activity = entriesOf(cache).get("hot").activityPrint;
-            final AtomicBoolean stop = new AtomicBoolean();
             final AtomicBoolean regressed = new AtomicBoolean();
             final AtomicReference<Throwable> workerFailure = new AtomicReference<>();
             final AtomicLong totalReads = new AtomicLong();
             final CountDownLatch allStarted = new CountDownLatch(4);
-            final List<Thread> readers = new ArrayList<>();
             for (int i = 0; i < 4; i++) {
                 final Thread t = new Thread(() -> {
                     allStarted.countDown();
@@ -572,8 +582,10 @@ class OffHeapCacheConcurrentReadTest {
 
             assertTrue(allStarted.await(5, TimeUnit.SECONDS));
             long prev = activity.getLastAccessTime();
-            final long end = System.nanoTime() + TimeUnit.MILLISECONDS.toNanos(150);
-            while (System.nanoTime() < end) {
+            final long start = System.nanoTime();
+            final long minEnd = start + TimeUnit.MILLISECONDS.toNanos(50);
+            final long maxEnd = start + TimeUnit.SECONDS.toNanos(5);
+            while (System.nanoTime() < maxEnd && (System.nanoTime() < minEnd || totalReads.get() <= 100L)) {
                 final long current = activity.getLastAccessTime();
                 if (current < prev) {
                     regressed.set(true);
@@ -592,6 +604,10 @@ class OffHeapCacheConcurrentReadTest {
             assertTrue(totalReads.get() > 100L, "expected meaningful concurrent read activity, got " + totalReads.get());
             assertFalse(regressed.get(), "lastAccessTime must never move backwards under concurrent reads");
         } finally {
+            stop.set(true);
+            for (final Thread t : readers) {
+                t.join(5_000);
+            }
             cache.close();
         }
     }
@@ -654,7 +670,7 @@ class OffHeapCacheConcurrentReadTest {
             // Age lastAccessTime so touch() definitely enters its millisecond-advance slow path.
             setActivityTime(entry.activityPrint, "lastAccessTime", System.currentTimeMillis() - 10_000L);
 
-            final java.util.concurrent.FutureTask<byte[]> reader = new java.util.concurrent.FutureTask<>(() -> cache.getOrNull("k"));
+            final FutureTask<byte[]> reader = new FutureTask<>(() -> cache.getOrNull("k"));
             readerThread = new Thread(reader);
             readerThread.setDaemon(true);
             readerThread.start();

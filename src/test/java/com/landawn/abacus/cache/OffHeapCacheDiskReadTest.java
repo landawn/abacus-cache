@@ -4,6 +4,7 @@
 
 package com.landawn.abacus.cache;
 
+import static com.landawn.abacus.TestSupport.awaitCondition;
 import static com.landawn.abacus.cache.OffHeapTestStores.newInMemoryStore;
 import static com.landawn.abacus.cache.OffHeapTestSupport.entriesOf;
 import static com.landawn.abacus.cache.OffHeapTestSupport.setActivityTime;
@@ -37,8 +38,6 @@ import org.junit.jupiter.api.Test;
 import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.ValueSource;
 import org.mockito.Mockito;
-
-import com.landawn.abacus.util.Strings;
 
 /** Reads of store-owned bytes, stale disk mappings and interruptions. */
 class OffHeapCacheDiskReadTest {
@@ -106,13 +105,28 @@ class OffHeapCacheDiskReadTest {
             assertTrue(cache.put("missing", new byte[] { 1 }));
             assertNull(cache.getOrNull("missing"));
             assertFalse(cache.containsKey("missing"));
+
+            final OffHeapCacheStats afterFirstMiss = cache.stats();
+            assertEquals(1L, afterFirstMiss.getCount());
+            assertEquals(0L, afterFirstMiss.hitCount());
+            assertEquals(1L, afterFirstMiss.missCount());
+            assertEquals(0L, afterFirstMiss.hitCountFromDisk());
+            assertEquals(0L, afterFirstMiss.sizeOnDisk());
+            assertEquals(0L, afterFirstMiss.dataSizeOnDisk());
+            assertEquals(0L, afterFirstMiss.dataSize());
+            assertEquals(0L, afterFirstMiss.evictionCount());
+
             assertNull(cache.getOrNull("missing"));
             verify(store).get("missing");
             verify(store, Mockito.never()).remove("missing");
-            assertEquals(0, cache.stats().sizeOnDisk());
-            assertEquals(0, cache.stats().dataSize());
-            assertEquals(0, cache.stats().evictionCount());
-            assertEquals(2, cache.stats().missCount());
+            assertEquals(2L, cache.stats().getCount());
+            assertEquals(0L, cache.stats().hitCount());
+            assertEquals(0L, cache.stats().hitCountFromDisk());
+            assertEquals(0L, cache.stats().sizeOnDisk());
+            assertEquals(0L, cache.stats().dataSizeOnDisk());
+            assertEquals(0L, cache.stats().dataSize());
+            assertEquals(0L, cache.stats().evictionCount());
+            assertEquals(2L, cache.stats().missCount());
 
             assertTrue(cache.put("expired", new byte[] { 2 }, 60_000, 0));
             setActivityTime(entriesOf(cache).get("expired").activityPrint, "createdTime", 0);
@@ -129,63 +143,6 @@ class OffHeapCacheDiskReadTest {
             assertEquals(timed ? 1 : 0, ((LongAdder) count.get(timing)).sum());
         } finally {
             cache.close();
-        }
-    }
-
-    @Test
-    void missingDiskBytesNotCountedAsDiskHitAndStaleMappingRemoved() {
-        final Map<String, byte[]> memStore = new ConcurrentHashMap<>();
-
-        final OffHeapStore<String> inMemoryStore = new OffHeapStore<>() {
-            @Override
-            public boolean put(final String key, final byte[] value) {
-                memStore.put(key, value);
-                return true;
-            }
-
-            @Override
-            public byte[] get(final String key) {
-                return memStore.get(key);
-            }
-
-            @Override
-            public boolean remove(final String key) {
-                throw new AssertionError("A confirmed store miss must not trigger a redundant deletion");
-            }
-        };
-
-        final OffHeapCache<String, Account> diskCache = OffHeapCache.<String, Account> builder()
-                .capacityInMB(8)
-                .evictDelay(0)
-                .defaultLiveTime(1000_000)
-                .defaultMaxIdleTime(1000_000)
-                .offHeapStore(inMemoryStore)
-                .storeSelector((k, v, size) -> 2)
-                .build();
-
-        try {
-            final Account account = new Account();
-            account.setEmailAddress("account@example.test");
-            account.setFirstName("Ada");
-            account.setFirstName(Strings.repeat("x", 5000));
-            final String key = account.getEmailAddress();
-
-            assertTrue(diskCache.put(key, account));
-            memStore.clear();
-
-            assertNull(diskCache.get(key).orElse(null));
-
-            final var stats = diskCache.stats();
-            assertFalse(diskCache.containsKey(key), "the stale mapping must be removed after the store reports missing bytes");
-            assertEquals(1L, stats.getCount());
-            assertEquals(0L, stats.hitCount(), "a get that returned no value must not be classified as a hit");
-            assertEquals(1L, stats.missCount(), "a confirmed backing-store miss must be reflected in cache miss statistics");
-            assertEquals(0L, stats.hitCountFromDisk());
-            assertEquals(0L, stats.sizeOnDisk());
-            assertEquals(0L, stats.dataSizeOnDisk());
-            assertEquals(0L, stats.dataSize());
-        } finally {
-            diskCache.close();
         }
     }
 
@@ -297,13 +254,13 @@ class OffHeapCacheDiskReadTest {
                     replacementThread.set(Thread.currentThread());
                     return cache.put("k", replacement);
                 });
-                com.landawn.abacus.TestSupport.awaitCondition("replacement to wait behind the stale read", () -> {
+                awaitCondition("replacement to wait behind the stale read", () -> {
                     final Thread t = replacementThread.get();
                     return t != null && (t.getState() == Thread.State.WAITING || t.getState() == Thread.State.BLOCKED);
                 });
                 releaseFirstRead.countDown();
 
-                assertEquals(null, staleRead.get(5, TimeUnit.SECONDS));
+                assertNull(staleRead.get(5, TimeUnit.SECONDS));
                 assertTrue(replacementPut.get(5, TimeUnit.SECONDS));
                 assertEquals(2L, cache.stats().putCount(), "stale cleanup must not count a remove/reinsert of the replacement as another put");
                 assertArrayEquals(replacement, cache.getOrNull("k"));
@@ -314,6 +271,7 @@ class OffHeapCacheDiskReadTest {
         } finally {
             releaseFirstRead.countDown();
             executor.shutdownNow();
+            executor.awaitTermination(5, TimeUnit.SECONDS);
         }
     }
 

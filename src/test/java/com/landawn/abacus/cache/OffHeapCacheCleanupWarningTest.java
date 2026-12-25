@@ -31,6 +31,7 @@ import static org.mockito.Mockito.verify;
 import static org.mockito.Mockito.when;
 
 import java.lang.reflect.Field;
+import java.lang.reflect.InvocationTargetException;
 import java.lang.reflect.Method;
 import java.util.ArrayList;
 import java.util.List;
@@ -393,7 +394,7 @@ class OffHeapCacheCleanupWarningTest {
             insidePut.set(() -> {
                 try {
                     putToDisk.invoke(cache, "k", Type.of(byte[].class), new byte[] { 2 }, 0L, 60_000L, true);
-                } catch (final java.lang.reflect.InvocationTargetException e) {
+                } catch (final InvocationTargetException e) {
                     throw (IllegalArgumentException) e.getCause();
                 } catch (final IllegalAccessException e) {
                     throw new AssertionError(e);

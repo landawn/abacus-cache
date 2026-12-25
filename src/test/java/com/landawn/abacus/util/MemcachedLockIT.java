@@ -14,9 +14,11 @@ import org.junit.jupiter.api.BeforeAll;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
 
+import com.landawn.abacus.cache.MemcachedTestSupport;
+
 class MemcachedLockIT {
 
-    private static final String SERVER_URL = com.landawn.abacus.cache.MemcachedTestSupport.serverUrl();
+    private static final String SERVER_URL = MemcachedTestSupport.serverUrl();
 
     private static MemcachedLock<String, Object> lock;
 
@@ -37,26 +39,18 @@ class MemcachedLockIT {
         lock.client().flushAll();
     }
 
-    // Reads
+    // tryLock
 
     @Test
-    void getReturnsStoredValue() {
-        assertTrue(lock.tryLock("k", "holder-1", 5_000L));
-        assertEquals("holder-1", lock.get("k"));
-    }
-
-    // Writes
-
-    @Test
-    void lockAcquiresWhenAbsent() {
-        assertTrue(lock.tryLock("mysql", 10_000), "first lock() should acquire");
+    void tryLockAcquiresWhenAbsent() {
+        assertTrue(lock.tryLock("mysql", 10_000), "first tryLock() should acquire");
         assertTrue(lock.isLocked("mysql"));
-        // A value-less lock(target, liveTime) stores the empty-byte sentinel, which get() maps to null.
+        // A value-less tryLock(target, liveTime) stores the empty-byte sentinel, which get() maps to null.
         assertNull(lock.get("mysql"));
     }
 
     @Test
-    void lockLongTtlIsStoredAndRetrievable() {
+    void tryLockLongTtlIsStoredAndRetrievable() {
         // A TTL beyond 30 days is converted to an absolute Unix expiration timestamp; the lock value
         // must be immediately retrievable (not stored already-expired).
         final long liveTime = 31L * 24 * 60 * 60 * 1000; // 31 days
@@ -65,13 +59,13 @@ class MemcachedLockIT {
     }
 
     @Test
-    void lockReturnsFalseWhenAlreadyHeld() {
+    void tryLockReturnsFalseWhenAlreadyHeld() {
         assertTrue(lock.tryLock("k", 5_000));
         assertFalse(lock.tryLock("k", 5_000), "second acquire on a held lock must fail");
     }
 
     @Test
-    void lockWithNullValueUsesValueLessSentinel() {
+    void tryLockWithNullValueUsesValueLessSentinel() {
         assertTrue(lock.tryLock("k", null, 5_000L));
         assertTrue(lock.isLocked("k"));
         // A null value is stored as the same empty-byte sentinel as the no-value overload.
@@ -79,25 +73,31 @@ class MemcachedLockIT {
     }
 
     @Test
-    void lockWithValue() {
+    void tryLockWithValue() {
         assertTrue(lock.tryLock("k", Long.valueOf(42), 5_000L));
         assertTrue(lock.isLocked("k"));
         assertEquals(Long.valueOf(42), lock.get("k"));
     }
 
-    // Removals
+    // isLocked
 
     @Test
-    void tryUnlockQuietlyDeletesKeyAndReturnsTrue() {
-        assertTrue(lock.tryLock("k", 10_000));
-        assertTrue(lock.unlockQuietly("k"));
-        assertFalse(lock.isLocked("k"));
-        // Quietly releasing an already-released lock reports false (nothing was deleted).
-        assertFalse(lock.unlockQuietly("k"));
+    void isLockedFalseWhenNotHeld() {
+        assertFalse(lock.isLocked("never-locked"));
     }
 
+    // get
+
     @Test
-    void unlockDeletesKeyAndReturnsTrue() {
+    void getReturnsStoredValue() {
+        assertTrue(lock.tryLock("k", "holder-1", 5_000L));
+        assertEquals("holder-1", lock.get("k"));
+    }
+
+    // tryUnlock
+
+    @Test
+    void tryUnlockDeletesKeyAndReturnsTrue() {
         assertTrue(lock.tryLock("k", 10_000));
         assertTrue(lock.tryUnlock("k"));
         assertFalse(lock.isLocked("k"));
@@ -105,10 +105,14 @@ class MemcachedLockIT {
         assertFalse(lock.tryUnlock("k"));
     }
 
-    // Membership And Views
+    // unlockQuietly
 
     @Test
-    void isLockedFalseWhenNotHeld() {
-        assertFalse(lock.isLocked("never-locked"));
+    void unlockQuietlyDeletesKeyAndReturnsTrue() {
+        assertTrue(lock.tryLock("k", 10_000));
+        assertTrue(lock.unlockQuietly("k"));
+        assertFalse(lock.isLocked("k"));
+        // Quietly releasing an already-released lock reports false (nothing was deleted).
+        assertFalse(lock.unlockQuietly("k"));
     }
 }

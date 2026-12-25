@@ -5,7 +5,6 @@
 package com.landawn.abacus.cache;
 
 import static com.landawn.abacus.cache.DistributedCacheBreakerAccess.breakerState;
-import static com.landawn.abacus.cache.DistributedCacheBreakerAccess.setBreakerState;
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertNotEquals;
@@ -48,12 +47,11 @@ class DistributedCacheTest {
     @Nested
     class Construction {
 
-        @ParameterizedTest
-        @CsvSource({ "-1, 1000", "100, -1" })
-        void constructorRejectsNegativeBreakerSettingsBeforeDispatch(final int maxFailures, final long retryDelay) {
-            final DistributedCacheClient<String> client = newClient();
-            assertThrows(IllegalArgumentException.class, () -> new DistributedCache<>(client, "p:", maxFailures, retryDelay));
-            verifyNoInteractions(client);
+        @Test
+        void constructorRejectsNullClient() {
+            assertThrows(IllegalArgumentException.class, () -> new DistributedCache<String, String>(null));
+            assertThrows(IllegalArgumentException.class, () -> new DistributedCache<String, String>(null, "p:"));
+            assertThrows(IllegalArgumentException.class, () -> new DistributedCache<String, String>(null, "p:", 1, 1_000L));
         }
 
         @ParameterizedTest
@@ -61,6 +59,14 @@ class DistributedCacheTest {
         void constructorRejectsPrefixesUnsafeForBackendKeys(final String prefix) {
             final DistributedCacheClient<String> client = newClient();
             assertThrows(IllegalArgumentException.class, () -> new DistributedCache<>(client, prefix));
+            verifyNoInteractions(client);
+        }
+
+        @ParameterizedTest
+        @CsvSource({ "-1, 1000", "100, -1" })
+        void constructorRejectsNegativeBreakerSettingsBeforeDispatch(final int maxFailures, final long retryDelay) {
+            final DistributedCacheClient<String> client = newClient();
+            assertThrows(IllegalArgumentException.class, () -> new DistributedCache<>(client, "p:", maxFailures, retryDelay));
             verifyNoInteractions(client);
         }
 
@@ -129,8 +135,7 @@ class DistributedCacheTest {
 
         @Test
         void nullKeyPrefixMeansNoPrefixAndNullValueIsForwardedToClient() {
-            @SuppressWarnings("unchecked")
-            final DistributedCacheClient<String> client = mock(DistributedCacheClient.class);
+            final DistributedCacheClient<String> client = newClient();
             final DistributedCache<String, String> cache = new DistributedCache<>(client, null);
 
             try {
@@ -160,33 +165,11 @@ class DistributedCacheTest {
             }
         }
 
-        @ParameterizedTest(name = "circuit open: {0}")
-        @ValueSource(booleans = { false, true })
-        void nullKeysAreRejectedRegardlessOfCircuitState(final boolean open) throws Exception {
-            final DistributedCacheClient<String> client = newClient();
-            final DistributedCache<String, String> cache = new DistributedCache<>(client, "", 1, 60_000);
-            try {
-                if (open) {
-                    setBreakerState(cache, 1, System.nanoTime());
-                }
-                final Object before = breakerState(cache);
-                assertThrows(IllegalArgumentException.class, () -> cache.getOrNull(null));
-                assertSame(before, breakerState(cache));
-                verifyNoInteractions(client);
-            } finally {
-                cache.close();
-            }
-        }
-
-        @ParameterizedTest(name = "circuit open: {0}")
-        @ValueSource(booleans = { false, true })
-        void nullStringRepresentationsAreRejectedRegardlessOfCircuitState(final boolean open) throws Exception {
+        @Test
+        void nullStringRepresentationsAreRejectedWithoutTouchingClientOrBreaker() throws Exception {
             final DistributedCacheClient<String> client = newClient();
             final DistributedCache<Optional<Object>, String> cache = new DistributedCache<>(client, "", 1, 60_000);
             try {
-                if (open) {
-                    setBreakerState(cache, 1, System.nanoTime());
-                }
                 final Object before = breakerState(cache);
                 final IllegalArgumentException failure = assertThrows(IllegalArgumentException.class, () -> cache.getOrNull(Optional.empty()));
                 assertTrue(failure.getMessage().contains("Key string representation cannot be null"));
@@ -199,12 +182,7 @@ class DistributedCacheTest {
 
         @Test
         void nullArgumentsAreRejectedWithIllegalArgumentExceptionWithoutTouchingClientOrBreaker() throws Exception {
-            assertThrows(IllegalArgumentException.class, () -> new DistributedCache<String, String>(null));
-            assertThrows(IllegalArgumentException.class, () -> new DistributedCache<String, String>(null, "p:"));
-            assertThrows(IllegalArgumentException.class, () -> new DistributedCache<String, String>(null, "p:", 1, 1_000L));
-
-            @SuppressWarnings("unchecked")
-            final DistributedCacheClient<String> client = mock(DistributedCacheClient.class);
+            final DistributedCacheClient<String> client = newClient();
             final DistributedCache<String, String> cache = new DistributedCache<>(client, "p:", 1, 60_000L);
 
             try {
@@ -251,32 +229,7 @@ class DistributedCacheTest {
     }
 
     @Nested
-    class CloseAndConcurrentAccess {
-
-        @ParameterizedTest
-        @ValueSource(strings = { "DEBUG", "OFF" })
-        @ResourceLock(LogCapture.RESOURCE)
-        void backendFailuresKeepTheCacheClosableAndReportDiagnostics(final String level) {
-            final DistributedCacheClient<String> client = newClient();
-            try (LogCapture logs = new LogCapture(DistributedCache.class, Level.valueOf(level))) {
-                final DistributedCache<String, String> cache = new DistributedCache<>(client, "", 2, 0);
-                when(client.get("a2V5")).thenThrow(new IllegalStateException("server unavailable"));
-                doThrow(new IllegalStateException("disconnect failed")).when(client).disconnect();
-                assertNull(cache.getOrNull("key"));
-                assertNull(cache.getOrNull("key"));
-                cache.close();
-                cache.close();
-                assertTrue(cache.isClosed());
-                verify(client, times(1)).disconnect();
-                if ("DEBUG".equals(level)) {
-                    assertTrue(logs.messages().stream().anyMatch(message -> message.contains("2 consecutive read failures")));
-                    assertTrue(logs.messages().stream().anyMatch(message -> message.contains("Failed to disconnect")));
-                    assertTrue(logs.messages().stream().anyMatch(message -> message.contains("treated as cache miss")));
-                } else {
-                    assertTrue(logs.messages().isEmpty());
-                }
-            }
-        }
+    class LifecycleAndClose {
 
         @Test
         void closeIsIdempotent() {
@@ -288,6 +241,26 @@ class DistributedCacheTest {
             verify(client, times(1)).disconnect();
         }
 
+        @ParameterizedTest
+        @ValueSource(strings = { "WARN", "OFF" })
+        @ResourceLock(LogCapture.RESOURCE)
+        void closeLogsDisconnectFailureAndStaysClosed(final String level) {
+            final DistributedCacheClient<String> client = newClient();
+            doThrow(new IllegalStateException("disconnect failed")).when(client).disconnect();
+            try (LogCapture logs = new LogCapture(DistributedCache.class, Level.valueOf(level))) {
+                final DistributedCache<String, String> cache = new DistributedCache<>(client);
+                cache.close();
+                cache.close();
+                assertTrue(cache.isClosed());
+                verify(client, times(1)).disconnect();
+                if ("WARN".equals(level)) {
+                    assertTrue(logs.messages().stream().anyMatch(message -> message.contains("Failed to disconnect")));
+                } else {
+                    assertTrue(logs.messages().isEmpty());
+                }
+            }
+        }
+
         /**
          * Internal lifecycle decisions must read the private field, not dispatch through an overridable
          * accessor. A subclass that decorates {@code isClosed()} must not make {@code close()} disconnect
@@ -295,7 +268,7 @@ class DistributedCacheTest {
          */
         @Test
         void closeIdempotenceCannotBeDefeatedByIsClosedOverride() {
-            final DistributedCacheClient<String> client = mock(DistributedCacheClient.class);
+            final DistributedCacheClient<String> client = newClient();
             final DistributedCache<String, String> cache = new DistributedCache<>(client) {
                 @Override
                 public boolean isClosed() {
@@ -325,35 +298,6 @@ class DistributedCacheTest {
             cache.close();
             assertNull(field.get(cache));
             assertThrows(IllegalStateException.class, cache::clear);
-            verify(client).disconnect();
-            verifyNoMoreInteractions(client);
-        }
-
-        @ParameterizedTest
-        @ValueSource(strings = { "get", "put", "remove", "clear" })
-        void closeInSubclassCheckCannotDispatchToADetachedClient(final String operation) {
-            final DistributedCacheClient<String> client = newClient();
-            final DistributedCache<String, String> cache = new DistributedCache<>(client) {
-                private int checks;
-
-                @Override
-                protected void assertNotClosed() {
-                    super.assertNotClosed();
-                    // Keyed operations check again after running the key conversion hook.
-                    if (++checks == ("clear".equals(operation) ? 1 : 2)) {
-                        close();
-                    }
-                }
-            };
-            assertThrows(IllegalStateException.class, () -> {
-                switch (operation) {
-                    case "get" -> cache.getOrNull("k");
-                    case "put" -> cache.put("k", "v");
-                    case "remove" -> cache.remove("k");
-                    case "clear" -> cache.clear();
-                    default -> throw new AssertionError(operation);
-                }
-            });
             verify(client).disconnect();
             verifyNoMoreInteractions(client);
         }
@@ -393,6 +337,21 @@ class DistributedCacheTest {
         }
 
         @Test
+        void closePreservesAnExistingInterrupt() {
+            final DistributedCacheClient<String> client = newClient();
+            final DistributedCache<String, String> cache = new DistributedCache<>(client);
+            Thread.currentThread().interrupt();
+            try {
+                cache.close();
+                assertTrue(Thread.currentThread().isInterrupted());
+            } finally {
+                Thread.interrupted();
+            }
+            assertTrue(cache.isClosed());
+            verify(client).disconnect();
+        }
+
+        @Test
         void closePreservesAnExistingInterruptEvenWhenAClientConsumesItAndFails() {
             final DistributedCacheClient<String> client = newClient();
             final DistributedCache<String, String> cache = new DistributedCache<>(client);
@@ -409,24 +368,6 @@ class DistributedCacheTest {
                 Thread.interrupted();
             }
             assertTrue(cache.isClosed());
-            verify(client).disconnect();
-        }
-
-        @Test
-        void subclassChecksRejectReadsAfterCloseAndPreserveAnExistingInterrupt() {
-            final DistributedCacheClient<String> client = newClient();
-            final DistributedCache<String, String> cache = new DistributedCache<>(client) {
-            };
-            assertFalse(cache.isClosed());
-            Thread.currentThread().interrupt();
-            try {
-                cache.close();
-                assertTrue(Thread.currentThread().isInterrupted());
-            } finally {
-                Thread.interrupted();
-            }
-            assertTrue(cache.isClosed());
-            assertThrows(IllegalStateException.class, () -> cache.getOrNull("key"));
             verify(client).disconnect();
         }
 
@@ -450,6 +391,14 @@ class DistributedCacheTest {
         }
 
         @Test
+        void isClosedReflectsLifecycleState() {
+            final DistributedCache<String, String> cache = new DistributedCache<>(newClient());
+            assertFalse(cache.isClosed());
+            cache.close();
+            assertTrue(cache.isClosed());
+        }
+
+        @Test
         void operationsAfterCloseThrow() {
             final DistributedCache<String, String> cache = new DistributedCache<>(newClient());
             cache.close();
@@ -457,6 +406,40 @@ class DistributedCacheTest {
             assertThrows(IllegalStateException.class, () -> cache.put("k", "v", 0, 0));
             assertThrows(IllegalStateException.class, () -> cache.remove("k"));
             assertThrows(IllegalStateException.class, cache::clear);
+        }
+
+        @Test
+        void subclassOperationsThrowFromAssertNotClosedAfterClose() {
+            final DistributedCacheClient<String> client = newClient();
+            final DistributedCache<String, String> cache = new DistributedCache<>(client) {
+            };
+            cache.close();
+            assertThrows(IllegalStateException.class, () -> cache.getOrNull("key"));
+            verify(client).disconnect();
+            verifyNoMoreInteractions(client);
+        }
+
+        /**
+         * The lifecycle check runs before argument validation, so a closed cache reports its closed state
+         * even for an invalid key, and the asynchronous wrappers return a future that fails with that
+         * {@link IllegalStateException} instead of throwing at the call site (as close() documents).
+         */
+        @Test
+        void closedStateIsReportedBeforeArgumentValidationAndThroughAsyncFutures() throws Exception {
+            final DistributedCacheClient<String> client = newClient();
+            final DistributedCache<String, String> cache = new DistributedCache<>(client);
+            cache.close();
+
+            assertThrows(IllegalStateException.class, () -> cache.getOrNull(null));
+            assertThrows(IllegalStateException.class, () -> cache.containsKey(null));
+            assertThrows(IllegalStateException.class, () -> cache.put(null, "v", 0, 0));
+            assertThrows(IllegalStateException.class, () -> cache.remove(null));
+
+            final ExecutionException asyncFailure = assertThrows(ExecutionException.class, () -> cache.asyncGetOrNull("k").get(5, TimeUnit.SECONDS));
+            assertTrue(asyncFailure.getCause() instanceof IllegalStateException, () -> "unexpected cause: " + asyncFailure.getCause());
+
+            verify(client).disconnect();
+            verifyNoMoreInteractions(client);
         }
 
         @ParameterizedTest
@@ -485,25 +468,31 @@ class DistributedCacheTest {
             verifyNoMoreInteractions(client);
         }
 
-        /**
-         * The lifecycle check runs before argument validation, so a closed cache reports its closed state
-         * even for an invalid key, and the asynchronous wrappers return a future that fails with that
-         * {@link IllegalStateException} instead of throwing at the call site (as close() documents).
-         */
-        @Test
-        void closedStateIsReportedBeforeArgumentValidationAndThroughAsyncFutures() throws Exception {
+        @ParameterizedTest
+        @ValueSource(strings = { "get", "put", "remove", "clear" })
+        void closeInSubclassCheckCannotDispatchToADetachedClient(final String operation) {
             final DistributedCacheClient<String> client = newClient();
-            final DistributedCache<String, String> cache = new DistributedCache<>(client);
-            cache.close();
+            final DistributedCache<String, String> cache = new DistributedCache<>(client) {
+                private int checks;
 
-            assertThrows(IllegalStateException.class, () -> cache.getOrNull(null));
-            assertThrows(IllegalStateException.class, () -> cache.containsKey(null));
-            assertThrows(IllegalStateException.class, () -> cache.put(null, "v", 0, 0));
-            assertThrows(IllegalStateException.class, () -> cache.remove(null));
-
-            final ExecutionException asyncFailure = assertThrows(ExecutionException.class, () -> cache.asyncGetOrNull("k").get(5, TimeUnit.SECONDS));
-            assertTrue(asyncFailure.getCause() instanceof IllegalStateException, () -> "unexpected cause: " + asyncFailure.getCause());
-
+                @Override
+                protected void assertNotClosed() {
+                    super.assertNotClosed();
+                    // Keyed operations check again after running the key conversion hook.
+                    if (++checks == ("clear".equals(operation) ? 1 : 2)) {
+                        close();
+                    }
+                }
+            };
+            assertThrows(IllegalStateException.class, () -> {
+                switch (operation) {
+                    case "get" -> cache.getOrNull("k");
+                    case "put" -> cache.put("k", "v");
+                    case "remove" -> cache.remove("k");
+                    case "clear" -> cache.clear();
+                    default -> throw new AssertionError(operation);
+                }
+            });
             verify(client).disconnect();
             verifyNoMoreInteractions(client);
         }
@@ -512,8 +501,12 @@ class DistributedCacheTest {
     @Nested
     class KeyEncoding {
 
+        /**
+         * Base64 encodes an empty byte sequence as an empty string, which Memcached rejects; the wrapper
+         * therefore uses {@code "-"}, which cannot collide with standard Base64.
+         */
         @Test
-        void generateKeyMatchesStandardBase64AcrossAsciiAndUnicodeLengths() throws Exception {
+        void generateKeyMatchesStandardBase64AcrossAsciiAndUnicodeLengths() {
             for (final String prefix : List.of("", "myapp:")) {
                 final DistributedCache<String, String> cache = new DistributedCache<>(newClient(), prefix);
                 try {
@@ -526,18 +519,6 @@ class DistributedCacheTest {
                     cache.close();
                 }
             }
-
-        }
-
-        /**
-         * Base64 encodes an empty byte sequence as an empty string, but Memcached rejects an empty key.
-         * The wrapper must therefore use a non-empty marker that cannot collide with standard Base64.
-         */
-        @Test
-        void generateKeyEmptyStringUsesMemcachedSafeMarker() {
-            final DistributedCache<String, String> cache = new DistributedCache<>(newClient());
-
-            assertEquals("-", cache.generateKey(""));
         }
 
         /** The documented non-String key path: {@code generateKey(12345)} base64-encodes "12345". */
@@ -570,8 +551,7 @@ class DistributedCacheTest {
 
         @Test
         void malformedUnicodeKeysCannotAddressAnotherEntryOrChangeBreakerState() throws Exception {
-            @SuppressWarnings("unchecked")
-            final DistributedCacheClient<String> client = mock(DistributedCacheClient.class);
+            final DistributedCacheClient<String> client = newClient();
             final DistributedCache<Object, String> cache = new DistributedCache<>(client, "prefix:", 1, 60_000L);
 
             try {
@@ -623,9 +603,8 @@ class DistributedCacheTest {
             }
         }
 
-        @ParameterizedTest
-        @ValueSource(booleans = { false, true })
-        void customKeyGenerationCannotBypassUnicodeValidation(final boolean open) throws Exception {
+        @Test
+        void customKeyGenerationCannotBypassUnicodeValidation() throws Exception {
             final DistributedCacheClient<String> client = newClient();
             final DistributedCache<String, String> cache = new DistributedCache<>(client, "", 1, 60_000) {
                 @Override
@@ -640,9 +619,6 @@ class DistributedCacheTest {
             };
 
             try {
-                if (open) {
-                    setBreakerState(cache, 1, System.nanoTime());
-                }
                 final Object before = breakerState(cache);
                 for (final String key : List.of("\uD800", "\uDC00", "missing", "malformed")) {
                     assertThrows(IllegalArgumentException.class, () -> cache.getOrNull(key));

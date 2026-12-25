@@ -1,8 +1,14 @@
+/*
+ * Copyright (c) 2026, Haiyang Li. All rights reserved.
+ */
+
 package com.landawn.abacus.cache;
 
 import static com.landawn.abacus.cache.DistributedCacheBreakerAccess.breakerState;
+import static com.landawn.abacus.cache.DistributedCacheBreakerAccess.failedCounter;
 import static com.landawn.abacus.cache.DistributedCacheBreakerAccess.intField;
 import static com.landawn.abacus.cache.DistributedCacheBreakerAccess.longField;
+import static com.landawn.abacus.cache.DistributedCacheBreakerAccess.probeInFlight;
 import static com.landawn.abacus.cache.DistributedCacheBreakerAccess.setBreakerState;
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
@@ -13,26 +19,37 @@ import static org.junit.jupiter.api.Assertions.assertTrue;
 import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.ArgumentMatchers.anyString;
 import static org.mockito.Mockito.mock;
+import static org.mockito.Mockito.never;
 import static org.mockito.Mockito.times;
 import static org.mockito.Mockito.verify;
+import static org.mockito.Mockito.verifyNoInteractions;
 import static org.mockito.Mockito.when;
 
 import java.io.IOException;
 import java.io.InterruptedIOException;
 import java.io.UncheckedIOException;
 import java.lang.reflect.Field;
+import java.math.BigInteger;
+import java.net.ConnectException;
 import java.net.InetAddress;
 import java.net.ServerSocket;
 import java.net.Socket;
 import java.net.SocketException;
 import java.net.SocketTimeoutException;
 import java.nio.channels.ClosedByInterruptException;
+import java.nio.charset.StandardCharsets;
+import java.util.Base64;
+import java.util.List;
+import java.util.NoSuchElementException;
+import java.util.Optional;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
 import java.util.concurrent.Future;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
+import java.util.concurrent.atomic.AtomicInteger;
+import java.util.concurrent.atomic.AtomicLong;
 import java.util.concurrent.atomic.AtomicReference;
 import java.util.function.UnaryOperator;
 
@@ -47,7 +64,9 @@ import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.ValueSource;
 
 import com.landawn.abacus.LogCapture;
+import com.landawn.abacus.parser.KryoParser;
 
+import net.spy.memcached.MemcachedClient;
 import redis.clients.jedis.exceptions.JedisClusterOperationException;
 import redis.clients.jedis.exceptions.JedisConnectionException;
 import redis.clients.jedis.exceptions.JedisException;
@@ -64,7 +83,8 @@ class DistributedCacheCircuitBreakerTest {
          */
         @Test
         void circuitBreakerCountAndTimestampUseOneAtomicState() throws Exception {
-            final DistributedCache<String, String> cache = new DistributedCache<>(mock(DistributedCacheClient.class));
+            final DistributedCacheClient<String> client = newClient();
+            final DistributedCache<String, String> cache = new DistributedCache<>(client);
             try {
                 final Field stateField = DistributedCache.class.getDeclaredField("circuitBreaker");
                 stateField.setAccessible(true);
@@ -90,8 +110,7 @@ class DistributedCacheCircuitBreakerTest {
 
         @Test
         void zeroThresholdOpensAfterFirstRecordedFailure() {
-            @SuppressWarnings("unchecked")
-            final DistributedCacheClient<String> client = mock(DistributedCacheClient.class);
+            final DistributedCacheClient<String> client = newClient();
             when(client.get(anyString())).thenThrow(new IllegalStateException("backend unavailable"));
 
             final DistributedCache<String, String> cache = new DistributedCache<>(client, "", 0, 60_000L);
@@ -108,16 +127,16 @@ class DistributedCacheCircuitBreakerTest {
         @ParameterizedTest
         @ValueSource(ints = { 0, 1 })
         void firstFailureThresholdCountsOnceEvenAtSaturationAndRecoversOnAMiss(final int threshold) throws Exception {
-            final DistributedCacheClient<String> client = mock(DistributedCacheClient.class);
+            final DistributedCacheClient<String> client = newClient();
             when(client.get(anyString())).thenThrow(new IllegalStateException("offline")).thenThrow(new IllegalStateException("offline")).thenReturn(null);
             final DistributedCache<String, String> cache = new DistributedCache<>(client, "", threshold, 0);
             try {
                 assertNull(cache.getOrNull("first"));
                 assertNull(cache.getOrNull("second"));
-                assertEquals(1, DistributedCacheBreakerAccess.failedCounter(cache));
+                assertEquals(1, failedCounter(cache));
                 assertEquals(2L, longField(breakerState(cache), "failureSequence"));
                 assertNull(cache.getOrNull("missing"));
-                assertEquals(0, DistributedCacheBreakerAccess.failedCounter(cache));
+                assertEquals(0, failedCounter(cache));
                 verify(client, times(3)).get(anyString());
             } finally {
                 cache.close();
@@ -127,8 +146,7 @@ class DistributedCacheCircuitBreakerTest {
         @Test
         @ResourceLock(LogCapture.RESOURCE)
         void zeroRetryDelayNeverFailsFastEvenWithFutureFailureTimestampAndLogsDisabledFailFast() throws Exception {
-            @SuppressWarnings("unchecked")
-            final DistributedCacheClient<String> client = mock(DistributedCacheClient.class);
+            final DistributedCacheClient<String> client = newClient();
             when(client.get(anyString())).thenThrow(new RuntimeException("backend down")).thenReturn("recovered");
 
             try (LogCapture logs = new LogCapture(DistributedCache.class, Level.WARN)) {
@@ -150,10 +168,9 @@ class DistributedCacheCircuitBreakerTest {
 
         @Test
         void openCircuitStillValidatesKeysAndInvokesOverriddenGenerateKey() throws Exception {
-            @SuppressWarnings("unchecked")
-            final DistributedCacheClient<String> client = mock(DistributedCacheClient.class);
+            final DistributedCacheClient<String> client = newClient();
             final DistributedCache<String, String> standard = new DistributedCache<>(client, "p:", 1, 60_000L);
-            final java.util.concurrent.atomic.AtomicInteger overrideCalls = new java.util.concurrent.atomic.AtomicInteger();
+            final AtomicInteger overrideCalls = new AtomicInteger();
             final DistributedCache<String, String> subclass = new DistributedCache<>(client, "p:", 1, 60_000L) {
                 @Override
                 protected String generateKey(final String key) {
@@ -164,14 +181,15 @@ class DistributedCacheCircuitBreakerTest {
 
             try {
                 setBreakerState(standard, 1, System.nanoTime());
+                final Object openState = breakerState(standard);
                 assertThrows(IllegalArgumentException.class, () -> standard.getOrNull(null));
-                assertThrows(IllegalArgumentException.class, () -> standard.getOrNull("\uD800"));
+                assertSame(openState, breakerState(standard));
                 assertNull(standard.getOrNull("valid-key"));
 
                 setBreakerState(subclass, 1, System.nanoTime());
                 assertNull(subclass.getOrNull("valid-key"));
                 assertEquals(1, overrideCalls.get());
-                verify(client, times(0)).get(anyString());
+                verify(client, never()).get(anyString());
             } finally {
                 standard.close();
                 subclass.close();
@@ -179,9 +197,24 @@ class DistributedCacheCircuitBreakerTest {
         }
 
         @Test
+        void nullStringRepresentationsAreRejectedWhileCircuitIsOpen() throws Exception {
+            final DistributedCacheClient<String> client = newClient();
+            final DistributedCache<Optional<Object>, String> cache = new DistributedCache<>(client, "", 1, 60_000L);
+            try {
+                setBreakerState(cache, 1, System.nanoTime());
+                final Object before = breakerState(cache);
+                final IllegalArgumentException failure = assertThrows(IllegalArgumentException.class, () -> cache.getOrNull(Optional.empty()));
+                assertTrue(failure.getMessage().contains("Key string representation cannot be null"));
+                assertSame(before, breakerState(cache));
+                verifyNoInteractions(client);
+            } finally {
+                cache.close();
+            }
+        }
+
+        @Test
         void malformedUnicodeKeysAreRejectedWhileCircuitIsOpen() throws Exception {
-            @SuppressWarnings("unchecked")
-            final DistributedCacheClient<String> client = mock(DistributedCacheClient.class);
+            final DistributedCacheClient<String> client = newClient();
             when(client.get(anyString())).thenThrow(new IllegalStateException("backend unavailable"));
             final DistributedCache<String, String> cache = new DistributedCache<>(client, "", 1, 60_000L);
 
@@ -199,8 +232,39 @@ class DistributedCacheCircuitBreakerTest {
         }
 
         @Test
+        void customKeyGenerationCannotBypassUnicodeValidationWhileCircuitIsOpen() throws Exception {
+            final DistributedCacheClient<String> client = newClient();
+            final DistributedCache<String, String> cache = new DistributedCache<>(client, "", 1, 60_000L) {
+                @Override
+                protected String generateKey(final String key) {
+                    return switch (key) {
+                        case "missing" -> null;
+                        case "malformed" -> "prefix:\uD800";
+                        // Default UTF-8 conversion would alias an isolated surrogate to "?".
+                        default -> new String(key.getBytes(StandardCharsets.UTF_8), StandardCharsets.UTF_8);
+                    };
+                }
+            };
+
+            try {
+                setBreakerState(cache, 1, System.nanoTime());
+                final Object before = breakerState(cache);
+                for (final String key : List.of("\uD800", "\uDC00", "missing", "malformed")) {
+                    assertThrows(IllegalArgumentException.class, () -> cache.getOrNull(key));
+                    assertThrows(IllegalArgumentException.class, () -> cache.containsKey(key));
+                    assertThrows(IllegalArgumentException.class, () -> cache.put(key, "value"));
+                    assertThrows(IllegalArgumentException.class, () -> cache.remove(key));
+                }
+                assertSame(before, breakerState(cache));
+                verifyNoInteractions(client);
+            } finally {
+                cache.close();
+            }
+        }
+
+        @Test
         void backendValidationFailureDoesNotChangeBreakerState() throws Exception {
-            final DistributedCacheClient<String> client = mock(DistributedCacheClient.class);
+            final DistributedCacheClient<String> client = newClient();
             final IllegalArgumentException failure = new IllegalArgumentException("encoded key too long");
             when(client.get("a2V5")).thenThrow(failure);
             final DistributedCache<String, String> cache = new DistributedCache<>(client, "", 2, 0);
@@ -217,8 +281,7 @@ class DistributedCacheCircuitBreakerTest {
         /** An Error from the client is not caught: it propagates and leaves the breaker state unchanged, as documented. */
         @Test
         void clientErrorPropagatesWithoutChangingBreakerState() throws Exception {
-            @SuppressWarnings("unchecked")
-            final DistributedCacheClient<String> client = mock(DistributedCacheClient.class);
+            final DistributedCacheClient<String> client = newClient();
             final StackOverflowError failure = new StackOverflowError("decoding a deeply nested value");
             when(client.get("a2V5")).thenThrow(failure);
             final DistributedCache<String, String> cache = new DistributedCache<>(client, "", 0, 60_000L);
@@ -239,8 +302,7 @@ class DistributedCacheCircuitBreakerTest {
         @Test
         @ResourceLock(LogCapture.RESOURCE)
         void readFailingAfterCloseBeganIsAMissThatDoesNotChangeBreakerState() throws Exception {
-            @SuppressWarnings("unchecked")
-            final DistributedCacheClient<String> client = mock(DistributedCacheClient.class);
+            final DistributedCacheClient<String> client = newClient();
             final AtomicReference<DistributedCache<String, String>> cacheRef = new AtomicReference<>();
             when(client.get("a2V5")).thenAnswer(invocation -> {
                 cacheRef.get().close(); // close() lands while this read is in flight
@@ -261,18 +323,17 @@ class DistributedCacheCircuitBreakerTest {
 
         @Test
         void corruptKryoPayloadCountsAsReadFailureInsteadOfThrowingIllegalArgumentException() throws Exception {
-            final com.landawn.abacus.parser.KryoParser parser = CacheKryo.sharedParser();
-            final byte[] bigIntTag = parser.encode(java.math.BigInteger.ZERO);
+            final KryoParser parser = CacheKryo.sharedParser();
+            final byte[] bigIntTag = parser.encode(BigInteger.ZERO);
             final byte[] corrupt = new byte[] { bigIntTag[0], 1 };
 
-            @SuppressWarnings("unchecked")
-            final DistributedCacheClient<Object> client = mock(DistributedCacheClient.class);
+            final DistributedCacheClient<Object> client = newClient();
             when(client.get(anyString())).thenAnswer(invocation -> CacheKryo.decode(parser, corrupt, "test"));
 
             final DistributedCache<String, Object> cache = new DistributedCache<>(client, "", 1, 60_000L);
             try {
                 assertNull(cache.getOrNull("valid-key"), "corrupt Kryo payload must be handled as a miss/failure, not crash with NumberFormatException");
-                assertEquals(1, DistributedCacheBreakerAccess.failedCounter(cache));
+                assertEquals(1, failedCounter(cache));
             } finally {
                 cache.close();
             }
@@ -290,8 +351,7 @@ class DistributedCacheCircuitBreakerTest {
         @Test
         @ResourceLock(LogCapture.RESOURCE)
         void expiredRetryWindowProbesBackendAndOneFailedProbeReopensWithoutNewWarning() throws Exception {
-            @SuppressWarnings("unchecked")
-            final DistributedCacheClient<String> client = mock(DistributedCacheClient.class);
+            final DistributedCacheClient<String> client = newClient();
             when(client.get("a2V5")).thenThrow(new IllegalStateException("still unavailable")).thenReturn("value");
 
             try (LogCapture logs = new LogCapture(DistributedCache.class, Level.WARN)) {
@@ -312,7 +372,7 @@ class DistributedCacheCircuitBreakerTest {
 
                     setBreakerState(cache, 3, expiredFailureTime);
                     assertEquals("value", cache.getOrNull("key")); // successful probe
-                    assertEquals(0, DistributedCacheBreakerAccess.failedCounter(cache));
+                    assertEquals(0, failedCounter(cache));
                     verify(client, times(2)).get("a2V5");
                 } finally {
                     cache.close();
@@ -321,9 +381,51 @@ class DistributedCacheCircuitBreakerTest {
         }
 
         @Test
+        void concurrentReadFailsFastWhileHalfOpenProbeIsInFlight() throws Exception {
+            final CountDownLatch probeEntered = new CountDownLatch(1);
+            final CountDownLatch releaseProbe = new CountDownLatch(1);
+            final String probeKey = Base64.getEncoder().encodeToString("slow".getBytes(StandardCharsets.UTF_8));
+
+            final DistributedCacheClient<String> client = newClient();
+            when(client.get(anyString())).thenAnswer(invocation -> {
+                if (probeKey.equals(invocation.getArgument(0))) {
+                    probeEntered.countDown();
+                    assertTrue(releaseProbe.await(5, TimeUnit.SECONDS));
+                    return "slow-value";
+                }
+                throw new RuntimeException("backend down");
+            });
+
+            final DistributedCache<String, String> cache = new DistributedCache<>(client, "", 1, 60_000L);
+            final ExecutorService pool = Executors.newSingleThreadExecutor();
+            try {
+                // An old failure whose retry window has elapsed: one half-open probe is admitted,
+                // while a concurrent read fails fast without contacting the backend.
+                setBreakerState(cache, 1, System.nanoTime() - TimeUnit.SECONDS.toNanos(120));
+
+                final Future<String> probe = pool.submit(() -> cache.getOrNull("slow"));
+                assertTrue(probeEntered.await(5, TimeUnit.SECONDS));
+
+                assertNull(cache.getOrNull("gated-while-probing"), "concurrent read must fail fast while half-open probe is in flight");
+                verify(client, times(1)).get(anyString());
+
+                releaseProbe.countDown();
+                assertEquals("slow-value", probe.get(5, TimeUnit.SECONDS));
+                assertEquals(0, failedCounter(cache));
+            } finally {
+                try {
+                    releaseProbe.countDown();
+                    pool.shutdownNow();
+                    pool.awaitTermination(5, TimeUnit.SECONDS);
+                } finally {
+                    cache.close();
+                }
+            }
+        }
+
+        @Test
         void halfOpenProbeSlotIsReleasedOnValidationErrorAndAllowsNextReaderToProbe() throws Exception {
-            @SuppressWarnings("unchecked")
-            final DistributedCacheClient<String> client = mock(DistributedCacheClient.class);
+            final DistributedCacheClient<String> client = newClient();
             final IllegalArgumentException validationError = new IllegalArgumentException("key too long");
             when(client.get(anyString())).thenThrow(validationError).thenReturn("recovered");
 
@@ -333,7 +435,7 @@ class DistributedCacheCircuitBreakerTest {
 
                 assertSame(validationError, assertThrows(IllegalArgumentException.class, () -> cache.getOrNull("bad-key")));
                 assertEquals("recovered", cache.getOrNull("good-key"));
-                assertEquals(0, DistributedCacheBreakerAccess.failedCounter(cache));
+                assertEquals(0, failedCounter(cache));
                 verify(client, times(2)).get(anyString());
             } finally {
                 cache.close();
@@ -352,12 +454,11 @@ class DistributedCacheCircuitBreakerTest {
             final CountDownLatch releaseStale = new CountDownLatch(1);
             final CountDownLatch probeEntered = new CountDownLatch(1);
             final CountDownLatch releaseProbe = new CountDownLatch(1);
-            final String staleEncoded = java.util.Base64.getEncoder().encodeToString("stale".getBytes(java.nio.charset.StandardCharsets.UTF_8));
-            final String probeEncoded = java.util.Base64.getEncoder().encodeToString("probe".getBytes(java.nio.charset.StandardCharsets.UTF_8));
-            final String thirdEncoded = java.util.Base64.getEncoder().encodeToString("third".getBytes(java.nio.charset.StandardCharsets.UTF_8));
+            final String staleEncoded = Base64.getEncoder().encodeToString("stale".getBytes(StandardCharsets.UTF_8));
+            final String probeEncoded = Base64.getEncoder().encodeToString("probe".getBytes(StandardCharsets.UTF_8));
+            final String thirdEncoded = Base64.getEncoder().encodeToString("third".getBytes(StandardCharsets.UTF_8));
 
-            @SuppressWarnings("unchecked")
-            final DistributedCacheClient<String> client = mock(DistributedCacheClient.class);
+            final DistributedCacheClient<String> client = newClient();
             when(client.get(anyString())).thenAnswer(invocation -> {
                 final String k = invocation.getArgument(0);
                 if (staleEncoded.equals(k)) {
@@ -401,22 +502,26 @@ class DistributedCacheCircuitBreakerTest {
                 //    must STILL be gated by probeInFlight and must NOT contact the backend.
                 Thread.sleep(80L);
                 assertNull(cache.getOrNull("third"));
-                verify(client, org.mockito.Mockito.never()).get(thirdEncoded);
+                verify(client, never()).get(thirdEncoded);
 
                 // 6. Release the probe: it completes and releases probeInFlight cleanly (despite stale failure advancing failureSequence).
                 releaseProbe.countDown();
                 assertEquals("probe-ok", probe.get(5, TimeUnit.SECONDS));
-                assertFalse(DistributedCacheBreakerAccess.probeInFlight(cache), "probe completion must release probeInFlight directly");
-                assertEquals(1, DistributedCacheBreakerAccess.failedCounter(cache), "the stale request failed after probe admission");
+                assertFalse(probeInFlight(cache), "probe completion must release probeInFlight directly");
+                assertEquals(1, failedCounter(cache), "the stale request failed after probe admission");
                 // Wait naturally past retryDelay (40 ms) without resetting state via reflection so a stuck probe flag would fail here.
                 Thread.sleep(60L);
                 assertEquals("third-ok", cache.getOrNull("third"));
                 verify(client, times(1)).get(thirdEncoded);
             } finally {
-                releaseStale.countDown();
-                releaseProbe.countDown();
-                pool.shutdownNow();
-                cache.close();
+                try {
+                    releaseStale.countDown();
+                    releaseProbe.countDown();
+                    pool.shutdownNow();
+                    pool.awaitTermination(5, TimeUnit.SECONDS);
+                } finally {
+                    cache.close();
+                }
             }
         }
 
@@ -431,12 +536,11 @@ class DistributedCacheCircuitBreakerTest {
             final CountDownLatch releaseOlder = new CountDownLatch(1);
             final CountDownLatch probeEntered = new CountDownLatch(1);
             final CountDownLatch releaseProbe = new CountDownLatch(1);
-            final String olderEncoded = java.util.Base64.getEncoder().encodeToString("older".getBytes(java.nio.charset.StandardCharsets.UTF_8));
-            final String probeEncoded = java.util.Base64.getEncoder().encodeToString("probe".getBytes(java.nio.charset.StandardCharsets.UTF_8));
-            final String concurrentEncoded = java.util.Base64.getEncoder().encodeToString("concurrent".getBytes(java.nio.charset.StandardCharsets.UTF_8));
+            final String olderEncoded = Base64.getEncoder().encodeToString("older".getBytes(StandardCharsets.UTF_8));
+            final String probeEncoded = Base64.getEncoder().encodeToString("probe".getBytes(StandardCharsets.UTF_8));
+            final String concurrentEncoded = Base64.getEncoder().encodeToString("concurrent".getBytes(StandardCharsets.UTF_8));
 
-            @SuppressWarnings("unchecked")
-            final DistributedCacheClient<String> client = mock(DistributedCacheClient.class);
+            final DistributedCacheClient<String> client = newClient();
             when(client.get(anyString())).thenAnswer(invocation -> {
                 final String k = invocation.getArgument(0);
                 if (olderEncoded.equals(k)) {
@@ -475,24 +579,28 @@ class DistributedCacheCircuitBreakerTest {
                 // 5. Older request succeeds, reducing failedCount 2 -> 1 while probeInFlight remains true.
                 releaseOlder.countDown();
                 assertEquals("older-ok", older.get(5, TimeUnit.SECONDS));
-                assertEquals(1, DistributedCacheBreakerAccess.failedCounter(cache));
-                assertTrue(DistributedCacheBreakerAccess.probeInFlight(cache));
+                assertEquals(1, failedCounter(cache));
+                assertTrue(probeInFlight(cache));
 
                 // 6. Concurrent read must still fail fast without hitting the backend while probe is running.
                 assertNull(cache.getOrNull("concurrent"));
-                verify(client, org.mockito.Mockito.never()).get(concurrentEncoded);
+                verify(client, never()).get(concurrentEncoded);
 
                 // 7. Releasing the probe clears probeInFlight and restores normal traffic immediately.
                 releaseProbe.countDown();
                 assertEquals("probe-ok", probe.get(5, TimeUnit.SECONDS));
-                assertFalse(DistributedCacheBreakerAccess.probeInFlight(cache));
+                assertFalse(probeInFlight(cache));
                 assertEquals("concurrent-ok", cache.getOrNull("concurrent"));
                 verify(client, times(1)).get(concurrentEncoded);
             } finally {
-                releaseOlder.countDown();
-                releaseProbe.countDown();
-                pool.shutdownNow();
-                cache.close();
+                try {
+                    releaseOlder.countDown();
+                    releaseProbe.countDown();
+                    pool.shutdownNow();
+                    pool.awaitTermination(5, TimeUnit.SECONDS);
+                } finally {
+                    cache.close();
+                }
             }
         }
 
@@ -504,7 +612,7 @@ class DistributedCacheCircuitBreakerTest {
             final CountDownLatch secondProbe = new CountDownLatch(1);
             final CountDownLatch finishProbe = new CountDownLatch(1);
             final LoggingException logFailure = new LoggingException("broken diagnostic");
-            final DistributedCacheClient<String> client = mock(DistributedCacheClient.class);
+            final DistributedCacheClient<String> client = newClient();
             final IllegalStateException backendFailure = new IllegalStateException("backend failure");
             when(client.get(anyString())).thenThrow(backendFailure).thenAnswer(_ -> {
                 secondProbe.countDown();
@@ -542,7 +650,7 @@ class DistributedCacheCircuitBreakerTest {
                     failLogging.countDown();
                     assertNull(first.get(5, TimeUnit.SECONDS), "a logging failure must not escape a cache miss");
                     assertSame(logFailure, backendFailure.getSuppressed()[0]);
-                    assertTrue(DistributedCacheBreakerAccess.probeInFlight(cache));
+                    assertTrue(probeInFlight(cache));
                     assertNull(cache.getOrNull("third"));
                     finishProbe.countDown();
                     assertEquals("recovered", second.get(5, TimeUnit.SECONDS));
@@ -563,7 +671,7 @@ class DistributedCacheCircuitBreakerTest {
         @Test
         @SuppressWarnings("unchecked")
         void delayedFailureCannotMoveCircuitRetryTimestampBackwards() throws Exception {
-            final DistributedCacheClient<String> client = mock(DistributedCacheClient.class);
+            final DistributedCacheClient<String> client = newClient();
             when(client.get(anyString())).thenThrow(new IllegalStateException("backend unavailable"));
             final DistributedCache<String, String> cache = new DistributedCache<>(client, "", 2, 60_000L);
             final AtomicReference<Object> state = new AtomicReference<>(breakerState(cache));
@@ -605,9 +713,13 @@ class DistributedCacheCircuitBreakerTest {
                 assertTrue(longField(state.get(), "lastFailedTime") - newerTimestamp >= 0,
                         "Publishing a delayed failure must not shorten the newer failure's retry window");
             } finally {
-                publishOlderFailure.countDown();
-                executor.shutdownNow();
-                cache.close();
+                try {
+                    publishOlderFailure.countDown();
+                    executor.shutdownNow();
+                    executor.awaitTermination(5, TimeUnit.SECONDS);
+                } finally {
+                    cache.close();
+                }
             }
         }
 
@@ -615,7 +727,7 @@ class DistributedCacheCircuitBreakerTest {
         @ValueSource(ints = { 0, 1 })
         @ResourceLock(LogCapture.RESOURCE)
         void immediateRetryLogsOnlyTheFirstCircuitOpening(final int threshold) {
-            final DistributedCacheClient<String> client = mock(DistributedCacheClient.class);
+            final DistributedCacheClient<String> client = newClient();
             when(client.get("a2V5")).thenThrow(new IllegalStateException("unavailable"));
             try (LogCapture logs = new LogCapture(DistributedCache.class, Level.WARN)) {
                 final DistributedCache<String, String> cache = new DistributedCache<>(client, "", threshold, 0);
@@ -631,11 +743,33 @@ class DistributedCacheCircuitBreakerTest {
             }
         }
 
+        @ParameterizedTest
+        @ValueSource(strings = { "DEBUG", "OFF" })
+        @ResourceLock(LogCapture.RESOURCE)
+        void readFailureDiagnosticsRespectLogLevel(final String level) {
+            final DistributedCacheClient<String> client = newClient();
+            when(client.get("a2V5")).thenThrow(new IllegalStateException("server unavailable"));
+            try (LogCapture logs = new LogCapture(DistributedCache.class, Level.valueOf(level))) {
+                final DistributedCache<String, String> cache = new DistributedCache<>(client, "", 2, 0);
+                try {
+                    assertNull(cache.getOrNull("key"));
+                    assertNull(cache.getOrNull("key"));
+                    if ("DEBUG".equals(level)) {
+                        assertTrue(logs.messages().stream().anyMatch(message -> message.contains("2 consecutive read failures")));
+                        assertTrue(logs.messages().stream().anyMatch(message -> message.contains("treated as cache miss")));
+                    } else {
+                        assertTrue(logs.messages().isEmpty());
+                    }
+                } finally {
+                    cache.close();
+                }
+            }
+        }
+
         @Test
         @ResourceLock(LogCapture.RESOURCE)
         void firstReadFailureDebugLogReportsPostFailureCountOne() {
-            @SuppressWarnings("unchecked")
-            final DistributedCacheClient<String> client = mock(DistributedCacheClient.class);
+            final DistributedCacheClient<String> client = newClient();
             when(client.get(anyString())).thenThrow(new RuntimeException("backend down"));
 
             try (LogCapture logs = new LogCapture(DistributedCache.class, Level.DEBUG)) {
@@ -657,8 +791,7 @@ class DistributedCacheCircuitBreakerTest {
         @Test
         @ResourceLock(LogCapture.RESOURCE)
         void saturatedFailureCountIsLoggedWithoutOverflow() throws Exception {
-            @SuppressWarnings("unchecked")
-            final DistributedCacheClient<String> client = mock(DistributedCacheClient.class);
+            final DistributedCacheClient<String> client = newClient();
             when(client.get(anyString())).thenThrow(new RuntimeException("backend down"));
 
             try (LogCapture logs = new LogCapture(DistributedCache.class, Level.DEBUG)) {
@@ -669,7 +802,7 @@ class DistributedCacheCircuitBreakerTest {
 
                     assertNull(cache.getOrNull("key"));
                     verify(client).get(anyString());
-                    assertEquals(Integer.MAX_VALUE, DistributedCacheBreakerAccess.failedCounter(cache));
+                    assertEquals(Integer.MAX_VALUE, failedCounter(cache));
                     assertTrue(logs.messages().stream().anyMatch(msg -> msg.contains("consecutive failure count is ~" + Integer.MAX_VALUE)),
                             () -> "messages: " + logs.messages());
                     assertFalse(logs.messages().stream().anyMatch(msg -> msg.contains("count is ~-")), () -> "messages: " + logs.messages());
@@ -681,9 +814,8 @@ class DistributedCacheCircuitBreakerTest {
 
         @Test
         @ResourceLock(LogCapture.RESOURCE)
-        @SuppressWarnings("unchecked")
         void diagnosticsDistinguishCallerInterruptsFromAnOpenCircuitWithARecoveryDelay() {
-            final DistributedCacheClient<String> client = mock(DistributedCacheClient.class);
+            final DistributedCacheClient<String> client = newClient();
             when(client.get("a2V5")).thenThrow(new IllegalStateException("read interrupted", new InterruptedException()))
                     .thenThrow(new IllegalStateException("backend unavailable"));
 
@@ -718,8 +850,7 @@ class DistributedCacheCircuitBreakerTest {
 
         @Test
         void successClearsTheFailureRunButPreservesItsSequence() throws Exception {
-            @SuppressWarnings("unchecked")
-            final DistributedCacheClient<String> client = mock(DistributedCacheClient.class);
+            final DistributedCacheClient<String> client = newClient();
             when(client.get(anyString())).thenThrow(new IllegalStateException("backend unavailable"))
                     .thenThrow(new IllegalStateException("backend unavailable"))
                     .thenReturn("value");
@@ -747,31 +878,10 @@ class DistributedCacheCircuitBreakerTest {
             }
         }
 
-        /** With a threshold of 1, the newer failure that survives a success still opens the circuit. */
-        @Test
-        void newerFailureSurvivingSuccessOpensCircuitAtThresholdOne() throws Exception {
-            @SuppressWarnings("unchecked")
-            final DistributedCacheClient<String> client = mock(DistributedCacheClient.class);
-            final DistributedCache<String, String> cache = new DistributedCache<>(client, "", 1, 60_000L);
-            when(client.get(anyString())).thenAnswer(invocation -> {
-                setBreakerState(cache, 1, System.nanoTime() + TimeUnit.SECONDS.toNanos(60));
-                return "value";
-            });
-
-            try {
-                assertEquals("value", cache.getOrNull("key"));
-                assertNull(cache.getOrNull("key"), "the circuit opened by the newer failure must fail fast");
-                verify(client, times(1)).get(anyString());
-            } finally {
-                cache.close();
-            }
-        }
-
         /** A concurrent failure survives recovery even when its monotonic timestamp wraps. */
         @Test
         void successPreservesConcurrentFailureAcrossTimestampWrap() throws Exception {
-            @SuppressWarnings("unchecked")
-            final DistributedCacheClient<String> client = mock(DistributedCacheClient.class);
+            final DistributedCacheClient<String> client = newClient();
             final DistributedCache<String, String> cache = new DistributedCache<>(client, "", 5, 60_000L);
 
             try {
@@ -796,8 +906,7 @@ class DistributedCacheCircuitBreakerTest {
         @ParameterizedTest
         @ValueSource(longs = { Long.MAX_VALUE, -1L })
         void successRetainsFailuresAcrossSignedAndUnsignedSequenceWrap(final long sequence) throws Exception {
-            @SuppressWarnings("unchecked")
-            final DistributedCacheClient<String> client = mock(DistributedCacheClient.class);
+            final DistributedCacheClient<String> client = newClient();
             final DistributedCache<String, String> cache = new DistributedCache<>(client, "", 4, 60_000L);
             try {
                 setBreakerState(cache, 1, System.nanoTime(), sequence);
@@ -822,8 +931,7 @@ class DistributedCacheCircuitBreakerTest {
         /** The sequence distinguishes failures on opposite sides of a circuit check, even at the same timestamp. */
         @Test
         void successPreservesConcurrentFailureInTheSameClockTick() throws Exception {
-            @SuppressWarnings("unchecked")
-            final DistributedCacheClient<String> client = mock(DistributedCacheClient.class);
+            final DistributedCacheClient<String> client = newClient();
             // Threshold above the seeded count so the read still reaches the backend.
             final DistributedCache<String, String> cache = new DistributedCache<>(client, "", 5, 60_000L);
 
@@ -858,7 +966,7 @@ class DistributedCacheCircuitBreakerTest {
         @ValueSource(booleans = { false, true })
         @SuppressWarnings("unchecked")
         void casRetryPreservesAConcurrentRecoveryDuringProbeAdmissionOrSuccess(final boolean admittingProbe) throws Exception {
-            final DistributedCacheClient<String> client = mock(DistributedCacheClient.class);
+            final DistributedCacheClient<String> client = newClient();
             when(client.get(anyString())).thenReturn("value");
             final DistributedCache<String, String> cache = new DistributedCache<>(client, "", admittingProbe ? 1 : 2, 1_000);
             final Object recovered = breakerState(cache);
@@ -891,8 +999,7 @@ class DistributedCacheCircuitBreakerTest {
         /** Four failures precede the read. The one recorded during it cannot keep the circuit open by itself. */
         @Test
         void successKeepsOnlyTheNewerFailureNotTheRunItInterrupted() throws Exception {
-            @SuppressWarnings("unchecked")
-            final DistributedCacheClient<String> client = mock(DistributedCacheClient.class);
+            final DistributedCacheClient<String> client = newClient();
             final DistributedCache<String, String> cache = new DistributedCache<>(client, "", 5, 60_000L);
             final long newerFailureTime = System.nanoTime() + TimeUnit.SECONDS.toNanos(60);
             when(client.get(anyString())).thenAnswer(invocation -> {
@@ -918,18 +1025,18 @@ class DistributedCacheCircuitBreakerTest {
 
         /**
          * A success whose request started with no failure recorded leaves every failure recorded while it
-         * was in flight untouched, the count included: here in-flight failures bring the count to the
-         * threshold of 3 and open the circuit, and the success must not close it again.
+         * was in flight untouched, the count included: in-flight failures reaching the threshold open the
+         * circuit, and the success must not close it again.
          */
-        @Test
-        void successThatStartedWithNoRecordedFailureLeavesEveryFailureRecordedWhileInFlight() throws Exception {
-            @SuppressWarnings("unchecked")
-            final DistributedCacheClient<String> client = mock(DistributedCacheClient.class);
-            final DistributedCache<String, String> cache = new DistributedCache<>(client, "", 3, 60_000L);
-            final java.util.concurrent.atomic.AtomicLong inFlightFailureTime = new java.util.concurrent.atomic.AtomicLong();
+        @ParameterizedTest
+        @ValueSource(ints = { 1, 3 })
+        void successThatStartedWithNoRecordedFailureLeavesEveryFailureRecordedWhileInFlight(final int threshold) throws Exception {
+            final DistributedCacheClient<String> client = newClient();
+            final DistributedCache<String, String> cache = new DistributedCache<>(client, "", threshold, 60_000L);
+            final AtomicLong inFlightFailureTime = new AtomicLong();
             when(client.get(anyString())).thenAnswer(invocation -> {
                 inFlightFailureTime.set(System.nanoTime());
-                setBreakerState(cache, 3, inFlightFailureTime.get());
+                setBreakerState(cache, threshold, inFlightFailureTime.get());
                 return "value";
             });
 
@@ -937,7 +1044,7 @@ class DistributedCacheCircuitBreakerTest {
                 assertEquals("value", cache.getOrNull("key"));
 
                 final Object state = breakerState(cache);
-                assertEquals(3, intField(state, "failedCount"), "the success must not discard failures recorded while it was in flight");
+                assertEquals(threshold, intField(state, "failedCount"), "the success must not discard failures recorded while it was in flight");
                 assertEquals(inFlightFailureTime.get(), longField(state, "lastFailedTime"));
                 assertNull(cache.getOrNull("key"), "the circuit the in-flight failures opened must stay open");
                 verify(client, times(1)).get(anyString());
@@ -947,9 +1054,8 @@ class DistributedCacheCircuitBreakerTest {
         }
 
         @Test
-        @SuppressWarnings("unchecked")
         void slowSuccessPreservesEveryNewFailureEvenAfterCountSaturates() throws Exception {
-            final DistributedCacheClient<String> client = mock(DistributedCacheClient.class);
+            final DistributedCacheClient<String> client = newClient();
             final DistributedCache<String, String> cache = new DistributedCache<>(client, "", 3, 60_000L);
             final RuntimeException outage = new IllegalStateException("backend down");
 
@@ -967,7 +1073,7 @@ class DistributedCacheCircuitBreakerTest {
             try {
                 assertNull(cache.getOrNull("prior failure"));
                 assertEquals("slow success", cache.getOrNull("slow"));
-                assertEquals(3, DistributedCacheBreakerAccess.failedCounter(cache));
+                assertEquals(3, failedCounter(cache));
                 assertNull(cache.getOrNull("must fail fast"));
                 verify(client, times(5)).get(anyString());
             } finally {
@@ -977,9 +1083,8 @@ class DistributedCacheCircuitBreakerTest {
 
         @ParameterizedTest
         @ValueSource(booleans = { false, true })
-        @SuppressWarnings("unchecked")
         void staleSuccessPreservesStateAfterAnotherReadRecovered(final boolean failsAgain) throws Exception {
-            final DistributedCacheClient<String> client = mock(DistributedCacheClient.class);
+            final DistributedCacheClient<String> client = newClient();
             final DistributedCache<String, String> cache = new DistributedCache<>(client, "", 5, 60_000L);
             final RuntimeException outage = new IllegalStateException("backend down");
             when(client.get(anyString())).thenThrow(outage).thenAnswer(invocation -> {
@@ -995,7 +1100,7 @@ class DistributedCacheCircuitBreakerTest {
             try {
                 assertNull(cache.getOrNull("prior failure"));
                 assertEquals("slow success", cache.getOrNull("slow"));
-                assertEquals(failsAgain ? 2 : 0, DistributedCacheBreakerAccess.failedCounter(cache));
+                assertEquals(failsAgain ? 2 : 0, failedCounter(cache));
             } finally {
                 cache.close();
             }
@@ -1005,66 +1110,46 @@ class DistributedCacheCircuitBreakerTest {
          * Regression: a successful read sampled its "success time" only after its response, so a reader
          * preempted there looked newer than a failure another reader recorded meanwhile and reset the
          * circuit that failure had just opened. Ordering is now by request start: a slow success must
-         * never erase a failure recorded while it was in flight, whether the circuit was closed when the
-         * slow request started or already failing (retry window elapsed).
+         * never erase a failure recorded while it was in flight.
          */
         @Test
         void slowSuccessDoesNotResetACircuitOpenedByAFailureRecordedWhileItWasInFlight() throws Exception {
-            // Threshold of 1 with positive retryDelay: when failingBeforeRequest is false, both requests
-            // start while the circuit is closed and run concurrently; when failingBeforeRequest is true,
-            // the half-open single-probe gate admits only the first reader and fails fast on the second.
-            for (final boolean failingBeforeRequest : new boolean[] { false, true }) {
-                final CountDownLatch slowEntered = new CountDownLatch(1);
-                final CountDownLatch releaseSlow = new CountDownLatch(1);
-                final String slowKey = java.util.Base64.getEncoder().encodeToString("slow".getBytes(java.nio.charset.StandardCharsets.UTF_8));
+            final CountDownLatch slowEntered = new CountDownLatch(1);
+            final CountDownLatch releaseSlow = new CountDownLatch(1);
+            final String slowKey = Base64.getEncoder().encodeToString("slow".getBytes(StandardCharsets.UTF_8));
 
-                @SuppressWarnings("unchecked")
-                final DistributedCacheClient<String> client = mock(DistributedCacheClient.class);
-                when(client.get(anyString())).thenAnswer(invocation -> {
-                    if (slowKey.equals(invocation.getArgument(0))) {
-                        slowEntered.countDown();
-                        assertTrue(releaseSlow.await(5, TimeUnit.SECONDS));
-                        return "slow-value";
-                    }
-                    throw new RuntimeException("backend down");
-                });
+            final DistributedCacheClient<String> client = newClient();
+            when(client.get(anyString())).thenAnswer(invocation -> {
+                if (slowKey.equals(invocation.getArgument(0))) {
+                    slowEntered.countDown();
+                    assertTrue(releaseSlow.await(5, TimeUnit.SECONDS));
+                    return "slow-value";
+                }
+                throw new RuntimeException("backend down");
+            });
 
-                final DistributedCache<String, String> cache = new DistributedCache<>(client, "", 1, 60_000L);
-                final ExecutorService pool = Executors.newSingleThreadExecutor();
+            final DistributedCache<String, String> cache = new DistributedCache<>(client, "", 1, 60_000L);
+            final ExecutorService pool = Executors.newSingleThreadExecutor();
+            try {
+                final Future<String> slow = pool.submit(() -> cache.getOrNull("slow"));
+                assertTrue(slowEntered.await(5, TimeUnit.SECONDS));
+
+                // While the slow read is in flight, another read fails and opens the circuit (threshold 1).
+                assertNull(cache.getOrNull("bad"));
+
+                releaseSlow.countDown();
+                assertEquals("slow-value", slow.get(5, TimeUnit.SECONDS));
+
+                // The newer failure must survive the older success: the circuit is still open and the
+                // next read fails fast without contacting the backend.
+                assertNull(cache.getOrNull("other"));
+                verify(client, times(2)).get(anyString());
+            } finally {
                 try {
-                    if (failingBeforeRequest) {
-                        // An old failure whose retry window has elapsed: one half-open probe is admitted,
-                        // while a concurrent read fails fast without contacting the backend.
-                        setBreakerState(cache, 1, System.nanoTime() - TimeUnit.SECONDS.toNanos(120));
-
-                        final Future<String> slow = pool.submit(() -> cache.getOrNull("slow"));
-                        assertTrue(slowEntered.await(5, TimeUnit.SECONDS));
-
-                        assertNull(cache.getOrNull("gated-while-probing"), "concurrent read must fail fast while half-open probe is in flight");
-                        verify(client, times(1)).get(anyString());
-
-                        releaseSlow.countDown();
-                        assertEquals("slow-value", slow.get(5, TimeUnit.SECONDS));
-                        assertEquals(0, DistributedCacheBreakerAccess.failedCounter(cache));
-                    } else {
-                        final Future<String> slow = pool.submit(() -> cache.getOrNull("slow"));
-                        assertTrue(slowEntered.await(5, TimeUnit.SECONDS));
-
-                        // While the slow read is in flight, another read fails and opens the circuit (threshold 1).
-                        assertNull(cache.getOrNull("bad"));
-
-                        releaseSlow.countDown();
-                        assertEquals("slow-value", slow.get(5, TimeUnit.SECONDS));
-
-                        // The newer failure must survive the older success: the circuit is still open and the
-                        // next read fails fast without contacting the backend.
-                        assertNull(cache.getOrNull("other"));
-                        verify(client, times(2)).get(anyString());
-                    }
-                } finally {
                     releaseSlow.countDown();
                     pool.shutdownNow();
                     pool.awaitTermination(5, TimeUnit.SECONDS);
+                } finally {
                     cache.close();
                 }
             }
@@ -1076,8 +1161,7 @@ class DistributedCacheCircuitBreakerTest {
 
         @Test
         void readInterruptedDirectlyByACustomClientPreservesTheFlagAndBreaker() throws Exception {
-            @SuppressWarnings("unchecked")
-            final DistributedCacheClient<String> client = mock(DistributedCacheClient.class);
+            final DistributedCacheClient<String> client = newClient();
             when(client.get("a2V5")).thenAnswer(_ -> {
                 throw new InterruptedException("response wait interrupted");
             }).thenReturn("value");
@@ -1107,27 +1191,8 @@ class DistributedCacheCircuitBreakerTest {
         @ValueSource(strings = { "tagged-enqueue-refusal", "wrapped-interrupted-exception", "closed-by-interrupt", "interrupted-io",
                 "virtual-thread-socket-closed-by-interrupt", "virtual-thread-connect-closed-by-interrupt", "cluster-fallback-suppressed-pool-wait" })
         void readFailingFromTheCallersInterruptIsAMissThatDoesNotChangeBreakerState(final String failureKind) throws Exception {
-            final RuntimeException failure = switch (failureKind) {
-                // The shape SpyMemcached.tagInterruptedEnqueue produces (tagging itself needs the flag set;
-                // see spyMemcachedInterruptedEnqueueRefusalDoesNotChangeBreakerState for the real path).
-                case "tagged-enqueue-refusal" -> new IllegalStateException(SpyMemcached.INTERRUPTED_ENQUEUE_MESSAGE_PREFIX + " op",
-                        new InterruptedException(SpyMemcached.INTERRUPTED_ENQUEUE_MESSAGE_PREFIX + " op"));
-                case "wrapped-interrupted-exception" -> new RuntimeException(new InterruptedException("response wait"));
-                case "closed-by-interrupt" -> new UncheckedIOException(new ClosedByInterruptException());
-                // The shape a Jedis read takes on an interrupted virtual thread (see
-                // virtualThreadSocketReadEndedByTheCallersInterruptDoesNotChangeBreakerState for the real path).
-                case "virtual-thread-socket-closed-by-interrupt" -> new JedisConnectionException(new SocketException("Closed by interrupt"));
-                // Jedis's DefaultJedisSocketFactory records each failed connect attempt as a suppressed exception.
-                case "virtual-thread-connect-closed-by-interrupt" -> new JedisException("Could not get a resource from the pool",
-                        connectFailure(new SocketException("Closed by interrupt")));
-                // Jedis's cluster random-node fallback reports a node's interrupted pool wait only as a suppressed
-                // exception (see JRedisClusterTest.interruptReportedOnlyAsSuppressedByTheRandomPrimaryFallbackIsNotCountedByTheBreaker).
-                case "cluster-fallback-suppressed-pool-wait" -> suppressing(new JedisClusterOperationException("No reachable node in cluster."),
-                        new JedisException("Could not get a resource from the pool", new InterruptedException()));
-                default -> new UncheckedIOException(new InterruptedIOException("interrupted read"));
-            };
-            @SuppressWarnings("unchecked")
-            final DistributedCacheClient<String> client = mock(DistributedCacheClient.class);
+            final RuntimeException failure = interruptFailure(failureKind);
+            final DistributedCacheClient<String> client = newClient();
             when(client.get("a2V5")).thenAnswer(invocation -> {
                 if (Thread.currentThread().isInterrupted()) {
                     throw failure;
@@ -1168,11 +1233,11 @@ class DistributedCacheCircuitBreakerTest {
         void backendFailureOnAnInterruptedThreadIsStillCounted(final String failureKind) throws Exception {
             final RuntimeException failure = switch (failureKind) {
                 case "untagged-state" -> new IllegalStateException("backend unavailable");
-                case "connection-error" -> new RuntimeException("connection refused", new java.net.ConnectException("refused"));
+                case "connection-error" -> new RuntimeException("connection refused", new ConnectException("refused"));
                 case "socket-reset" -> new JedisConnectionException(new SocketException("Connection reset"));
-                case "connect-refused" -> connectFailure(new java.net.ConnectException("Connection refused"));
+                case "connect-refused" -> connectFailure(new ConnectException("Connection refused"));
                 case "cluster-fallback-pool-timeout" -> suppressing(new JedisClusterOperationException("No reachable node in cluster."),
-                        new JedisException("Could not get a resource from the pool", new java.util.NoSuchElementException("Timeout waiting for idle object")));
+                        new JedisException("Could not get a resource from the pool", new NoSuchElementException("Timeout waiting for idle object")));
                 case "cyclic-suppressed-without-interrupt" -> {
                     // The interrupt-evidence search must terminate on a graph that refers back to itself.
                     final IllegalStateException outer = new IllegalStateException("backend unavailable");
@@ -1182,8 +1247,7 @@ class DistributedCacheCircuitBreakerTest {
                 }
                 default -> new UncheckedIOException(new SocketTimeoutException("read timed out"));
             };
-            @SuppressWarnings("unchecked")
-            final DistributedCacheClient<String> client = mock(DistributedCacheClient.class);
+            final DistributedCacheClient<String> client = newClient();
             when(client.get("a2V5")).thenThrow(failure);
             final DistributedCache<String, String> cache = new DistributedCache<>(client, "", 0, 60_000L);
 
@@ -1219,18 +1283,8 @@ class DistributedCacheCircuitBreakerTest {
         @ValueSource(strings = { "wrapped-interrupted-exception", "closed-by-interrupt", "interrupted-io", "virtual-thread-socket-closed-by-interrupt",
                 "virtual-thread-connect-closed-by-interrupt", "cluster-fallback-suppressed-pool-wait" })
         void interruptEvidenceWithoutTheCallersInterruptStatusIsStillCounted(final String failureKind) throws Exception {
-            final RuntimeException failure = switch (failureKind) {
-                case "wrapped-interrupted-exception" -> new RuntimeException(new InterruptedException("response wait"));
-                case "closed-by-interrupt" -> new UncheckedIOException(new ClosedByInterruptException());
-                case "virtual-thread-socket-closed-by-interrupt" -> new JedisConnectionException(new SocketException("Closed by interrupt"));
-                case "virtual-thread-connect-closed-by-interrupt" -> new JedisException("Could not get a resource from the pool",
-                        connectFailure(new SocketException("Closed by interrupt")));
-                case "cluster-fallback-suppressed-pool-wait" -> suppressing(new JedisClusterOperationException("No reachable node in cluster."),
-                        new JedisException("Could not get a resource from the pool", new InterruptedException()));
-                default -> new UncheckedIOException(new InterruptedIOException("interrupted read"));
-            };
-            @SuppressWarnings("unchecked")
-            final DistributedCacheClient<String> client = mock(DistributedCacheClient.class);
+            final RuntimeException failure = interruptFailure(failureKind);
+            final DistributedCacheClient<String> client = newClient();
             when(client.get("a2V5")).thenThrow(failure);
             final DistributedCache<String, String> cache = new DistributedCache<>(client, "", 0, 60_000L);
 
@@ -1256,7 +1310,7 @@ class DistributedCacheCircuitBreakerTest {
         /** End to end: spymemcached's real refusal shape, raised through the SpyMemcached wrapper. */
         @Test
         void spyMemcachedInterruptedEnqueueRefusalDoesNotChangeBreakerState() throws Exception {
-            final net.spy.memcached.MemcachedClient delegate = mock(net.spy.memcached.MemcachedClient.class);
+            final MemcachedClient delegate = mock(MemcachedClient.class);
             when(delegate.asyncGet("a2V5")).thenAnswer(invocation -> {
                 throw new IllegalStateException(SpyMemcached.INTERRUPTED_ENQUEUE_MESSAGE_PREFIX + " get op");
             });
@@ -1280,7 +1334,7 @@ class DistributedCacheCircuitBreakerTest {
         }
 
         /**
-         * End to end on a virtual thread: interrupting a virtual thread blocked in a {@link java.net.Socket}
+         * End to end on a virtual thread: interrupting a virtual thread blocked in a {@link Socket}
          * read closes the socket, and the JDK reports it as {@code SocketException("Closed by interrupt")}
          * with the interrupt status set but no interrupt cause. Jedis wraps that exception in a
          * {@link JedisConnectionException} ({@code RedisInputStream.ensureFill}). The stub client below
@@ -1289,8 +1343,7 @@ class DistributedCacheCircuitBreakerTest {
         @Test
         void virtualThreadSocketReadEndedByTheCallersInterruptDoesNotChangeBreakerState() throws Exception {
             try (ServerSocket server = new ServerSocket(0, 1, InetAddress.getLoopbackAddress())) {
-                @SuppressWarnings("unchecked")
-                final DistributedCacheClient<String> client = mock(DistributedCacheClient.class);
+                final DistributedCacheClient<String> client = newClient();
                 when(client.get("a2V5")).thenAnswer(invocation -> {
                     try (Socket socket = new Socket(server.getInetAddress(), server.getLocalPort())) {
                         // A missed interrupt ends the read with a SocketTimeoutException, which is counted.
@@ -1329,6 +1382,34 @@ class DistributedCacheCircuitBreakerTest {
                 }
             }
         }
+    }
+
+    @SuppressWarnings("unchecked")
+    private static <T> DistributedCacheClient<T> newClient() {
+        return mock(DistributedCacheClient.class);
+    }
+
+    private static RuntimeException interruptFailure(final String failureKind) {
+        return switch (failureKind) {
+            // The shape SpyMemcached.tagInterruptedEnqueue produces (tagging itself needs the flag set;
+            // see spyMemcachedInterruptedEnqueueRefusalDoesNotChangeBreakerState for the real path).
+            case "tagged-enqueue-refusal" -> new IllegalStateException(SpyMemcached.INTERRUPTED_ENQUEUE_MESSAGE_PREFIX + " op",
+                    new InterruptedException(SpyMemcached.INTERRUPTED_ENQUEUE_MESSAGE_PREFIX + " op"));
+            case "wrapped-interrupted-exception" -> new RuntimeException(new InterruptedException("response wait"));
+            case "closed-by-interrupt" -> new UncheckedIOException(new ClosedByInterruptException());
+            // The shape a Jedis read takes on an interrupted virtual thread (see
+            // virtualThreadSocketReadEndedByTheCallersInterruptDoesNotChangeBreakerState for the real path).
+            case "virtual-thread-socket-closed-by-interrupt" -> new JedisConnectionException(new SocketException("Closed by interrupt"));
+            // Jedis's DefaultJedisSocketFactory records each failed connect attempt as a suppressed exception.
+            case "virtual-thread-connect-closed-by-interrupt" -> new JedisException("Could not get a resource from the pool",
+                    connectFailure(new SocketException("Closed by interrupt")));
+            // Jedis's cluster random-node fallback reports a node's interrupted pool wait only as a suppressed
+            // exception (see JRedisClusterTest.interruptReportedOnlyAsSuppressedByTheRandomPrimaryFallbackIsNotCountedByTheBreaker).
+            case "cluster-fallback-suppressed-pool-wait" -> suppressing(new JedisClusterOperationException("No reachable node in cluster."),
+                    new JedisException("Could not get a resource from the pool", new InterruptedException()));
+            case "interrupted-io" -> new UncheckedIOException(new InterruptedIOException("interrupted read"));
+            default -> throw new AssertionError("Unexpected failure kind: " + failureKind);
+        };
     }
 
     /** The shape of Jedis's DefaultJedisSocketFactory connect failure: the attempt is suppressed, not the cause. */

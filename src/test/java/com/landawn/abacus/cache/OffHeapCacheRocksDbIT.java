@@ -1,5 +1,6 @@
 package com.landawn.abacus.cache;
 
+import static com.landawn.abacus.cache.OffHeapTestSupport.markSpilled;
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertNotNull;
 import static org.junit.jupiter.api.Assertions.assertNull;
@@ -16,36 +17,10 @@ import org.rocksdb.Options;
 import org.rocksdb.RocksDB;
 import org.rocksdb.RocksDBException;
 
+/** Integration tests for off-heap caches backed by a RocksDB disk store. */
 class OffHeapCacheRocksDbIT {
 
-    // Other Behavior
-
-    @ParameterizedTest
-    @EnumSource(OffHeapBackend.class)
-    void diskReadWhenPromotionEnabledMovesValueIntoMemory(final OffHeapBackend backend, @TempDir final Path directory) throws Exception {
-        try (final RocksDbStore store = new RocksDbStore(directory)) {
-            final AtomicBoolean promote = new AtomicBoolean();
-            final AbstractOffHeapCache<String, Account> cache = backend.createDiskCache(store, promote);
-            try {
-                final Account account = new Account();
-                account.setFirstName("Ada");
-                assertTrue(cache.put("account", account));
-                // The disk-only selector's value is never promoted; make it a default-routed spill.
-                AbstractOffHeapCacheTest.markSpilled(cache, "account");
-                assertEquals(account, cache.getOrNull("account"));
-                assertEquals(1, cache.stats().sizeOnDisk());
-                promote.set(true);
-                assertEquals(account, cache.getOrNull("account"));
-                assertEquals(0, cache.stats().sizeOnDisk());
-                assertEquals(1, cache.size());
-                assertEquals(1, cache.stats().putCount());
-                assertNull(store.get("account"));
-                assertEquals(account, cache.getOrNull("account"));
-            } finally {
-                cache.close();
-            }
-        }
-    }
+    // Disk persistence and promotion
 
     @ParameterizedTest
     @EnumSource(OffHeapBackend.class)
@@ -70,6 +45,33 @@ class OffHeapCacheRocksDbIT {
                 assertEquals(0, cache.size());
                 assertEquals(0, cache.stats().dataSizeOnDisk());
                 assertNull(store.get("other"));
+            } finally {
+                cache.close();
+            }
+        }
+    }
+
+    @ParameterizedTest
+    @EnumSource(OffHeapBackend.class)
+    void diskReadWhenPromotionEnabledMovesValueIntoMemory(final OffHeapBackend backend, @TempDir final Path directory) throws Exception {
+        try (final RocksDbStore store = new RocksDbStore(directory)) {
+            final AtomicBoolean promote = new AtomicBoolean();
+            final AbstractOffHeapCache<String, Account> cache = backend.createDiskCache(store, promote);
+            try {
+                final Account account = new Account();
+                account.setFirstName("Ada");
+                assertTrue(cache.put("account", account));
+                // The disk-only selector's value is never promoted; make it a default-routed spill.
+                markSpilled(cache, "account");
+                assertEquals(account, cache.getOrNull("account"));
+                assertEquals(1, cache.stats().sizeOnDisk());
+                promote.set(true);
+                assertEquals(account, cache.getOrNull("account"));
+                assertEquals(0, cache.stats().sizeOnDisk());
+                assertEquals(1, cache.size());
+                assertEquals(1, cache.stats().putCount());
+                assertNull(store.get("account"));
+                assertEquals(account, cache.getOrNull("account"));
             } finally {
                 cache.close();
             }

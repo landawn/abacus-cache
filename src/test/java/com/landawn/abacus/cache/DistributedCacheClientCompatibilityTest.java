@@ -10,6 +10,7 @@ import static org.junit.jupiter.api.Assertions.assertNull;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
+import java.io.IOException;
 import java.lang.reflect.InvocationHandler;
 import java.lang.reflect.Proxy;
 import java.util.HashMap;
@@ -98,7 +99,7 @@ class DistributedCacheClientCompatibilityTest {
                 return super.loadClass(name, resolve);
             }
 
-            Class<?> loadFixture() throws java.io.IOException {
+            Class<?> loadFixture() throws IOException {
                 try (var in = fixture.getResourceAsStream("/" + fixture.getName().replace('.', '/') + ".class")) {
                     final byte[] bytes = in.readAllBytes();
                     return defineClass(fixture.getName(), bytes, 0, bytes.length);

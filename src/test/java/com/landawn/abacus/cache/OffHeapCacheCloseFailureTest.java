@@ -26,6 +26,7 @@ import static org.mockito.Mockito.times;
 import static org.mockito.Mockito.verify;
 import static org.mockito.Mockito.when;
 
+import java.io.IOException;
 import java.util.IdentityHashMap;
 import java.util.List;
 import java.util.concurrent.FutureTask;
@@ -45,6 +46,7 @@ import org.mockito.Mockito;
 import com.landawn.abacus.cache.OffHeapTestCaches.HeapOffHeapCache;
 import com.landawn.abacus.cache.OffHeapTestStores.StoreError;
 import com.landawn.abacus.logging.Logger;
+import com.landawn.abacus.logging.LoggerFactory;
 
 /** Failure ordering, interrupt preservation and resource release during shutdown. */
 class OffHeapCacheCloseFailureTest {
@@ -261,11 +263,12 @@ class OffHeapCacheCloseFailureTest {
         assertEquals(4, cleanupSteps.get(), "a second close must not retry any resource cleanup");
     }
 
-    @Test
-    void closeRunsDeallocateAndStoreCloseWhenEarlierCleanupThrowsSneakyCheckedException() {
+    @ParameterizedTest
+    @ValueSource(booleans = { false, true })
+    void closeRunsDeallocateAndStoreCloseWhenEarlierCleanupThrowsUndeclaredCheckedException(final boolean failInDeallocate) {
         final AtomicBoolean deallocated = new AtomicBoolean();
         final AtomicBoolean storeClosed = new AtomicBoolean();
-        final java.io.IOException sneaky = new java.io.IOException("sneaky checked failure");
+        final IOException undeclared = new IOException("undeclared checked failure");
         final OffHeapStore<Object> store = new OffHeapStore<>() {
             @Override
             public byte[] get(final Object key) {
@@ -279,7 +282,9 @@ class OffHeapCacheCloseFailureTest {
 
             @Override
             public boolean remove(final Object key) {
-                sneakyThrow(sneaky);
+                if (!failInDeallocate) {
+                    sneakyThrow(undeclared);
+                }
                 return false;
             }
 
@@ -290,8 +295,8 @@ class OffHeapCacheCloseFailureTest {
         };
 
         final AbstractOffHeapCache<Object, byte[]> cache = new AbstractOffHeapCache<>(1, AbstractOffHeapCache.DEFAULT_MAX_BLOCK_SIZE, 0, 60_000L, 60_000L,
-                AbstractOffHeapCache.DEFAULT_VACATING_FACTOR, null, null, store, false, null, (k, v, s) -> 2,
-                com.landawn.abacus.logging.LoggerFactory.getLogger(AbstractOffHeapCacheTest.class)) {
+                AbstractOffHeapCache.DEFAULT_VACATING_FACTOR, null, null, store, false, null, failInDeallocate ? null : (k, v, s) -> 2,
+                LoggerFactory.getLogger(OffHeapCacheCloseFailureTest.class)) {
             @Override
             protected long allocate(final long capacityInBytes) {
                 return 0L;
@@ -300,6 +305,9 @@ class OffHeapCacheCloseFailureTest {
             @Override
             protected void deallocate() {
                 deallocated.set(true);
+                if (failInDeallocate) {
+                    sneakyThrow(undeclared);
+                }
             }
 
             @Override
@@ -311,60 +319,21 @@ class OffHeapCacheCloseFailureTest {
             }
         };
 
-        assertTrue(cache.put("k", new byte[] { 1, 2, 3 }));
-        // free() logs checked Exception from store.remove; trigger a sneaky-thrown checked exception from deallocate instead
-        // and verify store.close() still runs and the checked exception propagates intact.
-        cache.close();
-        assertTrue(deallocated.get());
-        assertTrue(storeClosed.get());
-
-        final AtomicBoolean storeClosedOnSneakyDeallocate = new AtomicBoolean();
-        final OffHeapStore<Object> store2 = new OffHeapStore<>() {
-            @Override
-            public byte[] get(final Object key) {
-                return null;
+        try {
+            if (failInDeallocate) {
+                final Throwable thrown = assertThrows(IOException.class, cache::close);
+                assertSame(undeclared, thrown);
+                assertTrue(storeClosed.get(), "offHeapStore.close() must still run after an undeclared checked exception from deallocate()");
+            } else {
+                assertTrue(cache.put("k", new byte[] { 1, 2, 3 }));
+                // free() logs checked Exception from store.remove while deallocate() and store.close() still run.
+                cache.close();
+                assertTrue(deallocated.get());
+                assertTrue(storeClosed.get());
             }
-
-            @Override
-            public boolean put(final Object key, final byte[] value) {
-                return true;
-            }
-
-            @Override
-            public boolean remove(final Object key) {
-                return false;
-            }
-
-            @Override
-            public void close() {
-                storeClosedOnSneakyDeallocate.set(true);
-            }
-        };
-        final AbstractOffHeapCache<Object, byte[]> cache2 = new AbstractOffHeapCache<>(1, AbstractOffHeapCache.DEFAULT_MAX_BLOCK_SIZE, 0, 60_000L, 60_000L,
-                AbstractOffHeapCache.DEFAULT_VACATING_FACTOR, null, null, store2, false, null, null,
-                com.landawn.abacus.logging.LoggerFactory.getLogger(AbstractOffHeapCacheTest.class)) {
-            @Override
-            protected long allocate(final long capacityInBytes) {
-                return 0L;
-            }
-
-            @Override
-            protected void deallocate() {
-                sneakyThrow(sneaky);
-            }
-
-            @Override
-            protected void copyToMemory(final long startPtr, final byte[] srcBytes, final int srcOffset, final int len) {
-            }
-
-            @Override
-            protected void copyFromMemory(final long startPtr, final byte[] bytes, final int destOffset, final int len) {
-            }
-        };
-
-        final Throwable thrown = assertThrows(java.io.IOException.class, cache2::close);
-        assertSame(sneaky, thrown);
-        assertTrue(storeClosedOnSneakyDeallocate.get(), "offHeapStore.close() must still run after a sneaky checked exception from deallocate()");
+        } finally {
+            cache.close();
+        }
     }
 
     // Orphaned keys and suppressed failures

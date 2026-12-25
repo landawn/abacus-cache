@@ -20,14 +20,16 @@ import java.net.URL;
 import java.net.URLClassLoader;
 import java.nio.file.Files;
 import java.nio.file.Path;
+import java.time.Duration;
 import java.util.List;
+import java.util.Locale;
+import java.util.Set;
 import java.util.concurrent.atomic.AtomicReference;
-import java.util.function.IntFunction;
-import java.util.function.Supplier;
 import java.util.stream.Stream;
 
 import javax.tools.ToolProvider;
 
+import org.apache.commons.pool2.impl.GenericObjectPoolConfig;
 import org.junit.jupiter.api.Nested;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
@@ -37,20 +39,26 @@ import org.junit.jupiter.params.provider.CsvSource;
 import org.junit.jupiter.params.provider.MethodSource;
 import org.junit.jupiter.params.provider.NullAndEmptySource;
 import org.junit.jupiter.params.provider.ValueSource;
+import org.mockito.ArgumentCaptor;
 import org.mockito.MockedConstruction;
 import org.mockito.MockedStatic;
 import org.mockito.Mockito;
 
+import com.github.benmanes.caffeine.cache.Caffeine;
 import com.landawn.abacus.pool.KeyedObjectPool;
 import com.landawn.abacus.pool.PoolFactory;
 import com.landawn.abacus.pool.PoolableAdapter;
-import com.landawn.abacus.util.Suppliers;
+import com.landawn.abacus.util.ContinuableFuture;
+import com.landawn.abacus.util.Properties;
 import com.landawn.abacus.util.TypeAttrParser;
+import com.landawn.abacus.util.u.Optional;
 
 import net.spy.memcached.MemcachedClient;
+import redis.clients.jedis.Connection;
 import redis.clients.jedis.RedisClient;
 import redis.clients.jedis.RedisClusterClient;
 import redis.clients.jedis.providers.ClusterConnectionProvider;
+import redis.clients.jedis.providers.PooledConnectionProvider;
 
 class CacheFactoryTest {
 
@@ -105,10 +113,7 @@ class CacheFactoryTest {
 
         @Test
         void createLocalCacheWithPoolAndExplicitLimitsRoundTripsValues() {
-            // Use IntFunctions to create the capacity supplier indirectly.
-            final IntFunction<KeyedObjectPool<String, PoolableAdapter<String>>> poolFactory = cap -> PoolFactory.createKeyedObjectPool(cap, 0);
-            final KeyedObjectPool<String, PoolableAdapter<String>> pool = poolFactory.apply(64);
-
+            final KeyedObjectPool<String, PoolableAdapter<String>> pool = PoolFactory.createKeyedObjectPool(64, 0);
             final LocalCache<String, String> cache = CacheFactory.createLocalCache(pool, 60000L, 30000L);
 
             try {
@@ -127,26 +132,20 @@ class CacheFactoryTest {
 
         // createOffHeapCache and createForeignMemoryOffHeapCache
 
-        /** Factory smoke test: the createOffHeapCache delegation produces a working cache. */
-        @Test
-        void createOffHeapCacheWithCapacityOnlyRoundTripsBytes() {
-            final OffHeapCache<String, byte[]> cache = CacheFactory.createOffHeapCache(1);
-            try {
-                assertTrue(cache.put("k", new byte[] { 1, 2 }));
-                assertArrayEquals(new byte[] { 1, 2 }, cache.getOrNull("k"));
-            } finally {
-                cache.close();
-            }
-        }
-
         @ParameterizedTest
-        @ValueSource(booleans = { false, true })
-        void offHeapFactoryOverloadsCreateUsableCaches(final boolean customLifetimes) {
-            final OffHeapCache<String, byte[]> cache = customLifetimes ? CacheFactory.createOffHeapCache(1, 0, 60_000, 30_000)
-                    : CacheFactory.createOffHeapCache(1, 0);
+        @ValueSource(ints = { 1, 2, 4 })
+        void offHeapFactoryOverloadsCreateUsableCaches(final int arguments) {
+            final OffHeapCache<String, byte[]> cache = switch (arguments) {
+                case 1 -> CacheFactory.createOffHeapCache(1);
+                case 2 -> CacheFactory.createOffHeapCache(1, 0);
+                default -> CacheFactory.createOffHeapCache(1, 0, 60_000, 30_000);
+            };
             try {
-                assertTrue(cache.put("key", new byte[] { 1, 2, 3 }));
-                assertArrayEquals(new byte[] { 1, 2, 3 }, cache.getOrNull("key"));
+                assertEquals(arguments == 4 ? 60_000 : Cache.DEFAULT_LIVE_TIME, cache.defaultLiveTime);
+                assertEquals(arguments == 4 ? 30_000 : Cache.DEFAULT_MAX_IDLE_TIME, cache.defaultMaxIdleTime);
+                final byte[] data = { 1, 2, 3 };
+                assertTrue(cache.put("key", data));
+                assertArrayEquals(data, cache.getOrNull("key"));
             } finally {
                 cache.close();
             }
@@ -191,8 +190,7 @@ class CacheFactoryTest {
         /** Factory smoke test: the createCaffeineCache delegation wraps the supplied Caffeine cache. */
         @Test
         void createCaffeineCacheStoresAndReadsAValue() {
-            final CaffeineCache<String, String> cache = CacheFactory
-                    .createCaffeineCache(com.github.benmanes.caffeine.cache.Caffeine.newBuilder().maximumSize(10).build());
+            final CaffeineCache<String, String> cache = CacheFactory.createCaffeineCache(Caffeine.newBuilder().maximumSize(10).build());
 
             try {
                 assertTrue(cache.put("k", "v"));
@@ -229,11 +227,13 @@ class CacheFactoryTest {
         @Test
         void createDistributedCacheAcceptsOnlyAClient() {
             try (MockedConstruction<MemcachedClient> ctorIntercept = Mockito.mockConstruction(MemcachedClient.class)) {
-                final Supplier<DistributedCacheClient<Object>> supplier = Suppliers.of(() -> new SpyMemcached<>("localhost:11211"));
-                final DistributedCacheClient<Object> dcc = supplier.get();
+                final DistributedCacheClient<Object> dcc = new SpyMemcached<>("localhost:11211");
                 final DistributedCache<String, Object> dc = CacheFactory.createDistributedCache(dcc);
-                assertNotNull(dc);
-                dc.close();
+                try {
+                    assertNotNull(dc);
+                } finally {
+                    dc.close();
+                }
             }
         }
 
@@ -242,8 +242,11 @@ class CacheFactoryTest {
             try (MockedConstruction<MemcachedClient> ctorIntercept = Mockito.mockConstruction(MemcachedClient.class)) {
                 final SpyMemcached<Object> dcc = new SpyMemcached<>("localhost:11211");
                 final DistributedCache<String, Object> dc = CacheFactory.createDistributedCache(dcc, "myapp:");
-                assertNotNull(dc);
-                dc.close();
+                try {
+                    assertNotNull(dc);
+                } finally {
+                    dc.close();
+                }
             }
         }
 
@@ -268,8 +271,11 @@ class CacheFactoryTest {
             try (MockedConstruction<MemcachedClient> ctorIntercept = Mockito.mockConstruction(MemcachedClient.class)) {
                 final SpyMemcached<Object> dcc = new SpyMemcached<>("localhost:11211");
                 final DistributedCache<String, Object> dc = CacheFactory.createDistributedCache(dcc, "p:", 50, 2000);
-                assertNotNull(dc);
-                dc.close();
+                try {
+                    assertNotNull(dc);
+                } finally {
+                    dc.close();
+                }
             }
         }
 
@@ -565,7 +571,8 @@ class CacheFactoryTest {
 
         @Test
         void createsDistributedCacheFromARedisServer() {
-            try (MockedConstruction<RedisClient> ctorIntercept = Mockito.mockConstruction(RedisClient.class)) {
+            try (MockedConstruction<PooledConnectionProvider> providerIntercept = Mockito.mockConstruction(PooledConnectionProvider.class);
+                 MockedConstruction<RedisClient> ctorIntercept = Mockito.mockConstruction(RedisClient.class)) {
                 final Cache<String, Object> cache = CacheFactory.createCache("Redis(localhost:6379)");
                 try {
                     assertNotNull(cache);
@@ -579,7 +586,8 @@ class CacheFactoryTest {
         @ParameterizedTest
         @ValueSource(strings = { "Redis(localhost:6379,prefix:)", "Redis(localhost:6379,prefix:,5000)" })
         void createsRedisWithPrefixAndOptionalTimeout(final String spec) {
-            try (MockedConstruction<RedisClient> ctorIntercept = Mockito.mockConstruction(RedisClient.class)) {
+            try (MockedConstruction<PooledConnectionProvider> providerIntercept = Mockito.mockConstruction(PooledConnectionProvider.class);
+                 MockedConstruction<RedisClient> ctorIntercept = Mockito.mockConstruction(RedisClient.class)) {
                 final Cache<String, Object> cache = CacheFactory.createCache(spec);
                 try {
                     assertNotNull(cache);
@@ -591,18 +599,30 @@ class CacheFactoryTest {
 
         /** Same all-digit rule for the standalone Redis two-parameter form. */
         @Test
+        @SuppressWarnings("unchecked")
         void createCacheRedisTwoParamAllDigitSecondParameterIsTimeout() throws ReflectiveOperationException {
-            final Cache<String, Object> cache = CacheFactory.createCache("Redis(localhost:6379,5000)");
-            try {
-                assertEquals("localhost:6379", distributedClient(cache).serverUrl());
+            final RedisClient mockClient = Mockito.mock(RedisClient.class);
+            final RedisClient.Builder builder = Mockito.mock(RedisClient.Builder.class, Mockito.RETURNS_SELF);
+            Mockito.when(builder.build()).thenReturn(mockClient);
 
-                assertEquals("", keyPrefix(cache), "the all-digit token must configure the timeout, not the key prefix");
-            } finally {
-                cache.close();
+            try (MockedStatic<RedisClient> factory = Mockito.mockStatic(RedisClient.class)) {
+                factory.when(RedisClient::builder).thenReturn(builder);
+                final Cache<String, Object> cache = CacheFactory.createCache("Redis(localhost:6379,5000)");
+                try {
+                    assertEquals("localhost:6379", distributedClient(cache).serverUrl());
+                    assertEquals("", keyPrefix(cache), "the all-digit token must configure the timeout, not the key prefix");
+
+                    final ArgumentCaptor<GenericObjectPoolConfig<Connection>> poolConfig = ArgumentCaptor.forClass(GenericObjectPoolConfig.class);
+                    Mockito.verify(builder).poolConfig(poolConfig.capture());
+                    assertEquals(Duration.ofMillis(5000), poolConfig.getValue().getMaxWaitDuration());
+                } finally {
+                    cache.close();
+                }
+
+                // A non-positive all-digit token is a timeout and is rejected as such, not bound as a prefix.
+                assertThrows(IllegalArgumentException.class, () -> CacheFactory.createCache("Redis(localhost:6379,-5000)"));
+                Mockito.verify(builder).build();
             }
-
-            // A non-positive all-digit token is a timeout and is rejected as such, not bound as a prefix.
-            assertThrows(IllegalArgumentException.class, () -> CacheFactory.createCache("Redis(localhost:6379,-5000)"));
         }
     }
 
@@ -657,24 +677,6 @@ class CacheFactoryTest {
             }
         }
 
-        /**
-         * Regression: a later Redis Cluster seed may be an ordinary alphabetic DNS hostname. The
-         * parser previously required a dot, digit, {@code localhost}, or bracketed IPv6 address in
-         * later seed tokens, so {@code primary:6379} was silently treated as the cache key prefix.
-         */
-        @Test
-        void createCacheRedisClusterWithAlphabeticSeedHostname() throws ReflectiveOperationException {
-            try (MockedConstruction<ClusterConnectionProvider> providerIntercept = Mockito.mockConstruction(ClusterConnectionProvider.class);
-                 MockedConstruction<RedisClusterClient> clientIntercept = Mockito.mockConstruction(RedisClusterClient.class)) {
-                final Cache<String, Object> cache = CacheFactory.createCache("RedisCluster(10.0.0.1:7000,primary:6379)");
-                try {
-                    assertEquals("10.0.0.1:7000,primary:6379", distributedClient(cache).serverUrl());
-                } finally {
-                    cache.close();
-                }
-            }
-        }
-
         @ParameterizedTest
         @ValueSource(strings = { "RedisCluster(10.0.0.1:7000,10.0.0.2:7000)", "RedisCluster(10.0.0.1:7000,10.0.0.2:7000,prefix:,5000)" })
         void passesAllSeedNodesToTheClusterClient(final String spec) throws ReflectiveOperationException {
@@ -692,11 +694,13 @@ class CacheFactoryTest {
         }
 
         @ParameterizedTest
-        @CsvSource(delimiter = '|', value = { "RedisCluster(10.0.0.1:7000,primary:6379,prefix:) | 10.0.0.1:7000,primary:6379 | prefix:",
+        @CsvSource(delimiter = '|', value = { "RedisCluster(10.0.0.1:7000,primary:6379) | 10.0.0.1:7000,primary:6379 | ''",
+                "RedisCluster(10.0.0.1:7000,primary:6379,prefix:) | 10.0.0.1:7000,primary:6379 | prefix:",
                 "RedisCluster(10.0.0.1:7000,primary:6379,123prefix) | 10.0.0.1:7000,primary:6379 | 123prefix",
                 "RedisCluster(10.0.0.1:7000, [app]:1, 3000) | 10.0.0.1:7000 | [app]:1",
                 "RedisCluster(10.0.0.1:7000, [dead:beef]:1, 3000) | 10.0.0.1:7000 | [dead:beef]:1",
                 "RedisCluster(10.0.0.1:7000, [fe80::1%eth0]:7000, prefix:) | 10.0.0.1:7000,[fe80::1%eth0]:7000 | prefix:",
+                "RedisCluster(127.0.0.1:7000,[2001:db8::7]:7001,ns:) | 127.0.0.1:7000,[2001:db8::7]:7001 | ns:",
                 "RedisCluster(127.0.0.1:7000,[a:b:c]:7001) | 127.0.0.1:7000 | [a:b:c]:7001",
                 "RedisCluster(127.0.0.1:7000,[::ffff:000000000000001.2.3.4]:7001) | 127.0.0.1:7000 | [::ffff:000000000000001.2.3.4]:7001" })
         void separatesHostnamesAndCompleteIpv6SeedsFromKeyPrefixes(final String spec, final String seeds, final String prefix)
@@ -709,19 +713,6 @@ class CacheFactoryTest {
                     assertEquals(prefix, keyPrefix(cache));
                 } finally {
                     cache.close();
-                }
-            }
-        }
-
-        @Test
-        void recognizesACompleteCompressedIpv6Seed() throws ReflectiveOperationException {
-            try (MockedConstruction<ClusterConnectionProvider> providerIntercept = Mockito.mockConstruction(ClusterConnectionProvider.class);
-                 MockedConstruction<RedisClusterClient> clientIntercept = Mockito.mockConstruction(RedisClusterClient.class)) {
-                final Cache<String, Object> seeds = CacheFactory.createCache("RedisCluster(127.0.0.1:7000,[2001:db8::7]:7001,ns:)");
-                try {
-                    assertEquals("127.0.0.1:7000,[2001:db8::7]:7001", distributedClient(seeds).serverUrl());
-                } finally {
-                    seeds.close();
                 }
             }
         }
@@ -1089,7 +1080,7 @@ class CacheFactoryTest {
          */
         @Test
         void createCacheWrongCaseCustomClassNameIsReportedAsNotFound() {
-            final String wrongCaseTopLevel = DummyProviderCache.class.getName().toLowerCase(java.util.Locale.ROOT);
+            final String wrongCaseTopLevel = DummyProviderCache.class.getName().toLowerCase(Locale.ROOT);
             final String wrongCaseNested = CacheFactoryTest.class.getName() + ".nestedProviderCache";
 
             for (final String className : new String[] { wrongCaseTopLevel, wrongCaseNested }) {
@@ -1628,8 +1619,8 @@ class CacheFactoryTest {
         INSTANCE;
 
         @Override
-        public com.landawn.abacus.util.u.Optional<Object> get(final String key) {
-            return com.landawn.abacus.util.u.Optional.empty();
+        public Optional<Object> get(final String key) {
+            return Optional.empty();
         }
 
         @Override
@@ -1657,38 +1648,38 @@ class CacheFactoryTest {
         }
 
         @Override
-        public com.landawn.abacus.util.ContinuableFuture<com.landawn.abacus.util.u.Optional<Object>> asyncGet(final String key) {
+        public ContinuableFuture<Optional<Object>> asyncGet(final String key) {
             throw new UnsupportedOperationException();
         }
 
         @Override
-        public com.landawn.abacus.util.ContinuableFuture<Object> asyncGetOrNull(final String key) {
+        public ContinuableFuture<Object> asyncGetOrNull(final String key) {
             throw new UnsupportedOperationException();
         }
 
         @Override
-        public com.landawn.abacus.util.ContinuableFuture<Boolean> asyncPut(final String key, final Object value) {
+        public ContinuableFuture<Boolean> asyncPut(final String key, final Object value) {
             throw new UnsupportedOperationException();
         }
 
         @Override
-        public com.landawn.abacus.util.ContinuableFuture<Boolean> asyncPut(final String key, final Object value, final long liveTime, final long maxIdleTime) {
+        public ContinuableFuture<Boolean> asyncPut(final String key, final Object value, final long liveTime, final long maxIdleTime) {
             throw new UnsupportedOperationException();
         }
 
         @Override
-        public com.landawn.abacus.util.ContinuableFuture<Void> asyncRemove(final String key) {
+        public ContinuableFuture<Void> asyncRemove(final String key) {
             throw new UnsupportedOperationException();
         }
 
         @Override
-        public com.landawn.abacus.util.ContinuableFuture<Boolean> asyncContainsKey(final String key) {
+        public ContinuableFuture<Boolean> asyncContainsKey(final String key) {
             throw new UnsupportedOperationException();
         }
 
         @Override
-        public java.util.Set<String> keySet() {
-            return java.util.Set.of();
+        public Set<String> keySet() {
+            return Set.of();
         }
 
         @Override
@@ -1710,8 +1701,8 @@ class CacheFactoryTest {
         }
 
         @Override
-        public com.landawn.abacus.util.Properties<String, Object> getProperties() {
-            return new com.landawn.abacus.util.Properties<>();
+        public Properties<String, Object> getProperties() {
+            return new Properties<>();
         }
 
         @Override

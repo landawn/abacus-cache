@@ -66,7 +66,8 @@ class CacheWorkerPoolContractTest {
                     .group(temporary)
                     .priority(Thread.MIN_PRIORITY)
                     .start(() -> first.set(pool.submit(Thread::currentThread)));
-            submitter.join();
+            submitter.join(5_000L);
+            assertFalse(submitter.isAlive());
             final Thread original = first.get().get(5, TimeUnit.SECONDS);
             final Future<Thread> second = pool.submit(() -> {
                 started.countDown();

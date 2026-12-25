@@ -4,6 +4,7 @@
 
 package com.landawn.abacus.cache;
 
+import static com.landawn.abacus.TestSupport.awaitCondition;
 import static com.landawn.abacus.cache.CacheAdapterFixtures.newCaffeineCache;
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
@@ -17,7 +18,12 @@ import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.never;
 import static org.mockito.Mockito.verify;
 
+import java.lang.reflect.Field;
+import java.util.Collections;
+import java.util.IdentityHashMap;
+import java.util.LinkedHashMap;
 import java.util.Map;
+import java.util.Optional;
 import java.util.Set;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.ConcurrentHashMap;
@@ -30,14 +36,20 @@ import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicLong;
 import java.util.concurrent.atomic.AtomicReference;
+import java.util.concurrent.atomic.LongAdder;
+import java.util.function.Function;
 
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.CsvSource;
 import org.junit.jupiter.params.provider.ValueSource;
+import org.mockito.ArgumentMatchers;
 import org.mockito.Mockito;
+import org.mockito.stubbing.Answer;
 
 import com.github.benmanes.caffeine.cache.Caffeine;
+import com.github.benmanes.caffeine.cache.LoadingCache;
+import com.github.benmanes.caffeine.cache.Policy;
 
 class CaffeineCacheTest {
 
@@ -102,7 +114,7 @@ class CaffeineCacheTest {
     @Test
     void getOrNullAndContainsKeyNeverLoadThroughLoadingCache() {
         final AtomicInteger loads = new AtomicInteger();
-        final com.github.benmanes.caffeine.cache.LoadingCache<String, String> delegate = Caffeine.newBuilder().recordStats().build(key -> {
+        final LoadingCache<String, String> delegate = Caffeine.newBuilder().recordStats().build(key -> {
             loads.incrementAndGet();
             return "loaded-" + key;
         });
@@ -153,22 +165,6 @@ class CaffeineCacheTest {
         try {
             assertTrue(cache.put("k", "v", 0, 0));
             assertEquals("v", cache.getOrNull("k"));
-        } finally {
-            cache.close();
-        }
-    }
-
-    /**
-     * Null values are now rejected up-front with {@link IllegalArgumentException} (consistent with the
-     * null-key contract), rather than surfacing as an unrelated {@code NullPointerException} from the
-     * underlying Caffeine cache.
-     */
-    @Test
-    void putRejectsANullValue() {
-        final CaffeineCache<String, String> cache = newCaffeineCache();
-
-        try {
-            assertThrows(IllegalArgumentException.class, () -> cache.put("k", null, 0, 0));
         } finally {
             cache.close();
         }
@@ -258,7 +254,7 @@ class CaffeineCacheTest {
     @ParameterizedTest(name = "replaced directly = {0}")
     @ValueSource(booleans = { false, true })
     void putRacingCloseCleanupRecordsNoLoadStatsOnRealCaffeine(final boolean directWriteReplacesLateWrite) throws Exception {
-        final com.github.benmanes.caffeine.cache.Cache<String, String> real = com.github.benmanes.caffeine.cache.Caffeine.newBuilder().recordStats().build();
+        final com.github.benmanes.caffeine.cache.Cache<String, String> real = Caffeine.newBuilder().recordStats().build();
         final CountDownLatch putStarted = new CountDownLatch(1);
         final CountDownLatch allowPutToFinish = new CountDownLatch(1);
 
@@ -436,28 +432,6 @@ class CaffeineCacheTest {
         }
     }
 
-    // putIfAbsent
-
-    @Test
-    void putIfAbsentOnAnExistingEntryExtendsIdleTimeWithoutCountingAHitOrWrite() {
-        final AtomicLong nanos = new AtomicLong(TimeUnit.HOURS.toNanos(1));
-        final CaffeineCache<String, String> cache = new CaffeineCache<>(
-                Caffeine.newBuilder().ticker(nanos::get).executor(Runnable::run).expireAfterAccess(10, TimeUnit.SECONDS).recordStats().build());
-        try {
-            assertNull(cache.putIfAbsent("key", "original"));
-            nanos.addAndGet(TimeUnit.SECONDS.toNanos(6));
-            assertEquals("original", cache.putIfAbsent("key", "candidate"));
-            nanos.addAndGet(TimeUnit.SECONDS.toNanos(6));
-            assertTrue(cache.containsKey("key"));
-            assertEquals(0, cache.stats().getCount());
-            assertEquals(1, cache.stats().putCount());
-            nanos.addAndGet(TimeUnit.SECONDS.toNanos(5));
-            assertFalse(cache.containsKey("key"));
-        } finally {
-            cache.close();
-        }
-    }
-
     // remove
 
     @SuppressWarnings("unchecked")
@@ -554,7 +528,27 @@ class CaffeineCacheTest {
         }
     }
 
-    // Conditional removal, replacement and insertion
+    // Conditional insertion, removal and replacement
+
+    @Test
+    void putIfAbsentOnAnExistingEntryExtendsIdleTimeWithoutCountingAHitOrWrite() {
+        final AtomicLong nanos = new AtomicLong(TimeUnit.HOURS.toNanos(1));
+        final CaffeineCache<String, String> cache = new CaffeineCache<>(
+                Caffeine.newBuilder().ticker(nanos::get).executor(Runnable::run).expireAfterAccess(10, TimeUnit.SECONDS).recordStats().build());
+        try {
+            assertNull(cache.putIfAbsent("key", "original"));
+            nanos.addAndGet(TimeUnit.SECONDS.toNanos(6));
+            assertEquals("original", cache.putIfAbsent("key", "candidate"));
+            nanos.addAndGet(TimeUnit.SECONDS.toNanos(6));
+            assertTrue(cache.containsKey("key"));
+            assertEquals(0, cache.stats().getCount());
+            assertEquals(1, cache.stats().putCount());
+            nanos.addAndGet(TimeUnit.SECONDS.toNanos(5));
+            assertFalse(cache.containsKey("key"));
+        } finally {
+            cache.close();
+        }
+    }
 
     @ParameterizedTest(name = "{0} on {1}")
     @CsvSource({ "putIfAbsent, k1", "replace, k2", "compareAndReplace, k3" })
@@ -606,7 +600,7 @@ class CaffeineCacheTest {
         Mockito.when(delegate.asMap()).thenReturn(map);
         stubQuietProbe(delegate, map);
         final IllegalStateException failure = new IllegalStateException("post-write failure");
-        final org.mockito.stubbing.Answer<Object> publishAndFail = _ -> {
+        final Answer<Object> publishAndFail = _ -> {
             cache.close();
             map.put("k", "late");
             throw failure;
@@ -684,7 +678,7 @@ class CaffeineCacheTest {
         try {
             final String first = new String("key");
             final String second = new String("key");
-            final Set<String> keys = java.util.Collections.newSetFromMap(new java.util.IdentityHashMap<>());
+            final Set<String> keys = Collections.newSetFromMap(new IdentityHashMap<>());
             keys.add(first);
             keys.add(second);
             cache.put(first, "one");
@@ -717,7 +711,7 @@ class CaffeineCacheTest {
                 .build();
         final CaffeineCache<String, String> cache = new CaffeineCache<>(delegate);
         try {
-            final Map<String, String> ordered = new java.util.LinkedHashMap<>();
+            final Map<String, String> ordered = new LinkedHashMap<>();
             ordered.put("k1", "v1");
             ordered.put("k2", "v2");
 
@@ -734,7 +728,7 @@ class CaffeineCacheTest {
     void putAllPrevalidationRejectsLaterNullKeyOrValueWithoutWritingEarlierEntries() {
         final CaffeineCache<String, String> cache = newCaffeineCache();
         try {
-            final Map<String, String> laterNullKey = new java.util.LinkedHashMap<>();
+            final Map<String, String> laterNullKey = new LinkedHashMap<>();
             laterNullKey.put("k1", "v1");
             laterNullKey.put(null, "v2");
             assertThrows(IllegalArgumentException.class, () -> cache.putAll(laterNullKey));
@@ -742,7 +736,7 @@ class CaffeineCacheTest {
             assertEquals(0, cache.size());
             assertEquals(0L, cache.stats().putCount());
 
-            final Map<String, String> laterNullValue = new java.util.LinkedHashMap<>();
+            final Map<String, String> laterNullValue = new LinkedHashMap<>();
             laterNullValue.put("k1", "v1");
             laterNullValue.put("k2", null);
             assertThrows(IllegalArgumentException.class, () -> cache.putAll(laterNullValue));
@@ -760,7 +754,7 @@ class CaffeineCacheTest {
         final com.github.benmanes.caffeine.cache.Cache<String, String> real = Caffeine.newBuilder().build();
         final var delegate = Mockito.spy(real);
         final CaffeineCache<String, String> cache = new CaffeineCache<>(delegate, true);
-        final Map<String, String> batch = new java.util.LinkedHashMap<>();
+        final Map<String, String> batch = new LinkedHashMap<>();
         batch.put("first", "shared");
         batch.put("second", "late");
         batch.put("third", "skipped");
@@ -792,7 +786,7 @@ class CaffeineCacheTest {
     void putAllStopsIfAnOwnedDelegateIsDetachedDuringSourceTraversal() {
         final com.github.benmanes.caffeine.cache.Cache<String, String> delegate = Caffeine.newBuilder().build();
         final CaffeineCache<String, String> cache = new CaffeineCache<>(delegate, true);
-        final Map<String, String> batch = new java.util.LinkedHashMap<>() {
+        final Map<String, String> batch = new LinkedHashMap<>() {
             @Override
             public Set<Map.Entry<String, String>> entrySet() {
                 cache.close();
@@ -810,7 +804,7 @@ class CaffeineCacheTest {
         final com.github.benmanes.caffeine.cache.Cache<String, String> real = Caffeine.newBuilder().build();
         final com.github.benmanes.caffeine.cache.Cache<String, String> delegate = Mockito.spy(real);
         final CaffeineCache<String, String> cache = new CaffeineCache<>(delegate, true);
-        final Map<String, String> batch = new java.util.LinkedHashMap<>();
+        final Map<String, String> batch = new LinkedHashMap<>();
         batch.put("k4", "v4");
         batch.put("k5", "v5");
         doAnswer(inv -> {
@@ -867,11 +861,12 @@ class CaffeineCacheTest {
         }
     }
 
-    @Test
-    void sizeAndStatisticsSaturateAtThePublicIntegerLimit() {
+    @ParameterizedTest
+    @ValueSource(longs = { 3_000_000_000L, Long.MAX_VALUE })
+    void sizeAndStatisticsSaturateAtThePublicIntegerLimit(final long maximumSize) {
         final com.github.benmanes.caffeine.cache.Cache<String, String> delegate = Mockito
-                .spy(Caffeine.newBuilder().maximumSize(Long.MAX_VALUE).<String, String> build());
-        Mockito.doReturn(Long.MAX_VALUE).when(delegate).estimatedSize();
+                .spy(Caffeine.newBuilder().maximumSize(maximumSize).<String, String> build());
+        Mockito.doReturn(maximumSize).when(delegate).estimatedSize();
         final CaffeineCache<String, String> cache = new CaffeineCache<>(delegate);
         try {
             assertEquals(Integer.MAX_VALUE, cache.size());
@@ -948,57 +943,6 @@ class CaffeineCacheTest {
         }
     }
 
-    @SuppressWarnings("unchecked")
-    @Test
-    void closeRacingInFlightClearDoesNotWaitAndReentrantCloseIsNoOp() throws InterruptedException {
-        final com.github.benmanes.caffeine.cache.Cache<String, String> delegate = mock(com.github.benmanes.caffeine.cache.Cache.class);
-        final AtomicInteger invalidateAllCalls = new AtomicInteger();
-        final AtomicReference<CaffeineCache<String, String>> cacheRef = new AtomicReference<>();
-        final CountDownLatch outerClearEnteredDelegate = new CountDownLatch(1);
-        final CountDownLatch allowReentrantClose = new CountDownLatch(1);
-        final CountDownLatch reentrantCloseReturned = new CountDownLatch(1);
-
-        doAnswer(invocation -> {
-            if (invalidateAllCalls.incrementAndGet() == 1) {
-                outerClearEnteredDelegate.countDown();
-                assertTrue(allowReentrantClose.await(5, TimeUnit.SECONDS));
-                cacheRef.get().close();
-                reentrantCloseReturned.countDown();
-            }
-
-            return null;
-        }).when(delegate).invalidateAll();
-
-        final CaffeineCache<String, String> cache = new CaffeineCache<>(delegate, true);
-        cacheRef.set(cache);
-        final Thread clearThread = new Thread(cache::clear);
-        final Thread competingCloseThread = new Thread(cache::close);
-        // Daemon threads let a locking regression fail instead of hanging the whole test fork.
-        clearThread.setDaemon(true);
-        competingCloseThread.setDaemon(true);
-
-        clearThread.start();
-        assertTrue(outerClearEnteredDelegate.await(5, TimeUnit.SECONDS));
-        // The competing close is the FIRST close: it wins the state transition while the clear is
-        // still inside the delegate. The close later issued from that delegate callback is the
-        // repeated one and must return without invalidating again.
-        competingCloseThread.start();
-
-        competingCloseThread.join(5_000L);
-        assertFalse(competingCloseThread.isAlive(), "close is a state transition, not a wait for an admitted clear");
-        assertTrue(cache.isClosed());
-
-        allowReentrantClose.countDown();
-        assertTrue(reentrantCloseReturned.await(5, TimeUnit.SECONDS), "delegate callback must be able to reenter close without lock inversion");
-
-        clearThread.join(5_000L);
-        competingCloseThread.join(5_000L);
-        assertFalse(clearThread.isAlive());
-        assertFalse(competingCloseThread.isAlive());
-        assertTrue(cache.isClosed());
-        assertEquals(2, invalidateAllCalls.get(), "only the outer clear and the first close invalidate; the reentrant close is a no-op");
-    }
-
     // close and isClosed
 
     @Test
@@ -1053,9 +997,67 @@ class CaffeineCacheTest {
         assertThrows(IllegalStateException.class, () -> cache.putAll(Map.of("k", "v")));
         assertThrows(IllegalStateException.class, () -> cache.removeAll(Set.of("k")));
 
-        final java.lang.reflect.Field field = CaffeineCache.class.getDeclaredField("cacheImpl");
+        final Field field = CaffeineCache.class.getDeclaredField("cacheImpl");
         field.setAccessible(true);
         assertNull(field.get(cache), "close() must release its strong reference to the underlying Caffeine cache");
+    }
+
+    @SuppressWarnings("unchecked")
+    @Test
+    void closeRacingInFlightClearDoesNotWaitAndReentrantCloseIsNoOp() throws InterruptedException {
+        final com.github.benmanes.caffeine.cache.Cache<String, String> delegate = mock(com.github.benmanes.caffeine.cache.Cache.class);
+        final AtomicInteger invalidateAllCalls = new AtomicInteger();
+        final AtomicReference<CaffeineCache<String, String>> cacheRef = new AtomicReference<>();
+        final CountDownLatch outerClearEnteredDelegate = new CountDownLatch(1);
+        final CountDownLatch allowReentrantClose = new CountDownLatch(1);
+        final CountDownLatch reentrantCloseReturned = new CountDownLatch(1);
+
+        doAnswer(invocation -> {
+            if (invalidateAllCalls.incrementAndGet() == 1) {
+                outerClearEnteredDelegate.countDown();
+                assertTrue(allowReentrantClose.await(5, TimeUnit.SECONDS));
+                cacheRef.get().close();
+                reentrantCloseReturned.countDown();
+            }
+
+            return null;
+        }).when(delegate).invalidateAll();
+
+        final CaffeineCache<String, String> cache = new CaffeineCache<>(delegate, true);
+        cacheRef.set(cache);
+        final Thread clearThread = new Thread(cache::clear);
+        final Thread competingCloseThread = new Thread(cache::close);
+        // Daemon threads let a locking regression fail instead of hanging the whole test fork.
+        clearThread.setDaemon(true);
+        competingCloseThread.setDaemon(true);
+
+        try {
+            clearThread.start();
+            assertTrue(outerClearEnteredDelegate.await(5, TimeUnit.SECONDS));
+            // The competing close is the FIRST close: it wins the state transition while the clear is
+            // still inside the delegate. The close later issued from that delegate callback is the
+            // repeated one and must return without invalidating again.
+            competingCloseThread.start();
+
+            competingCloseThread.join(5_000L);
+            assertFalse(competingCloseThread.isAlive(), "close is a state transition, not a wait for an admitted clear");
+            assertTrue(cache.isClosed());
+
+            allowReentrantClose.countDown();
+            assertTrue(reentrantCloseReturned.await(5, TimeUnit.SECONDS), "delegate callback must be able to reenter close without lock inversion");
+
+            clearThread.join(5_000L);
+            competingCloseThread.join(5_000L);
+            assertFalse(clearThread.isAlive());
+            assertFalse(competingCloseThread.isAlive());
+            assertTrue(cache.isClosed());
+            assertEquals(2, invalidateAllCalls.get(), "only the outer clear and the first close invalidate; the reentrant close is a no-op");
+        } finally {
+            allowReentrantClose.countDown();
+            clearThread.join(5_000L);
+            competingCloseThread.join(5_000L);
+            cache.close();
+        }
     }
 
     /** Once close publishes its state, failed calls must not wait for its delegate cleanup. */
@@ -1083,7 +1085,7 @@ class CaffeineCacheTest {
             });
             rejected.get(5, TimeUnit.SECONDS);
             verify(delegate).invalidateAll();
-            verify(delegate, never()).invalidate(org.mockito.ArgumentMatchers.any());
+            verify(delegate, never()).invalidate(ArgumentMatchers.any());
             finishClose.countDown();
             close.get(5, TimeUnit.SECONDS);
         } finally {
@@ -1164,10 +1166,7 @@ class CaffeineCacheTest {
             assertTrue(listenerEntered.await(5, TimeUnit.SECONDS));
             competing.start();
 
-            final long deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(5);
-            while (competing.getState() != Thread.State.WAITING && competing.isAlive() && System.nanoTime() < deadline) {
-                Thread.onSpinWait();
-            }
+            awaitCondition("the competing operation to reach the locked delegate", () -> competing.getState() == Thread.State.WAITING || !competing.isAlive());
             assertEquals(Thread.State.WAITING, competing.getState(), "the competing operation must reach the locked delegate");
             allowListenerOperation.countDown();
 
@@ -1226,18 +1225,6 @@ class CaffeineCacheTest {
         }
     }
 
-    /** Caffeine accepts {@code long} maximums, so even an entry-count bound can exceed the int capacity field. */
-    @Test
-    void statsCapacityClampedForLongSizeBound() {
-        final CaffeineCache<String, String> cache = new CaffeineCache<>(Caffeine.newBuilder().maximumSize(3_000_000_000L).build());
-
-        try {
-            assertEquals(Integer.MAX_VALUE, cache.stats().capacity());
-        } finally {
-            cache.close();
-        }
-    }
-
     @Test
     void weightedCapacityAndWrapperPutsRemainAvailableWithoutRecordingDelegateStats() {
         // Weight and entry count use different units. A zero-weight entry consumes no capacity.
@@ -1258,20 +1245,20 @@ class CaffeineCacheTest {
     @Test
     void statsAndSizeClampNegativeDelegateEstimatesAndSaturatePutCount() throws Exception {
         final com.github.benmanes.caffeine.cache.Cache<String, String> delegate = mock(com.github.benmanes.caffeine.cache.Cache.class);
-        final com.github.benmanes.caffeine.cache.Policy<String, String> policy = mock(com.github.benmanes.caffeine.cache.Policy.class);
-        final com.github.benmanes.caffeine.cache.Policy.Eviction<String, String> eviction = mock(com.github.benmanes.caffeine.cache.Policy.Eviction.class);
+        final Policy<String, String> policy = mock(Policy.class);
+        final Policy.Eviction<String, String> eviction = mock(Policy.Eviction.class);
 
         Mockito.when(delegate.estimatedSize()).thenReturn(-5L);
         Mockito.when(delegate.stats()).thenReturn(com.github.benmanes.caffeine.cache.stats.CacheStats.empty());
         Mockito.when(delegate.policy()).thenReturn(policy);
-        Mockito.when(policy.eviction()).thenReturn(java.util.Optional.of(eviction));
+        Mockito.when(policy.eviction()).thenReturn(Optional.of(eviction));
         Mockito.when(eviction.getMaximum()).thenReturn(-10L);
 
         final CaffeineCache<String, String> cache = new CaffeineCache<>(delegate);
         try {
-            final java.lang.reflect.Field putCountField = CaffeineCache.class.getDeclaredField("putCount");
+            final Field putCountField = CaffeineCache.class.getDeclaredField("putCount");
             putCountField.setAccessible(true);
-            final java.util.concurrent.atomic.LongAdder adder = (java.util.concurrent.atomic.LongAdder) putCountField.get(cache);
+            final LongAdder adder = (LongAdder) putCountField.get(cache);
             adder.add(Long.MAX_VALUE);
             adder.increment(); // overflows signed long to Long.MIN_VALUE
 
@@ -1312,7 +1299,7 @@ class CaffeineCacheTest {
     @SuppressWarnings("unchecked")
     private static void stubQuietProbe(final com.github.benmanes.caffeine.cache.Cache<String, String> delegate,
             final ConcurrentMap<String, String> delegateMap) {
-        final com.github.benmanes.caffeine.cache.Policy<String, String> delegatePolicy = mock(com.github.benmanes.caffeine.cache.Policy.class);
+        final Policy<String, String> delegatePolicy = mock(Policy.class);
         Mockito.when(delegate.policy()).thenReturn(delegatePolicy);
         Mockito.when(delegatePolicy.getIfPresentQuietly("k")).thenAnswer(invocation -> delegateMap.get("k"));
     }
@@ -1331,7 +1318,7 @@ class CaffeineCacheTest {
         }
 
         @Override
-        public String get(final String key, final java.util.function.Function<? super String, ? extends String> mappingFunction) {
+        public String get(final String key, final Function<? super String, ? extends String> mappingFunction) {
             return real.get(key, mappingFunction);
         }
 
@@ -1342,7 +1329,7 @@ class CaffeineCacheTest {
 
         @Override
         public Map<String, String> getAll(final Iterable<? extends String> keys,
-                final java.util.function.Function<? super Set<? extends String>, ? extends Map<? extends String, ? extends String>> mappingFunction) {
+                final Function<? super Set<? extends String>, ? extends Map<? extends String, ? extends String>> mappingFunction) {
             return real.getAll(keys, mappingFunction);
         }
 
@@ -1392,7 +1379,7 @@ class CaffeineCacheTest {
         }
 
         @Override
-        public com.github.benmanes.caffeine.cache.Policy<String, String> policy() {
+        public Policy<String, String> policy() {
             return real.policy();
         }
     }

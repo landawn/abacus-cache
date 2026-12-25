@@ -4,16 +4,24 @@ import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertNull;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
+import java.nio.ByteBuffer;
 import java.util.concurrent.atomic.AtomicLong;
 import java.util.stream.Stream;
 
+import org.ehcache.CacheManager;
+import org.ehcache.config.builders.CacheConfigurationBuilder;
+import org.ehcache.config.builders.CacheManagerBuilder;
 import org.ehcache.config.builders.ResourcePoolsBuilder;
+import org.ehcache.config.units.MemoryUnit;
+import org.ehcache.spi.serialization.Serializer;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.Arguments;
 import org.junit.jupiter.params.provider.EnumSource;
 import org.junit.jupiter.params.provider.MethodSource;
 
+import com.landawn.abacus.parser.KryoParser;
+import com.landawn.abacus.parser.ParserFactory;
 import com.landawn.abacus.util.Profiler;
 
 /** Opt-in workloads. Configure cache.performance.iterations, threads, and capacityMb to scale them. */
@@ -97,15 +105,14 @@ class OffHeapCachePerformance {
         }
     }
 
-    // Other Behavior
+    // Ehcache comparison
 
     @Test
     void ehcacheComparisonRoundTripsLargeObjects() {
-        org.ehcache.config.builders.ResourcePoolsBuilder.newResourcePoolsBuilder();
-        try (final org.ehcache.CacheManager manager = org.ehcache.config.builders.CacheManagerBuilder.newCacheManagerBuilder()
+        try (final CacheManager manager = CacheManagerBuilder.newCacheManagerBuilder()
                 .withCache("comparison",
-                        org.ehcache.config.builders.CacheConfigurationBuilder.newCacheConfigurationBuilder(String.class, Account.class,
-                                ResourcePoolsBuilder.heap(1_000).offheap(CAPACITY_MB, org.ehcache.config.units.MemoryUnit.MB)))
+                        CacheConfigurationBuilder.newCacheConfigurationBuilder(String.class, Account.class,
+                                ResourcePoolsBuilder.heap(1_000).offheap(CAPACITY_MB, MemoryUnit.MB)))
                 .withSerializer(Account.class, KryoSerializer.class)
                 .build(true)) {
             final org.ehcache.Cache<String, Account> cache = manager.getCache("comparison", String.class, Account.class);
@@ -140,27 +147,27 @@ class OffHeapCachePerformance {
         return account;
     }
 
-    public static final class KryoSerializer implements org.ehcache.spi.serialization.Serializer<Account> {
-        private final com.landawn.abacus.parser.KryoParser parser = com.landawn.abacus.parser.ParserFactory.createKryoParser();
+    public static final class KryoSerializer implements Serializer<Account> {
+        private final KryoParser parser = ParserFactory.createKryoParser();
 
         public KryoSerializer(final ClassLoader classLoader) {
         }
 
         @Override
-        public java.nio.ByteBuffer serialize(final Account object) {
-            return java.nio.ByteBuffer.wrap(parser.encode(object));
+        public ByteBuffer serialize(final Account object) {
+            return ByteBuffer.wrap(parser.encode(object));
         }
 
         @Override
-        public Account read(final java.nio.ByteBuffer binary) {
-            final java.nio.ByteBuffer copy = binary.duplicate();
+        public Account read(final ByteBuffer binary) {
+            final ByteBuffer copy = binary.duplicate();
             final byte[] bytes = new byte[copy.remaining()];
             copy.get(bytes);
             return parser.decode(bytes);
         }
 
         @Override
-        public boolean equals(final Account object, final java.nio.ByteBuffer binary) {
+        public boolean equals(final Account object, final ByteBuffer binary) {
             return object.equals(read(binary));
         }
     }

@@ -4,8 +4,6 @@
 
 package com.landawn.abacus.cache;
 
-import static com.landawn.abacus.cache.OffHeapTestStores.newInMemoryStore;
-import static com.landawn.abacus.cache.OffHeapTestSupport.assertDoesNotScheduleVacation;
 import static com.landawn.abacus.cache.OffHeapTestSupport.assertReleasedConfiguration;
 import static com.landawn.abacus.cache.OffHeapTestSupport.installFailingReclamation;
 import static com.landawn.abacus.cache.OffHeapTestSupport.totalOccupiedSlots;
@@ -24,7 +22,7 @@ import static org.mockito.Mockito.verify;
 
 import java.io.IOException;
 import java.lang.reflect.Field;
-import java.lang.reflect.Method;
+import java.util.BitSet;
 import java.util.Map;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.ScheduledExecutorService;
@@ -46,7 +44,7 @@ import com.landawn.abacus.cache.OffHeapTestSupport.FailingReclamationBitSet;
 import com.landawn.abacus.logging.Logger;
 import com.landawn.abacus.logging.LoggerFactory;
 
-/** Constructor validation, shutdown registration, segment reclamation and native copy rollback. */
+/** Constructor validation, shutdown registration, clearing and native copy rollback. */
 class AbstractOffHeapCacheTest {
 
     // Maintenance executor
@@ -134,6 +132,16 @@ class AbstractOffHeapCacheTest {
     @ValueSource(floats = { -0.1f, 1.1f, Float.NaN })
     void rejectsVacatingFactorsOutsideTheValidFraction(final float factor) {
         assertThrows(IllegalArgumentException.class, () -> OffHeapCache.builder().capacityInMB(1).vacatingFactor(factor).build());
+    }
+
+    /**
+     * A capacity of {@code Integer.MAX_VALUE} MB (~2 PB) is impossible to satisfy, so construction
+     * must fail with {@link OutOfMemoryError} while sizing the base-class segment table rather than
+     * returning a half-built cache.
+     */
+    @Test
+    void impossibleCapacityFailsConstructionWithOutOfMemoryError() {
+        assertThrows(OutOfMemoryError.class, () -> new ForeignMemoryOffHeapCache<String, byte[]>(Integer.MAX_VALUE));
     }
 
     // Shutdown hook registration
@@ -343,7 +351,7 @@ class AbstractOffHeapCacheTest {
         try {
             assertTrue(cache.put("k", new byte[AbstractOffHeapCache.SEGMENT_SIZE]));
             final AtomicInteger clearCalls = new AtomicInteger();
-            final java.util.BitSet countingFailing = new java.util.BitSet(16) {
+            final BitSet countingFailing = new BitSet(16) {
                 @Override
                 public void clear() {
                     if (armed.get()) {
@@ -365,194 +373,24 @@ class AbstractOffHeapCacheTest {
         }
     }
 
-    // Allocation and reclamation
-
-    /**
-     * Exercises allocation across multiple slot-size classes, each with its own vacancy list
-     * ({@code vacancyHeads}/{@code vacancyTails}, updated under the allocator lock), so writes
-     * spanning several size classes must all succeed and round-trip.
-     */
-    @Test
-    void allocationAcrossMultipleSizeClasses() {
-        final OffHeapCache<String, byte[]> cache = OffHeapCache.<String, byte[]> builder()
-                .capacityInMB(32)
-                .evictDelay(0)
-                .defaultLiveTime(600_000)
-                .defaultMaxIdleTime(600_000)
-                .build();
-        try {
-            // A handful of distinct slot-size classes (each maps to its own vacancy list). The count
-            // is kept well under the number of available 1MB segments so capacity is not exhausted.
-            final int[] sizes = { 50, 200, 800, 2000, 5000, 8000 };
-
-            for (int s = 0; s < sizes.length; s++) {
-                for (int j = 0; j < 3; j++) {
-                    assertTrue(cache.put("k" + s + "_" + j, new byte[sizes[s]]), "put should succeed for size " + sizes[s]);
-                }
-            }
-
-            for (int s = 0; s < sizes.length; s++) {
-                for (int j = 0; j < 3; j++) {
-                    final byte[] value = cache.getOrNull("k" + s + "_" + j);
-                    assertEquals(sizes[s], value.length, "value should round-trip with its original length");
-                }
-            }
-        } finally {
-            cache.close();
-        }
-    }
-
-    /**
-     * A segment emptied by an explicit {@code remove()} stays dedicated to its slot class until it
-     * is reclaimed. When a differently sized put finds no free segment, the allocator must reclaim
-     * that empty segment on demand rather than fail the put - which, without a disk store, would
-     * also schedule a vacate pass that evicts unrelated live entries.
-     */
-    @Test
-    void allocationReclaimsEmptySegmentOfAnotherClassOnDemand() throws Exception {
-        final OffHeapCache<String, byte[]> cache = OffHeapCache.<String, byte[]> builder().capacityInMB(2).evictDelay(0).build();
-        try {
-            assertTrue(cache.put("live", new byte[100])); // segment 0: 128-byte class
-            assertTrue(cache.put("removed", new byte[100 * 8192])); // segment 1: 8192-byte class
-            cache.remove("removed"); // segment 1 is now empty but still dedicated to the 8192-byte class
-
-            assertDoesNotScheduleVacation(cache,
-                    () -> assertTrue(cache.put("other-class", new byte[1000]), "the empty segment must be re-dedicated on demand"));
-            assertArrayEquals(new byte[1000], cache.getOrNull("other-class"));
-            assertArrayEquals(new byte[100], cache.getOrNull("live"), "no live entry may be evicted when an empty segment was available");
-            assertEquals(0L, cache.stats().evictionCount());
-        } finally {
-            cache.close();
-        }
-    }
-
-    /**
-     * The on-demand reclaim is driven by a count of empty-but-dedicated segments, which must stay
-     * exact across allocation, release, reuse of an empty segment by its own class, and reclamation.
-     */
-    @Test
-    void emptyDedicatedSegmentCountStaysExact() throws Exception {
-        final OffHeapCache<String, byte[]> cache = OffHeapCache.<String, byte[]> builder().capacityInMB(2).evictDelay(0).build();
-        final Field countField = AbstractOffHeapCache.class.getDeclaredField("emptyDedicatedSegmentCount");
-        countField.setAccessible(true);
-        try {
-            assertTrue(cache.put("a", new byte[100]));
-            assertTrue(cache.put("b", new byte[1000]));
-            assertEquals(0, countField.getInt(cache));
-
-            cache.remove("a");
-            assertEquals(1, countField.getInt(cache));
-
-            assertTrue(cache.put("a2", new byte[100])); // same class reuses its own empty segment
-            assertEquals(0, countField.getInt(cache));
-
-            cache.remove("a2");
-            cache.remove("b");
-            assertEquals(2, countField.getInt(cache));
-
-            cache.clear();
-            assertEquals(0, countField.getInt(cache));
-            assertTrue(cache.stats().occupiedSlots().isEmpty());
-        } finally {
-            cache.close();
-        }
-    }
-
-    /**
-     * A failed multi-class allocation followed by a successful disk fallback must not leave its
-     * now-empty segment dedicated to the attempted class; the very next differently sized memory
-     * put must be able to reuse it without waiting for an asynchronous vacate pass.
-     */
-    @Test
-    void partialAllocationRollbackImmediatelyReclaimsEmptySegments() {
-        final Map<String, byte[]> backing = new ConcurrentHashMap<>();
-
-        final OffHeapCache<String, byte[]> cache = OffHeapCache.<String, byte[]> builder()
-                .capacityInMB(2)
-                .maxBlockSizeInBytes(512 * 1024)
-                .evictDelay(0)
-                .offHeapStore(newInMemoryStore(backing))
-                .storeSelector((key, value, size) -> "spill".equals(key) ? 0 : 1)
-                .build();
-        try {
-            // Segment 0 is dedicated to the 128-byte class, so only segment 1 is free.
-            assertTrue(cache.put("filler", new byte[100]));
-
-            // One 512 KiB chunk dedicates the remaining free segment; the final one-byte chunk
-            // needs the 64-byte class, which has no segment and no free segment left, so memory
-            // placement rolls back and the value spills to disk. (The value could fit an empty
-            // two-segment cache, so the memory attempt is genuinely made.)
-            assertTrue(cache.put("spill", new byte[512 * 1024 + 1]));
-            assertEquals(1L, cache.stats().sizeOnDisk());
-            // Allocation also reclaims empty segments on demand, so pin the rollback's own
-            // reclamation directly: the attempted class must not keep the emptied segment.
-            assertFalse(cache.stats().occupiedSlots().containsKey(512 * 1024), "the rollback must return the emptied segment to the free pool");
-
-            assertTrue(cache.put("small", new byte[] { 7 }), "the rollback must make the emptied segment immediately reusable");
-            assertArrayEquals(new byte[] { 7 }, cache.getOrNull("small"));
-            assertArrayEquals(new byte[100], cache.getOrNull("filler"));
-        } finally {
-            cache.close();
-        }
-    }
-
-    /**
-     * The chunk-count arithmetic must not overflow int for serialized sizes near
-     * {@code Integer.MAX_VALUE} (legal in a sufficiently large cache): computing
-     * {@code size + maxBlockSize - 1} in int arithmetic wraps negative, which made {@code put}
-     * fail with {@code NegativeArraySizeException} instead of storing the value.
-     */
-    @Test
-    void chunkCountDoesNotOverflowForHugeSizes() throws Exception {
-        final OffHeapCache<String, byte[]> cache = OffHeapCache.<String, byte[]> builder().capacityInMB(1).evictDelay(0).build();
-        try {
-            final Method chunkCountOf = AbstractOffHeapCache.class.getDeclaredMethod("chunkCountOf", int.class);
-            chunkCountOf.setAccessible(true);
-            assertEquals(1, chunkCountOf.invoke(cache, AbstractOffHeapCache.DEFAULT_MAX_BLOCK_SIZE));
-            assertEquals(2, chunkCountOf.invoke(cache, AbstractOffHeapCache.DEFAULT_MAX_BLOCK_SIZE + 1));
-
-            final int hugeSize = Integer.MAX_VALUE - 2;
-            final int expectedChunks = (int) (((long) hugeSize + AbstractOffHeapCache.DEFAULT_MAX_BLOCK_SIZE - 1)
-                    / AbstractOffHeapCache.DEFAULT_MAX_BLOCK_SIZE);
-
-            assertEquals(expectedChunks, chunkCountOf.invoke(cache, hugeSize));
-
-            // Slot rounding can cross the int boundary even though the payload size fits in an int.
-            final Method occupiedMemoryOf = AbstractOffHeapCache.class.getDeclaredMethod("occupiedMemoryOf", int.class);
-            occupiedMemoryOf.setAccessible(true);
-            assertEquals(1L << 31, occupiedMemoryOf.invoke(null, hugeSize));
-        } finally {
-            cache.close();
-        }
-    }
-
     // Failed native copies
 
-    /** Failed entry construction/copy must release and reclaim all unpublished slots. */
-    @Test
-    void initialCopyFailureDoesNotStrandSegment() {
-        final FailingCopyOffHeapCache cache = new FailingCopyOffHeapCache();
-        try {
-            assertThrows(IllegalStateException.class, () -> cache.put("large", new byte[AbstractOffHeapCache.DEFAULT_MAX_BLOCK_SIZE]));
-            assertEquals(0, cache.size());
-
-            assertTrue(cache.put("small", new byte[] { 1 }), "a different size class must reuse the segment immediately after the failed copy");
-            assertArrayEquals(new byte[] { 1 }, cache.getOrNull("small"));
-        } finally {
-            cache.close();
-        }
-    }
-
     /**
-     * The native-copy hook can throw an undeclared checked exception. A catch limited to {@link RuntimeException} and
-     * {@link Error} let it escape with the freshly allocated slots still taken, so the only segment
-     * stayed dedicated to the failed put's class for the cache's lifetime.
+     * Failed entry construction/copy — whether via a runtime exception or an undeclared checked
+     * exception (including {@link InterruptedException}) — must release and reclaim all unpublished
+     * slots without stranding the segment on the failed put's size class.
      */
-    @ParameterizedTest
-    @CsvSource({ "1,false", "2,false", "1,true", "2,true" })
-    void initialCopyFailureWithUndeclaredCheckedExceptionDoesNotStrandSegment(final int blocks, final boolean interrupted) {
+    @ParameterizedTest(name = "blocks={0}, failure={1}")
+    @CsvSource({ "1,runtime", "1,io", "2,io", "1,interrupted", "2,interrupted" })
+    void initialCopyFailureDoesNotStrandSegment(final int blocks, final String failureKind) {
         final int valueSize = blocks * AbstractOffHeapCache.DEFAULT_MAX_BLOCK_SIZE;
-        final Exception failure = interrupted ? new InterruptedException("copy interrupted") : new IOException("forced copy failure");
+        final boolean interrupted = "interrupted".equals(failureKind);
+        final Exception failure = switch (failureKind) {
+            case "runtime" -> new IllegalStateException("forced copy failure");
+            case "io" -> new IOException("forced copy failure");
+            case "interrupted" -> new InterruptedException("copy interrupted");
+            default -> throw new IllegalArgumentException("Unknown failure kind: " + failureKind);
+        };
         final HeapOffHeapCache cache = new HeapOffHeapCache(LoggerFactory.getLogger(HeapOffHeapCache.class));
         try {
             cache.beforeNextCopy.set(() -> {
@@ -600,47 +438,5 @@ class AbstractOffHeapCacheTest {
         } finally {
             cache.close();
         }
-    }
-
-    // Fixtures
-
-    /** Heap-array fixture that can fail the first native-memory copy deterministically. */
-    private static final class FailingCopyOffHeapCache extends AbstractOffHeapCache<String, byte[]> {
-        private final byte[] memory = new byte[SEGMENT_SIZE];
-        private final AtomicBoolean failCopies = new AtomicBoolean(true);
-
-        FailingCopyOffHeapCache() {
-            super(1, DEFAULT_MAX_BLOCK_SIZE, 0, 60_000L, 60_000L, DEFAULT_VACATING_FACTOR, null, null, null, false, null, null,
-                    LoggerFactory.getLogger(FailingCopyOffHeapCache.class));
-        }
-
-        @Override
-        protected long allocate(final long capacityInBytes) {
-            return 0L;
-        }
-
-        @Override
-        protected void deallocate() {
-            // Heap-array fixture: nothing to release.
-        }
-
-        @Override
-        protected void copyToMemory(final long startPtr, final byte[] bytes, final int srcOffset, final int len) {
-            if (failCopies.getAndSet(false)) {
-                throw new IllegalStateException("forced copy failure");
-            }
-
-            System.arraycopy(bytes, srcOffset, memory, (int) startPtr, len);
-        }
-
-        @Override
-        protected void copyFromMemory(final long startPtr, final byte[] bytes, final int destOffset, final int len) {
-            System.arraycopy(memory, (int) startPtr, bytes, destOffset, len);
-        }
-    }
-
-    // Keep the fixture entry point used by OffHeapCacheRocksDbIT.
-    static <K> void markSpilled(final AbstractOffHeapCache<K, ?> cache, final K key) {
-        OffHeapTestSupport.markSpilled(cache, key);
     }
 }
